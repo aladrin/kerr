@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"golang.org/x/sys/unix"
@@ -30,8 +31,10 @@ const (
 	WHITE_BG = "\033[47;30m"
 	RED_BG   = "\033[41;37m"
 
-	ansiAltEnter   = "\033[?1049h\033[?25l\033[2J\033[H"
-	ansiAltExit    = "\033[?25h\033[?1049l"
+	ansiAltEnter   = "\033[?1049h\033[?7l\033[?25l\033[2J\033[H"
+	ansiAltExit    = "\033[?7h\033[?25h\033[?1049l"
+	ansiSyncBegin  = "\033[?2026h"
+	ansiSyncEnd    = "\033[?2026l"
 	ansiClearHome  = "\033[2J\033[H"
 	ansiHome       = "\033[H"
 	ansiClearBelow = "\033[J"
@@ -65,6 +68,7 @@ const (
 	keyTab
 	keyEsc
 	keyCtrlU
+	keyRedraw
 	keyQuit
 )
 
@@ -87,10 +91,12 @@ const (
 type tuiState struct {
 	ctx         context.Context
 	eng         *Engine
+	ttyFD       int
 	asyncC      chan func(*tuiState)
 	cols, rows  int
 	view        int
 	lastView    int
+	lastFrame   string
 	sslSummary  string
 	keyFP       string
 	localMounts []MountInfo
@@ -169,18 +175,18 @@ func queryWinsize(fd int) (int, int) {
 		return 100, 32
 	}
 	c, r := int(ws.Col), int(ws.Row)
-	if c < 80 {
-		c = 80
+	if c < 20 {
+		c = 20
 	}
-	if r < 24 {
-		r = 24
+	if r < 10 {
+		r = 10
 	}
 	return c, r
 }
 
 func startTTYReader(tty *os.File, out chan<- tuiEvent, stop <-chan struct{}) {
 	go func() {
-		buf := make([]byte, 32)
+		buf := make([]byte, 64)
 		for {
 			n, err := tty.Read(buf)
 			if err != nil || n == 0 {
@@ -193,60 +199,102 @@ func startTTYReader(tty *os.File, out chan<- tuiEvent, stop <-chan struct{}) {
 				}
 			}
 			b := buf[:n]
-			if b[0] == 0x03 {
-				out <- tuiEvent{Kind: keyQuit}
-				return
-			}
-			if b[0] == 0x1b {
-				if len(b) == 1 {
-					out <- tuiEvent{Kind: keyEsc}
+			for len(b) > 0 {
+				if b[0] == 0x03 {
+					out <- tuiEvent{Kind: keyQuit}
+					return
+				}
+				if b[0] == 0x0c {
+					out <- tuiEvent{Kind: keyRedraw}
+					b = b[1:]
 					continue
 				}
-				if len(b) >= 3 && (b[1] == '[' || b[1] == 'O') {
-					switch b[2] {
-					case 'A':
-						out <- tuiEvent{Kind: keyUp}
-					case 'B':
-						out <- tuiEvent{Kind: keyDown}
-					case 'C':
-						out <- tuiEvent{Kind: keyRight}
-					case 'D':
-						out <- tuiEvent{Kind: keyLeft}
-					case 'H':
-						out <- tuiEvent{Kind: keyHome}
-					case 'F':
-						out <- tuiEvent{Kind: keyEnd}
-					case '5':
-						if len(b) >= 4 && b[3] == '~' {
-							out <- tuiEvent{Kind: keyPageUp}
-						}
-					case '6':
-						if len(b) >= 4 && b[3] == '~' {
-							out <- tuiEvent{Kind: keyPageDown}
-						}
-					case '1', '7':
-						if len(b) >= 4 && b[3] == '~' {
-							out <- tuiEvent{Kind: keyHome}
-						}
-					case '4', '8':
-						if len(b) >= 4 && b[3] == '~' {
-							out <- tuiEvent{Kind: keyEnd}
-						}
+				if b[0] == 0x1b {
+					if len(b) == 1 {
+						out <- tuiEvent{Kind: keyEsc}
+						b = nil
+						continue
 					}
+					if len(b) >= 3 && (b[1] == '[' || b[1] == 'O') {
+						switch b[2] {
+						case 'A':
+							out <- tuiEvent{Kind: keyUp}
+							b = b[3:]
+							continue
+						case 'B':
+							out <- tuiEvent{Kind: keyDown}
+							b = b[3:]
+							continue
+						case 'C':
+							out <- tuiEvent{Kind: keyRight}
+							b = b[3:]
+							continue
+						case 'D':
+							out <- tuiEvent{Kind: keyLeft}
+							b = b[3:]
+							continue
+						case 'H':
+							out <- tuiEvent{Kind: keyHome}
+							b = b[3:]
+							continue
+						case 'F':
+							out <- tuiEvent{Kind: keyEnd}
+							b = b[3:]
+							continue
+						case '5':
+							if len(b) >= 4 && b[3] == '~' {
+								out <- tuiEvent{Kind: keyPageUp}
+								b = b[4:]
+								continue
+							}
+						case '6':
+							if len(b) >= 4 && b[3] == '~' {
+								out <- tuiEvent{Kind: keyPageDown}
+								b = b[4:]
+								continue
+							}
+						case '1', '7':
+							if len(b) >= 4 && b[3] == '~' {
+								out <- tuiEvent{Kind: keyHome}
+								b = b[4:]
+								continue
+							}
+						case '4', '8':
+							if len(b) >= 4 && b[3] == '~' {
+								out <- tuiEvent{Kind: keyEnd}
+								b = b[4:]
+								continue
+							}
+						}
+						// Consume any unrecognized CSI sequence through its final byte (0x40..0x7E).
+						end := 2
+						for end < len(b) && (b[end] < 0x40 || b[end] > 0x7e) {
+							end++
+						}
+						if end < len(b) {
+							end++
+						}
+						b = b[end:]
+						continue
+					}
+					b = b[2:]
+					continue
 				}
-				continue
-			}
-			switch b[0] {
-			case '\r', '\n':
-				out <- tuiEvent{Kind: keyEnter}
-			case 127, '\b':
-				out <- tuiEvent{Kind: keyBackspace}
-			case '\t':
-				out <- tuiEvent{Kind: keyTab}
-			case 0x15:
-				out <- tuiEvent{Kind: keyCtrlU}
-			default:
-				for len(b) > 0 {
+
+				switch b[0] {
+				case '\r', '\n':
+					out <- tuiEvent{Kind: keyEnter}
+					b = b[1:]
+				case 127, '\b':
+					out <- tuiEvent{Kind: keyBackspace}
+					b = b[1:]
+				case '\t':
+					out <- tuiEvent{Kind: keyTab}
+					b = b[1:]
+				case 0x15:
+					out <- tuiEvent{Kind: keyCtrlU}
+					b = b[1:]
+				default:
 					r, sz := utf8.DecodeRune(b)
 					if r != utf8.RuneError && r >= 32 {
 						out <- tuiEvent{Kind: keyRune, Ch: r}
@@ -256,6 +304,22 @@ func startTTYReader(tty *os.File, out chan<- tuiEvent, stop <-chan struct{}) {
 			}
 		}
 	}()
+}
+
+func compactSSLSummary(summary string) string {
+	s := strings.TrimSpace(summary)
+	for {
+		idx := strings.Index(s, " (Library:")
+		if idx == -1 {
+			break
+		}
+		end := strings.IndexByte(s[idx:], ')')
+		if end == -1 {
+			break
+		}
+		s = s[:idx] + s[idx+end+1:]
+	}
+	return strings.Join(strings.Fields(s), " ")
 }
 
 // RunTUI launches the 4-view bstat-inspired Kerr console on OpenBSD or Linux.
@@ -286,6 +350,7 @@ func RunTUI(ctx context.Context, eng *Engine) error {
 	st := &tuiState{
 		ctx:              runCtx,
 		eng:              eng,
+		ttyFD:            fd,
 		asyncC:           make(chan func(*tuiState), 64),
 		cols:             cols,
 		rows:             rows,
@@ -300,7 +365,7 @@ func RunTUI(ctx context.Context, eng *Engine) error {
 	}
 
 	if rt, err := eng.ResolveSSL(); err == nil {
-		st.sslSummary = rt.Summary()
+		st.sslSummary = compactSSLSummary(rt.Summary())
 	} else {
 		st.sslSummary = "SSL:MISSING"
 		st.setStatus(err.Error(), true)
@@ -320,19 +385,19 @@ func RunTUI(ctx context.Context, eng *Engine) error {
 	}
 
 	stopReader := make(chan struct{})
-	inputCh := make(chan tuiEvent, 32)
+	inputCh := make(chan tuiEvent, 64)
 	startTTYReader(tty, inputCh, stopReader)
 
 	sigCh := make(chan os.Signal, 4)
 	signal.Notify(sigCh, unix.SIGWINCH, unix.SIGINT, unix.SIGTERM)
 	defer signal.Stop(sigCh)
 
-	renderTick := time.NewTicker(200 * time.Millisecond)
+	renderTick := time.NewTicker(250 * time.Millisecond)
 	defer renderTick.Stop()
 	thawTick := time.NewTicker(60 * time.Second)
 	defer thawTick.Stop()
 
-	st.renderFrame(tty)
+	st.renderFrame(tty, true)
 	for {
 		select {
 		case <-runCtx.Done():
@@ -342,8 +407,8 @@ func RunTUI(ctx context.Context, eng *Engine) error {
 		case sig := <-sigCh:
 			if sig == unix.SIGWINCH {
 				st.cols, st.rows = queryWinsize(fd)
-				_, _ = tty.WriteString(ansiClearHome)
-				st.renderFrame(tty)
+				st.lastFrame = ""
+				st.renderFrame(tty, true)
 			} else {
 				close(stopReader)
 				restoreTerm()
@@ -351,20 +416,26 @@ func RunTUI(ctx context.Context, eng *Engine) error {
 			}
 		case fn := <-st.asyncC:
 			fn(st)
-			st.renderFrame(tty)
+			st.renderFrame(tty, false)
 		case ev := <-inputCh:
+			if ev.Kind == keyRedraw {
+				st.cols, st.rows = queryWinsize(fd)
+				st.lastFrame = ""
+				st.renderFrame(tty, true)
+				continue
+			}
 			if st.handleInput(ev) {
 				close(stopReader)
 				restoreTerm()
 				return nil
 			}
-			st.renderFrame(tty)
+			st.renderFrame(tty, false)
 		case <-thawTick.C:
 			if st.eng.ConfigSnapshot().ValidateS3() == nil {
 				st.triggerPollJobs(true)
 			}
 		case <-renderTick.C:
-			st.renderFrame(tty)
+			st.renderFrame(tty, false)
 		}
 	}
 }
@@ -386,7 +457,7 @@ func (s *tuiState) refreshKeyFP() {
 
 func (s *tuiState) refreshSSLSummary() {
 	if rt, err := s.eng.ResolveSSL(); err == nil {
-		s.sslSummary = rt.Summary()
+		s.sslSummary = compactSSLSummary(rt.Summary())
 	} else {
 		s.sslSummary = "SSL:MISSING"
 	}
@@ -596,6 +667,10 @@ func (s *tuiState) openSnapshotInBrowser(snap SnapshotRecord, anchorPath string)
 
 func (s *tuiState) applyLoadedCatalog(snap SnapshotRecord, entries []CatalogEntry, anchorPath string) {
 	tree := BuildCatalogTree(snap.Meta.MountGuess, entries)
+	// Start with top-level directories collapsed unless explicitly expanded by the user.
+	for _, ch := range tree.Root.Children {
+		ch.Expanded = false
+	}
 	for rel := range s.expandedRelPaths {
 		if n, ok := tree.ByPath[rel]; ok && n.IsDir {
 			n.Expanded = true
@@ -866,12 +941,12 @@ func (s *tuiState) triggerTestS3AndCrypto() {
 		}
 		s.post(func(st *tuiState) {
 			st.busyLabel = ""
-			st.sslSummary = rt.Summary()
+			st.sslSummary = compactSSLSummary(rt.Summary())
 			st.keyFP = fp
 			if err != nil {
 				st.setStatus(err.Error(), true)
 			} else {
-				st.setStatus(fmt.Sprintf("PASS: %s (key %s) + s3://%s/%s/ reachable", rt.Summary(), fp, draft.Bucket, draft.EffectiveClient()), false)
+				st.setStatus(fmt.Sprintf("PASS: %s (key %s) + s3://%s/%s/ reachable", st.sslSummary, fp, draft.Bucket, draft.EffectiveClient()), false)
 			}
 		})
 	}()
@@ -1094,7 +1169,7 @@ func (s *tuiState) handleBrowserInput(ev tuiEvent) {
 			if node.IsDir && len(node.Children) > 0 {
 				node.Expanded = !node.Expanded
 				s.refreshVisibleNodes(node.RelPath)
-			} else {
+			} else if node != s.catalogTree.Root {
 				s.catalogTree.ToggleMark(node)
 			}
 		}
@@ -1310,21 +1385,171 @@ func (s *tuiState) saveDraftConfig() {
 	}
 }
 
-// --- FRAME RENDERING ---
+// --- DISPLAY WIDTH & ANSI CLAMPING ---
 
-func (s *tuiState) viewportRows() int    { return max(6, s.rows-13) }
-func (s *tuiState) browserTreeRows() int { return max(6, s.rows-15) }
+func sanitizeDisplay(s string) string {
+	clean := true
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x20 || s[i] == 0x7f {
+			clean = false
+			break
+		}
+	}
+	if clean && utf8.ValidString(s) {
+		hasCtrl := false
+		for _, r := range s {
+			if r >= 0x7f && r <= 0x9f {
+				hasCtrl = true
+				break
+			}
+		}
+		if !hasCtrl {
+			return s
+		}
+	}
+	var sb strings.Builder
+	sb.Grow(len(s))
+	for len(s) > 0 {
+		r, sz := utf8.DecodeRuneInString(s)
+		s = s[sz:]
+		switch {
+		case r == utf8.RuneError && sz == 1:
+			sb.WriteByte('?')
+		case r == '\t':
+			sb.WriteString("  ")
+		case r < 0x20 || (r >= 0x7f && r <= 0x9f):
+			sb.WriteByte('?')
+		default:
+			sb.WriteRune(r)
+		}
+	}
+	return sb.String()
+}
 
-func padOrTrim(str string, maxWidth int) string {
-	if maxWidth <= 3 {
+func runeDisplayWidth(r rune) int {
+	if r < 0x20 || (r >= 0x7f && r <= 0x9f) {
+		return 0
+	}
+	if unicode.In(r, unicode.Mn, unicode.Me, unicode.Cf) {
+		return 0
+	}
+	if (r >= 0x1100 && r <= 0x115F) ||
+		r == 0x2329 || r == 0x232A ||
+		(r >= 0x231A && r <= 0x231B) ||
+		(r >= 0x23E9 && r <= 0x23F3) ||
+		(r >= 0x23F8 && r <= 0x23FA) ||
+		(r >= 0x2E80 && r <= 0x303E) ||
+		(r >= 0x3040 && r <= 0xA4CF && r != 0x303F) ||
+		(r >= 0xAC00 && r <= 0xD7A3) ||
+		(r >= 0xF900 && r <= 0xFAFF) ||
+		(r >= 0xFE10 && r <= 0xFE19) ||
+		(r >= 0xFE30 && r <= 0xFE6F) ||
+		(r >= 0xFF00 && r <= 0xFF60) ||
+		(r >= 0xFFE0 && r <= 0xFFE6) ||
+		(r >= 0x1F300 && r <= 0x1FAFF) ||
+		(r >= 0x20000 && r <= 0x3FFFD) {
+		return 2
+	}
+	return 1
+}
+
+func displayWidth(s string) int {
+	w := 0
+	for _, r := range s {
+		w += runeDisplayWidth(r)
+	}
+	return w
+}
+
+func trimDisplayWidth(str string, maxWidth int) string {
+	str = sanitizeDisplay(str)
+	if maxWidth <= 0 {
 		return ""
 	}
-	if utf8.RuneCountInString(str) <= maxWidth {
+	if displayWidth(str) <= maxWidth {
 		return str
 	}
-	r := []rune(str)
-	return string(r[:maxWidth-3]) + "..."
+	if maxWidth <= 3 {
+		var sb strings.Builder
+		w := 0
+		for _, r := range str {
+			rw := runeDisplayWidth(r)
+			if w+rw > maxWidth {
+				break
+			}
+			sb.WriteRune(r)
+			w += rw
+		}
+		return sb.String()
+	}
+	limit := maxWidth - 3
+	var sb strings.Builder
+	w := 0
+	for _, r := range str {
+		rw := runeDisplayWidth(r)
+		if w+rw > limit {
+			break
+		}
+		sb.WriteRune(r)
+		w += rw
+	}
+	sb.WriteString("...")
+	return sb.String()
 }
+
+func padOrTrim(str string, maxWidth int) string {
+	return trimDisplayWidth(str, maxWidth)
+}
+
+func clampANSILine(line string, maxCols int) string {
+	if maxCols <= 0 || line == "" {
+		return ""
+	}
+	var sb strings.Builder
+	sb.Grow(len(line) + 8)
+	vis := 0
+	sawESC := false
+
+	for i := 0; i < len(line); {
+		if line[i] == 0x1b && i+1 < len(line) && line[i+1] == '[' {
+			sawESC = true
+			j := i + 2
+			for j < len(line) && (line[j] < 0x40 || line[j] > 0x7e) {
+				j++
+			}
+			if j < len(line) {
+				j++
+			}
+			sb.WriteString(line[i:j])
+			i = j
+			continue
+		}
+		r, sz := utf8.DecodeRuneInString(line[i:])
+		i += sz
+		if r == utf8.RuneError && sz == 1 {
+			r = '?'
+		} else if r == '\t' {
+			r = ' '
+		} else if r < 0x20 || (r >= 0x7f && r <= 0x9f) {
+			r = '?'
+		}
+		rw := runeDisplayWidth(r)
+		if vis+rw > maxCols {
+			break
+		}
+		sb.WriteRune(r)
+		vis += rw
+	}
+	if sawESC {
+		sb.WriteString(RESET)
+	}
+	return sb.String()
+}
+
+// --- FRAME RENDERING ---
+
+func (s *tuiState) viewportRows() int    { return max(4, s.rows-12) }
+func (s *tuiState) browserTreeRows() int { return max(4, s.rows-13) }
 
 func formatGlacierBadge(state string) string {
 	switch state {
@@ -1350,54 +1575,78 @@ func formatProgressBar(done, total int64, width int) string {
 }
 
 func drawTUIHeader(out *strings.Builder, title string, viewIdx int, cfg *Config, client, sslSum, keyFP string, cols int) {
+	maxCols := max(20, cols-1)
 	b := cfg.Bucket
 	if b == "" {
 		b = "(unconfigured)"
 	}
-	out.WriteString(fmt.Sprintf("%s[ ◄ %s (%d/%d) ► ]%s  %ss3://%s/%s/%s  │  %s%s%s  │  %sKey:%s %s\n",
-		BOLD, title, viewIdx+1, totalViews, RESET, CYAN, b, client, RESET, LIME, sslSum, RESET, DIM, RESET, keyFP))
-	out.WriteString(strings.Repeat("─", cols-1) + "\n")
+	leftPlain := fmt.Sprintf("[ ◄ %s (%d/%d) ► ]", title, viewIdx+1, totalViews)
+	sslText := trimDisplayWidth(sslSum, 38)
+	keyText := trimDisplayWidth(keyFP, 16)
+	rightPlainLen := 5 + displayWidth(sslText) + 5 + 5 + displayWidth(keyText)
+	s3Full := fmt.Sprintf("s3://%s/%s/", b, client)
+
+	availS3 := maxCols - displayWidth(leftPlain) - 2 - rightPlainLen
+	if availS3 >= 16 {
+		s3Disp := trimDisplayWidth(s3Full, availS3)
+		out.WriteString(fmt.Sprintf("%s%s%s  %s%s%s  │  %s%s%s  │  %sKey:%s %s\n",
+			BOLD, leftPlain, RESET, CYAN, s3Disp, RESET, LIME, sslText, RESET, DIM, RESET, keyText))
+	} else {
+		s3Disp := trimDisplayWidth(s3Full, max(12, maxCols-displayWidth(leftPlain)-2))
+		out.WriteString(fmt.Sprintf("%s%s%s  %s%s%s\n", BOLD, leftPlain, RESET, CYAN, s3Disp, RESET))
+	}
+	out.WriteString(strings.Repeat("─", maxCols) + "\n")
 }
 
-func (s *tuiState) renderFrame(tty *os.File) {
-	var out strings.Builder
+func (s *tuiState) renderFrame(tty *os.File, force bool) {
+	if s.ttyFD > 0 {
+		c, r := queryWinsize(s.ttyFD)
+		if c != s.cols || r != s.rows {
+			s.cols, s.rows = c, r
+			force = true
+		}
+	}
+
+	var raw strings.Builder
 	cfg := s.eng.ConfigSnapshot()
 	cols := s.cols
+	maxCols := max(1, cols-1)
 
 	switch s.view {
 	case viewTimeline:
-		s.renderTimeline(&out, cfg, cols)
+		s.renderTimeline(&raw, cfg, cols)
 	case viewBrowser:
-		s.renderBrowser(&out, cfg, cols)
+		s.renderBrowser(&raw, cfg, cols)
 	case viewJobs:
-		s.renderJobs(&out, cfg, cols)
+		s.renderJobs(&raw, cfg, cols)
 	case viewSettings:
-		s.renderSettings(&out, cfg, cols)
+		s.renderSettings(&raw, cfg, cols)
 	}
 
-	out.WriteString(strings.Repeat("─", cols-1) + "\n")
+	raw.WriteString(strings.Repeat("─", maxCols) + "\n")
 	if s.promptMode != promptNone {
 		if s.promptMode == promptConfirmDelete {
-			out.WriteString(fmt.Sprintf("%s%s %s %s\n", RED_BG, BOLD, s.promptTitle, RESET))
+			raw.WriteString(fmt.Sprintf("%s%s %s %s\n", RED_BG, BOLD, trimDisplayWidth(s.promptTitle, maxCols-2), RESET))
+			raw.WriteString(DIM + "[y: Confirm S3 Delete │ Any other key: Cancel]" + RESET)
 		} else {
 			disp := s.promptBuf
 			if s.promptMode == promptEditSetting && s.settingSelected == 6 {
 				disp = strings.Repeat("*", len(s.promptBuf))
 			}
-			out.WriteString(fmt.Sprintf("%s%s:%s %s█\n", YELLOW+BOLD, s.promptTitle, RESET, disp))
-			out.WriteString(DIM + "[ENTER: Apply │ ESC: Cancel │ CTRL+U: Clear]" + RESET)
+			raw.WriteString(fmt.Sprintf("%s%s:%s %s█\n", YELLOW+BOLD, s.promptTitle, RESET, sanitizeDisplay(disp)))
+			raw.WriteString(DIM + "[ENTER: Apply │ ESC: Cancel │ CTRL+U: Clear]" + RESET)
 		}
 	} else {
 		if s.busyLabel != "" {
-			out.WriteString(fmt.Sprintf("%s⏳ %s%s\n", YELLOW, padOrTrim(s.busyLabel, cols-5), RESET))
+			raw.WriteString(fmt.Sprintf("%s[*] %s%s\n", YELLOW+BOLD, trimDisplayWidth(s.busyLabel, maxCols-4), RESET))
 		} else if s.statusMsg != "" {
 			col := LIME
 			if s.statusIsErr {
 				col = RED + BOLD
 			}
-			out.WriteString(fmt.Sprintf("%s%s%s\n", col, padOrTrim(s.statusMsg, cols-2), RESET))
+			raw.WriteString(fmt.Sprintf("%s%s%s\n", col, trimDisplayWidth(s.statusMsg, maxCols), RESET))
 		} else {
-			out.WriteString("\n")
+			raw.WriteString("\n")
 		}
 		hints := [4]string{
 			"[ ◄/►: Views │ ▲/▼: Select │ ENTER: Browse Files │ 1-9/0: Mount Snap │ /: Filter │ T: Thaw │ c: Client │ r: Refresh │ D: Del │ q: Quit ]",
@@ -1405,17 +1654,45 @@ func (s *tuiState) renderFrame(tty *os.File) {
 			"[ ◄/►: Views │ ▲/▼: Select Job │ r: Poll S3/Glacier Now │ R: Retry Failed │ d: Remove Record │ q: Quit ]",
 			"[ ◄/►: Views │ ▲/▼: Field │ ENTER: Edit/Toggle │ t: Test S3 & SSL Crypto │ s: Save Config (0600) │ q: Quit ]",
 		}
-		out.WriteString(DIM + padOrTrim(hints[s.view], cols-1) + RESET)
+		raw.WriteString(DIM + trimDisplayWidth(hints[s.view], maxCols) + RESET)
 	}
 
-	if s.view != s.lastView {
-		_, _ = tty.WriteString(ansiClearHome)
-		s.lastView = s.view
+	lines := strings.Split(raw.String(), "\n")
+	if len(lines) > s.rows {
+		lines = lines[:s.rows]
 	}
-	_, _ = tty.WriteString(ansiHome + strings.ReplaceAll(out.String(), "\n", ansiClearEOL+"\n") + ansiClearBelow)
+
+	var clamped strings.Builder
+	clamped.Grow(raw.Len() + len(lines)*8)
+	for i, line := range lines {
+		clamped.WriteString(clampANSILine(line, maxCols))
+		clamped.WriteString(ansiClearEOL)
+		if i < len(lines)-1 {
+			clamped.WriteByte('\n')
+		} else if len(lines) < s.rows {
+			clamped.WriteByte('\n')
+			clamped.WriteString(ansiClearBelow)
+		}
+	}
+
+	frameBody := clamped.String()
+	viewChanged := (s.view != s.lastView)
+	if !force && !viewChanged && frameBody == s.lastFrame {
+		return
+	}
+
+	s.lastView = s.view
+	s.lastFrame = frameBody
+
+	prefix := ansiHome
+	if force || viewChanged {
+		prefix = ansiClearHome
+	}
+	_, _ = tty.WriteString(ansiSyncBegin + prefix + frameBody + ansiSyncEnd)
 }
 
 func (s *tuiState) renderTimeline(out *strings.Builder, cfg *Config, cols int) {
+	maxCols := max(20, cols-1)
 	drawTUIHeader(out, "DUMP TIMELINE", viewTimeline, cfg, s.activeClient, s.sslSummary, s.keyFP, cols)
 
 	out.WriteString(BOLD + "[ MOUNTS ] " + RESET)
@@ -1429,14 +1706,14 @@ func (s *tuiState) renderTimeline(out *strings.Builder, cfg *Config, cols int) {
 		if strings.EqualFold(s.mountFilter, m) {
 			c = GREEN + BOLD
 		}
-		out.WriteString(fmt.Sprintf("%s[%d] %s%s  ", c, i+1, m, RESET))
+		out.WriteString(fmt.Sprintf("%s[%d] %s%s  ", c, i+1, sanitizeDisplay(m), RESET))
 	}
 	if s.filterText != "" {
-		out.WriteString(fmt.Sprintf("│ %s[FILTER: /%s]%s ", YELLOW, s.filterText, RESET))
+		out.WriteString(fmt.Sprintf("│ %s[FILTER: /%s]%s ", YELLOW, sanitizeDisplay(s.filterText), RESET))
 	}
-	out.WriteString(fmt.Sprintf("│ %sTier: %s%s\n%s\n", DIM, s.restoreTier, RESET, strings.Repeat("─", cols-1)))
+	out.WriteString(fmt.Sprintf("│ %sTier: %s%s\n%s\n", DIM, s.restoreTier, RESET, strings.Repeat("─", maxCols)))
 	out.WriteString(fmt.Sprintf("%s  %-19s │ %-14s │ %-4s │ %-10s │ %-10s │ %-7s │ %s%s\n%s\n",
-		BOLD, "DUMP TIMESTAMP", "MOUNT", "LVL", "ARCHIVE", "CATALOG", "GLACIER", "AUTH", RESET, strings.Repeat("─", cols-1)))
+		BOLD, "DUMP TIMESTAMP", "MOUNT", "LVL", "ARCHIVE", "CATALOG", "GLACIER", "AUTH", RESET, strings.Repeat("─", maxCols)))
 
 	list := s.filteredTimelineSnapshots()
 	maxRows := s.viewportRows()
@@ -1470,9 +1747,11 @@ func (s *tuiState) renderTimeline(out *strings.Builder, cfg *Config, cols int) {
 		} else if rec.IsComplete() {
 			authStr = YELLOW + "DATA-OK" + RESET
 		}
-		out.WriteString(fmt.Sprintf("%s%s%-19s%s │ %-14s │ %s │ %-10s │ %s │ %s │ %s\n",
+		mntCell := trimDisplayWidth(rec.Meta.MountGuess, 14)
+		mntPad := max(0, 14-displayWidth(mntCell))
+		out.WriteString(fmt.Sprintf("%s%s%-19s%s │ %s%s │ %s │ %-10s │ %s │ %s │ %s\n",
 			prefix, tsStyle, rec.Meta.Timestamp.Format("2006-01-02 15:04:05"), RESET,
-			padOrTrim(rec.Meta.MountGuess, 14), lvlStr, FormatBytes(rec.DataSize),
+			mntCell, strings.Repeat(" ", mntPad), lvlStr, FormatBytes(rec.DataSize),
 			catStr, formatGlacierBadge(rec.GlacierState), authStr))
 	}
 	out.WriteString(strings.Repeat("\n", maxRows-(end-s.timelineScroll)))
@@ -1482,10 +1761,11 @@ func (s *tuiState) renderTimeline(out *strings.Builder, cfg *Config, cols int) {
 	for _, c := range chain {
 		parts = append(parts, fmt.Sprintf("L%d(%s)", c.Meta.Level, c.Meta.Timestamp.Format("01-02 15:04")))
 	}
-	out.WriteString(fmt.Sprintf("%s[ DUMP CHAIN ]%s %s\n", BOLD, RESET, strings.Join(parts, " -> ")))
+	out.WriteString(fmt.Sprintf("%s[ DUMP CHAIN ]%s %s\n", BOLD, RESET, trimDisplayWidth(strings.Join(parts, " -> "), max(10, maxCols-15))))
 }
 
 func (s *tuiState) renderBrowser(out *strings.Builder, cfg *Config, cols int) {
+	maxCols := max(20, cols-1)
 	drawTUIHeader(out, "SNAPSHOT BROWSER", viewBrowser, cfg, s.activeClient, s.sslSummary, s.keyFP, cols)
 	if s.activeSnap == nil {
 		out.WriteString(DIM + "  Select a snapshot on View 1 (DUMP TIMELINE) and press ENTER to browse files." + RESET + strings.Repeat("\n", max(1, s.rows-7)))
@@ -1499,7 +1779,7 @@ func (s *tuiState) renderBrowser(out *strings.Builder, cfg *Config, cols int) {
 		if d == "" {
 			d = "(prompt on restore)"
 		}
-		modeBadge = LIME + BOLD + "NEW_PATH -> " + padOrTrim(d, 26) + RESET
+		modeBadge = LIME + BOLD + "NEW_PATH -> " + trimDisplayWidth(d, 26) + RESET
 	}
 	markedCnt, markedBytes := 0, int64(0)
 	if s.catalogTree != nil {
@@ -1507,15 +1787,15 @@ func (s *tuiState) renderBrowser(out *strings.Builder, cfg *Config, cols int) {
 	}
 
 	out.WriteString(fmt.Sprintf("%sMount:%s %-10s │ %sDate [%d/%d]:%s %s%s (L%d)%s │ %s │ %sTier:%s %s\n",
-		BOLD, RESET, snap.Meta.MountGuess, BOLD, s.browserSnapIdx+1, len(s.browserMountSnaps), RESET,
+		BOLD, RESET, trimDisplayWidth(snap.Meta.MountGuess, 10), BOLD, s.browserSnapIdx+1, len(s.browserMountSnaps), RESET,
 		CYAN+BOLD, snap.Meta.Timestamp.Format("2006-01-02 15:04:05"), snap.Meta.Level, RESET,
 		formatGlacierBadge(snap.GlacierState), DIM, RESET, s.restoreTier))
 	out.WriteString(fmt.Sprintf("%sMode :%s %s │ %sMarked:%s %s%d items (%s)%s",
 		BOLD, RESET, modeBadge, BOLD, RESET, LIME+BOLD, markedCnt, FormatBytes(markedBytes), RESET))
 	if s.filterText != "" {
-		out.WriteString(fmt.Sprintf(" │ %s[FILTER: /%s]%s", YELLOW, s.filterText, RESET))
+		out.WriteString(fmt.Sprintf(" │ %s[FILTER: /%s]%s", YELLOW, sanitizeDisplay(s.filterText), RESET))
 	}
-	out.WriteString("\n" + strings.Repeat("─", cols-1) + "\n")
+	out.WriteString("\n" + strings.Repeat("─", maxCols) + "\n")
 
 	treeRows := s.browserTreeRows()
 	if s.catalogTree == nil || len(s.visibleNodes) == 0 {
@@ -1527,8 +1807,11 @@ func (s *tuiState) renderBrowser(out *strings.Builder, cfg *Config, cols int) {
 	} else {
 		s.browserSelected, s.browserScroll = clampViewport(s.browserSelected, s.browserScroll, len(s.visibleNodes), treeRows)
 		end := min(len(s.visibleNodes), s.browserScroll+treeRows)
-		nameWidth := max(24, cols-44)
+		// Exact row column budget:
+		// cursor(1) + sp(1) + markBox(3) + sp(1) + nameWidth + sp(1) + mode(10) + sp(2) + size(10) + sp(2) + mtime(16) = nameWidth + 47 <= cols - 1
+		nameWidth := max(16, maxCols-47)
 
+		rendered := 0
 		for i := s.browserScroll; i < end; i++ {
 			node := s.visibleNodes[i]
 			cursor, rowHi := " ", ""
@@ -1546,9 +1829,9 @@ func (s *tuiState) renderBrowser(out *strings.Builder, cfg *Config, cols int) {
 			if s.filterText == "" && node.Level > 0 {
 				indent = strings.Repeat("  ", min(10, node.Level))
 			}
-			sym, nameCol, disp := " ", RESET, node.Name
+			sym, nameCol, disp := " ", RESET, sanitizeDisplay(node.Name)
 			if s.filterText != "" && node.RelPath != "" {
-				disp = node.RelPath
+				disp = sanitizeDisplay(node.RelPath)
 			}
 			if node.IsDir {
 				nameCol = BOLD + BLUE
@@ -1565,45 +1848,57 @@ func (s *tuiState) renderBrowser(out *strings.Builder, cfg *Config, cols int) {
 			} else if node.Entry.Type == "l" {
 				nameCol = CYAN
 				if node.Entry.LinkTarget != "" {
-					disp += " -> " + node.Entry.LinkTarget
+					disp += " -> " + sanitizeDisplay(node.Entry.LinkTarget)
 				}
 			}
 			if rowHi != "" {
 				nameCol = rowHi
 			}
 
-			cell := padOrTrim(indent+sym+" "+disp, nameWidth)
-			padSpaces := max(1, nameWidth-utf8.RuneCountInString(cell))
+			cell := trimDisplayWidth(indent+sym+" "+disp, nameWidth)
+			padSpaces := max(0, nameWidth-displayWidth(cell))
 			sz := node.Entry.Size
 			if node.IsDir {
 				sz = node.SubtreeSize
 			}
-			mtimeStr := "—"
+			mtimeStr := "—               "
 			if node.Entry.Mtime > 0 {
 				mtimeStr = time.Unix(node.Entry.Mtime, 0).Format("2006-01-02 15:04")
 			}
 			out.WriteString(fmt.Sprintf("%s %s %s%s%s%s %10s  %10s  %s\n",
 				cursor, markBox, nameCol, cell, RESET, strings.Repeat(" ", padSpaces),
 				node.Entry.ModeString(), FormatBytes(sz), DIM+mtimeStr+RESET))
+			rendered++
 		}
-		out.WriteString(strings.Repeat("\n", treeRows-(end-s.browserScroll)))
+
+		if len(s.catalogTree.Root.Children) == 0 && s.filterText == "" && rendered < treeRows {
+			out.WriteString(DIM + "      (snapshot catalog has 0 file entries — run a new dump to populate)" + RESET + "\n")
+			rendered++
+		}
+		if rendered < treeRows {
+			out.WriteString(strings.Repeat("\n", treeRows-rendered))
+		}
 	}
 
-	out.WriteString(strings.Repeat("─", cols-1) + "\n")
+	out.WriteString(strings.Repeat("─", maxCols) + "\n")
 	if s.browserSelected < 0 || s.browserSelected >= len(s.visibleNodes) {
 		out.WriteString("\n\n")
 		return
 	}
 
 	sel := s.visibleNodes[s.browserSelected]
-	out.WriteString(fmt.Sprintf("%s[ PATH ]%s %s  %s(ino:%d uid:%d gid:%d)%s\n",
-		BOLD, RESET, padOrTrim(filepath.Join(snap.Meta.MountGuess, sel.RelPath), cols-36),
-		DIM, sel.Entry.Inode, sel.Entry.UID, sel.Entry.GID, RESET))
+	metaSuffix := fmt.Sprintf("(ino:%d uid:%d gid:%d)", sel.Entry.Inode, sel.Entry.UID, sel.Entry.GID)
+	pathBudget := max(12, maxCols-11-len(metaSuffix))
+	fullSelPath := sanitizeDisplay(filepath.Join(snap.Meta.MountGuess, sel.RelPath))
+	out.WriteString(fmt.Sprintf("%s[ PATH ]%s %s  %s%s%s\n",
+		BOLD, RESET, trimDisplayWidth(fullSelPath, pathBudget),
+		DIM, metaSuffix, RESET))
 
 	history := s.eng.FileHistory(s.browserMountSnaps, sel.RelPath)
 	startIdx := max(0, min(s.browserSnapIdx-2, len(history)-5))
 	endIdx := min(len(history), startIdx+5)
 	var chips []string
+	usedCols := 19
 	for i := startIdx; i < endIdx; i++ {
 		h := history[i]
 		stTag := "?"
@@ -1616,33 +1911,40 @@ func (s *tuiState) renderBrowser(out *strings.Builder, cfg *Config, cols int) {
 				stTag = FormatBytes(h.Entry.Size)
 			}
 		}
-		chip := fmt.Sprintf("[%s L%d: %s]", h.Snapshot.Meta.Timestamp.Format("01-02 15:04"), h.Snapshot.Meta.Level, stTag)
-		if i == s.browserSnapIdx {
-			chip = WHITE_BG + BOLD + chip + RESET
-		} else if h.CatalogLoaded && h.Present {
-			chip = LIME + chip + RESET
-		} else {
-			chip = DIM + chip + RESET
+		plainChip := fmt.Sprintf("[%s L%d: %s]", h.Snapshot.Meta.Timestamp.Format("01-02 15:04"), h.Snapshot.Meta.Level, stTag)
+		if len(chips) > 0 && usedCols+1+len(plainChip) > maxCols {
+			break
 		}
-		chips = append(chips, chip)
+		usedCols += 1 + len(plainChip)
+		var styled string
+		if i == s.browserSnapIdx {
+			styled = WHITE_BG + BOLD + plainChip + RESET
+		} else if h.CatalogLoaded && h.Present {
+			styled = LIME + plainChip + RESET
+		} else {
+			styled = DIM + plainChip + RESET
+		}
+		chips = append(chips, styled)
 	}
 	out.WriteString(fmt.Sprintf("%s[ VERSIONS ([/]) ]%s %s\n", BOLD, RESET, strings.Join(chips, " ")))
 }
 
 func (s *tuiState) renderJobs(out *strings.Builder, cfg *Config, cols int) {
+	maxCols := max(20, cols-1)
 	drawTUIHeader(out, "JOBS & GLACIER MONITOR", viewJobs, cfg, s.activeClient, s.sslSummary, s.keyFP, cols)
 	jobs := s.eng.JobsSnapshot()
 	maxRows := s.viewportRows()
 
-	out.WriteString(fmt.Sprintf("%s  %-18s │ %-11s │ %-9s │ %-24s │ %s%s\n%s\n",
-		BOLD, "JOB ID", "STATUS", "MODE", "PROGRESS", "ARCHIVE / SPEED", RESET, strings.Repeat("─", cols-1)))
+	out.WriteString(fmt.Sprintf("%s  %-18s │ %-11s │ %-9s │ %-21s │ %s%s\n%s\n",
+		BOLD, "JOB ID", "STATUS", "MODE", "PROGRESS", "ARCHIVE / SPEED", RESET, strings.Repeat("─", maxCols)))
 	if len(jobs) == 0 {
-		out.WriteString(DIM + "  No active or historical restore jobs." + RESET + strings.Repeat("\n", maxRows+2))
+		out.WriteString(DIM + "  No active or historical restore jobs." + RESET + strings.Repeat("\n", maxRows+3))
 		return
 	}
 
 	s.jobsSelected, s.jobsScroll = clampViewport(s.jobsSelected, s.jobsScroll, len(jobs), maxRows)
 	end := min(len(jobs), s.jobsScroll+maxRows)
+	archBudget := max(12, maxCols-76)
 
 	for i := s.jobsScroll; i < end; i++ {
 		j := jobs[i]
@@ -1663,10 +1965,11 @@ func (s *tuiState) renderJobs(out *strings.Builder, cfg *Config, cols int) {
 		if j.SpeedBPS > 0 {
 			speed = fmt.Sprintf(" (%.2f MiB/s)", j.SpeedBPS/1048576.0)
 		}
+		archDisp := trimDisplayWidth(j.Archive.BaseName, max(8, archBudget-len(speed)))
 		out.WriteString(fmt.Sprintf("%s%s%-18s%s │ %s%-11s%s │ %-9s │ %s │ %s%s\n",
-			prefix, idCol, padOrTrim(j.ID, 18), RESET, stCol, j.Status, RESET,
+			prefix, idCol, trimDisplayWidth(j.ID, 18), RESET, stCol, j.Status, RESET,
 			j.Mode, formatProgressBar(j.DoneBytes, j.TotalBytes, 14),
-			padOrTrim(j.Archive.BaseName, 32), DIM+speed+RESET))
+			archDisp, DIM+speed+RESET))
 	}
 	out.WriteString(strings.Repeat("\n", maxRows-(end-s.jobsScroll)))
 
@@ -1679,13 +1982,14 @@ func (s *tuiState) renderJobs(out *strings.Builder, cfg *Config, cols int) {
 	if sel.Error != "" {
 		detail = sel.Error
 	}
-	out.WriteString(strings.Repeat("─", cols-1) + "\n")
+	out.WriteString(strings.Repeat("─", maxCols) + "\n")
 	out.WriteString(fmt.Sprintf("%s[ TARGET ]%s %s │ %sTier:%s %s │ %sUpdated:%s %s\n",
-		BOLD, RESET, padOrTrim(dest, cols-44), DIM, RESET, sel.Tier, DIM, RESET, sel.UpdatedAt.Format("15:04:05")))
-	out.WriteString(fmt.Sprintf("%s[ DETAIL ]%s %s\n", BOLD, RESET, padOrTrim(detail, cols-13)))
+		BOLD, RESET, trimDisplayWidth(dest, max(12, maxCols-44)), DIM, RESET, sel.Tier, DIM, RESET, sel.UpdatedAt.Format("15:04:05")))
+	out.WriteString(fmt.Sprintf("%s[ DETAIL ]%s %s\n", BOLD, RESET, trimDisplayWidth(detail, max(12, maxCols-12))))
 }
 
 func (s *tuiState) renderSettings(out *strings.Builder, cfg *Config, cols int) {
+	maxCols := max(20, cols-1)
 	drawTUIHeader(out, "S3 & SYSTEM CONFIG", viewSettings, cfg, s.activeClient, s.sslSummary, s.keyFP, cols)
 	dirty := GREEN + "SAVED" + RESET
 	if s.cfgDirty {
@@ -1724,6 +2028,7 @@ func (s *tuiState) renderSettings(out *strings.Builder, cfg *Config, cols int) {
 		{"[ Save Configuration to Disk (0600) ]", ""},
 		{"[ Generate / Verify Client 0400 Keyfile ]", ""},
 	}
+	valBudget := max(12, maxCols-31)
 	for i, r := range rows {
 		if i == 12 {
 			out.WriteString("\n")
@@ -1737,12 +2042,14 @@ func (s *tuiState) renderSettings(out *strings.Builder, cfg *Config, cols int) {
 			if i == s.settingSelected {
 				col = WHITE_BG + BOLD
 			}
-			out.WriteString(fmt.Sprintf("%s%s%s%s\n", prefix, col, r[0], RESET))
+			out.WriteString(fmt.Sprintf("%s%s%s%s\n", prefix, col, trimDisplayWidth(r[0], maxCols-3), RESET))
 			continue
 		}
 		val := r[1]
 		if val == "" {
 			val = DIM + "(unset)" + RESET
+		} else {
+			val = trimDisplayWidth(val, valBudget)
 		}
 		out.WriteString(fmt.Sprintf("%s%s%-26s%s : %s\n", prefix, lblStyle, r[0], RESET, val))
 	}

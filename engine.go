@@ -684,6 +684,47 @@ func parseStatToCatalogEntry(mntPath, relPath, fallbackType string, fallbackIno 
 	}
 }
 
+// parseRestoreTVLine parses both OpenBSD `/sbin/restore -t -v` (`"dir     673920\t./account"`)
+// and Linux e2fsprogs `restore -t -v` (`"dir \t    673920\t./account"`) lines without clobbering
+// spaces or tabs embedded inside filenames.
+func parseRestoreTVLine(clean string) (recType string, ino uint64, rawPath string) {
+	var rest string
+	switch {
+	case strings.HasPrefix(clean, "dir") && len(clean) > 3 && (clean[3] == ' ' || clean[3] == '\t'):
+		recType = "dir"
+		rest = clean[3:]
+	case strings.HasPrefix(clean, "leaf") && len(clean) > 4 && (clean[4] == ' ' || clean[4] == '\t'):
+		recType = "leaf"
+		rest = clean[4:]
+	case strings.HasPrefix(clean, "./"):
+		return "leaf", 0, clean
+	default:
+		return "", 0, ""
+	}
+
+	rest = strings.TrimLeft(rest, " \t")
+	digits := 0
+	for digits < len(rest) && rest[digits] >= '0' && rest[digits] <= '9' {
+		digits++
+	}
+	if digits == 0 {
+		return "", 0, ""
+	}
+	parsedIno, err := strconv.ParseUint(rest[:digits], 10, 64)
+	if err != nil {
+		return "", 0, ""
+	}
+	afterIno := rest[digits:]
+	if strings.HasPrefix(afterIno, "\t") {
+		rawPath = afterIno[1:]
+	} else if len(afterIno) > 0 && afterIno[0] == ' ' {
+		rawPath = strings.TrimLeft(afterIno, " ")
+	} else {
+		return "", 0, ""
+	}
+	return recType, parsedIno, rawPath
+}
+
 func parseRestoreTVOutput(r io.Reader, mountPoint string, countAtomic *atomic.Int64) ([]CatalogEntry, error) {
 	var entries []CatalogEntry
 	seen := make(map[string]struct{})
@@ -693,27 +734,13 @@ func parseRestoreTVOutput(r io.Reader, mountPoint string, countAtomic *atomic.In
 		line, err := br.ReadString('\n')
 		if len(line) > 0 {
 			clean := strings.TrimRight(line, "\r\n")
-			var recType string
-			var ino uint64
-			var rawPath string
-
-			parts := strings.SplitN(clean, "\t", 3)
-			if len(parts) == 3 {
-				kind := strings.TrimSpace(parts[0])
-				if kind == "dir" || kind == "leaf" {
-					recType = kind
-					ino, _ = strconv.ParseUint(strings.TrimSpace(parts[1]), 10, 64)
-					rawPath = parts[2]
-				}
-			} else if strings.HasPrefix(clean, "./") {
-				recType = "leaf"
-				rawPath = clean
-			}
+			recType, ino, rawPath := parseRestoreTVLine(clean)
 
 			if rawPath != "" && rawPath != "." {
 				rel := strings.TrimPrefix(rawPath, "./")
 				rel = strings.TrimLeft(rel, "/")
-				if rel != "" &&
+				rel = strings.TrimRight(rel, "/")
+				if rel != "" && rel != "." &&
 					!strings.HasPrefix(rel, ".kerr_stage_") &&
 					!strings.HasPrefix(rel, ".kerr_btrfs_snap_") {
 					if _, dup := seen[rel]; !dup {
@@ -746,6 +773,9 @@ func encodeCatalogZstd(entries []CatalogEntry) ([]byte, error) {
 			return nil, fmt.Errorf("encode catalog entry %q: %w", ent.Path, err)
 		}
 	}
+	if rawJSONL.Len() == 0 {
+		rawJSONL.WriteByte('\n')
+	}
 
 	var compressed bytes.Buffer
 	zw, err := zstd.NewWriter(&compressed, zstd.WithEncoderLevel(zstd.SpeedBestCompression))
@@ -763,6 +793,9 @@ func encodeCatalogZstd(entries []CatalogEntry) ([]byte, error) {
 }
 
 func decodeCatalogZstd(compressed []byte) ([]CatalogEntry, error) {
+	if len(compressed) == 0 {
+		return nil, nil
+	}
 	zr, err := zstd.NewReader(bytes.NewReader(compressed))
 	if err != nil {
 		return nil, fmt.Errorf("open zstd catalog reader: %w", err)
