@@ -164,6 +164,9 @@ func BuildRestoreCmd(ctx context.Context, magicHeader []byte, stageDir string, _
 	if len(magicHeader) >= 8 && string(magicHeader[:8]) == "xFSdUmP\x00" {
 		return nil, errors.New("archive is a Linux xfsdump stream; restore on a Linux host with xfsrestore")
 	}
+	if len(magicHeader) >= 262 && string(magicHeader[257:262]) == "ustar" {
+		return nil, errors.New("archive is a Linux btrfs tar stream; restore on a Linux host with GNU tar")
+	}
 	if _, err := os.Stat(openbsdRestoreBin); err != nil {
 		return nil, fmt.Errorf("missing %s: %w", openbsdRestoreBin, err)
 	}
@@ -182,6 +185,11 @@ func BuildRestoreCmd(ctx context.Context, magicHeader []byte, stageDir string, _
 	cmd.Dir = stageDir
 	cmd.SysProcAttr = &unix.SysProcAttr{Setsid: true}
 	return cmd, nil
+}
+
+// IsBenignRestoreExit reports whether a non-zero restore subprocess exit is an expected missing-member notice.
+func IsBenignRestoreExit(_ *exec.Cmd, _ error, _ string, _ []string, _ bool) bool {
+	return false
 }
 
 // ProbeHostTools reports OpenBSD backup binaries for `kerr -S`.

@@ -7,9 +7,9 @@
 
 - **Security First:** Applies end-to-end encryption using pure-Go `zstd`, `ChaCha20` (via `PBKDF2-HMAC-SHA256` with 100,000 iterations), and domain-bound `HMAC-SHA256` authentication records. Everything is encrypted and authenticated before reaching S3 targets.
 - **Storage Efficiency:** Uploads large, encrypted filesystem dumps directly to low-cost S3 Glacier `DEEP_ARCHIVE` tiers while concurrently storing small, encrypted JSONL file/inode catalogs in S3 `STANDARD` for instant terminal browsing and point-in-time recovery.
-- **Native Tool Integration:** Relies on time-tested OS native dump drivers rather than reinventing filesystem traversal:
+- **Native Tool Integration:** Relies on time-tested OS native dump and snapshot drivers rather than reinventing filesystem traversal:
   - **OpenBSD:** Backs up `ffs` partitions via base `/sbin/dump` and `/sbin/restore`.
-  - **Linux:** Backs up `ext2`/`ext3`/`ext4` partitions via standard `dump`/`restore` and `xfs` partitions via `xfsdump`/`xfsrestore`.
+  - **Linux:** Backs up `ext2`/`ext3`/`ext4` partitions via standard `dump`/`restore`, `xfs` partitions via `xfsdump`/`xfsrestore`, and `btrfs` subvolumes via atomic read-only `btrfs subvolume snapshot -r` + GNU `tar` (`pax`).
 - **Zero Dependencies:** Compiles as a completely static binary (`CGO_ENABLED=0`), requiring no external shared libraries or CGO to operate and enabling clean cross-compilation between Linux and OpenBSD.
 
 ### Terminal Interface Layout
@@ -22,7 +22,7 @@ The interactive terminal UI is organized into four main views:
 
 ### Emergency Recovery
 
-Because Kerr wraps standard OS streams and ciphers, you do not need the `kerr` binary to salvage data during a bare-metal disaster—archives can be manually authenticated, decrypted, and extracted using generic `openssl`, `zstd`, and `restore`/`xfsrestore` commands (see Section 9).
+Because Kerr wraps standard OS streams and ciphers, you do not need the `kerr` binary to salvage data during a bare-metal disaster—archives can be manually authenticated, decrypted, and extracted using generic `openssl`, `zstd`, and `restore`/`xfsrestore`/`tar` commands (see Section 9).
 
 ---
 
@@ -37,27 +37,28 @@ Kerr requires **zero third-party packages or ports at runtime** on OpenBSD—onl
 ### Linux
 Kerr automatically detects filesystem types from `/proc/self/mountinfo` and selects the matching dump/restore driver and SSL provider:
 - **Supported Filesystems:**
-  * `ext2`, `ext3`, `ext4` via `dump(8)` and `restore(8)`
-  * `xfs` via `xfsdump(8)` and `xfsrestore(8)` (auto-detected on restore via the `xFSdUmP\0` stream magic header)
+  - `ext2`, `ext3`, `ext4` via `dump(8)` and `restore(8)`
+  - `xfs` via `xfsdump(8)` and `xfsrestore(8)` (auto-detected on restore via the `xFSdUmP\0` stream magic header)
+  - `btrfs` subvolume roots via atomic read-only `btrfs subvolume snapshot -r` and GNU `tar(1)` (`--format=pax` with xattrs, ACLs, numeric owners, and automatic snapshot cleanup; auto-detected on restore via the `ustar` header without crossing child subvolume boundaries)
 - **SSL / Crypto Engine:** Works with either system **OpenSSL** (`-chacha20`) or **LibreSSL** (`-chacha`, including automatic detection of `/opt/kerr/bin/openssl` + `/opt/kerr/lib`)
-- **Dump State:** `/var/lib/dumpdates` and `/var/lib/xfsdump/inventory`
+- **Dump State:** `/var/lib/dumpdates` (including subvolume-qualified `/dev/sdXN[/subvol]` entries for `btrfs`) and `/var/lib/xfsdump/inventory`
 
 #### Installing Runtime Tools on Linux
 
-Install `openssl` plus `dump` (for `ext2`/`ext3`/`ext4`) and/or `xfsdump` (for `xfs`):
+Install `openssl` plus `dump` (for `ext2`/`ext3`/`ext4`), `xfsdump` (for `xfs`), and/or `btrfs-progs` + GNU `tar` (for `btrfs`):
 
 ```sh
 # Debian / Ubuntu
-sudo apt update && sudo apt install -y openssl dump xfsdump
+sudo apt update && sudo apt install -y openssl dump xfsdump btrfs-progs tar
 
 # RHEL / Rocky / AlmaLinux / Fedora
-sudo dnf install -y openssl dump xfsdump
+sudo dnf install -y openssl dump xfsdump btrfs-progs tar
 
 # Arch Linux
-sudo pacman -S --needed openssl dump xfsdump
+sudo pacman -S --needed openssl dump xfsdump btrfs-progs tar
 
 # Alpine Linux
-sudo apk add openssl dump xfsdump
+sudo apk add openssl dump xfsdump btrfs-progs tar
 ```
 
 > **Note on OpenSSL vs. LibreSSL Stream Interoperability:**  
@@ -130,7 +131,7 @@ sudo install -d -o root -g root -m 0700 /etc/kerr.d /var/db/kerr /var/db/kerr/jo
 | `/var/run/kerr.lock` | `0600` | Kernel `flock(2)` lockfile preventing concurrent local dump/restore runs |
 | `/var/log/kerr` | `0600` | Operational and cryptographic verification audit log |
 | `/etc/dumpdates` | `0664` | OpenBSD `dump(8)` incremental level timestamps |
-| `/var/lib/dumpdates` | `0664` | Linux `dump(8)` & `xfsdump(8)` incremental level timestamps |
+| `/var/lib/dumpdates` | `0664` | Linux `dump(8)`, `xfsdump(8)`, & `btrfs` incremental level timestamps |
 | `/var/lib/xfsdump/inventory` | `0755` | Linux `xfsdump(8)` session/media inventory |
 
 ---
@@ -191,7 +192,7 @@ Kerr on Linux automatically probes `/opt/kerr/bin/openssl` and injects `LD_LIBRA
 
 ### S3 Object Layout per Snapshot
 Each backup writes four objects under `s3://{bucket}/{client}/`:
-- `{timestamp}_{client}{mount}_{level}.zst.dat` (`DEEP_ARCHIVE`) — Compressed, encrypted `dump` / `xfsdump` stream
+- `{timestamp}_{client}{mount}_{level}.zst.dat` (`DEEP_ARCHIVE`) — Compressed, encrypted `dump` / `xfsdump` / `btrfs` (`tar`) stream
 - `{timestamp}_{client}{mount}_{level}.hmac` (`STANDARD`) — Domain-bound `HMAC-SHA256` authentication record for the archive
 - `{timestamp}_{client}{mount}_{level}_list.zst.dat` (`STANDARD`) — Compressed, encrypted JSONL file/inode catalog
 - `{timestamp}_{client}{mount}_{level}_list.hmac` (`STANDARD`) — Domain-bound `HMAC-SHA256` authentication record for the catalog
@@ -270,6 +271,8 @@ ext dump   : READY — /usr/sbin/dump
 ext restore: READY — /usr/sbin/restore
 xfsdump    : READY — /usr/sbin/xfsdump
 xfsrestore : READY — /usr/sbin/xfsrestore
+btrfs      : READY — /usr/bin/btrfs
+btrfs tar  : READY — /usr/bin/tar (GNU tar)
 s3         : PASS — s3://your-kerr-backup-bucket/myhost/ reachable (ap-southeast-2)
 ```
 
@@ -285,8 +288,8 @@ Inspect supported filesystems on your host before scheduling backups:
 # OpenBSD (FFS partitions)
 mount -t ffs
 
-# Linux (ext2/ext3/ext4 and XFS partitions)
-findmnt -t ext2,ext3,ext4,xfs
+# Linux (ext2/ext3/ext4, XFS, and Btrfs subvolumes)
+findmnt -t ext2,ext3,ext4,xfs,btrfs
 ```
 
 Add tiered backup schedules and periodic Glacier restore execution to `root`'s crontab (`doas crontab -e` or `sudo crontab -e`):
@@ -319,29 +322,29 @@ Add tiered backup schedules and periodic Glacier restore execution to `root`'s c
 
 - **Global Keys**: `Left` / `Right` arrows (or `Tab`) switch across the 4 views; `q` or `Ctrl+C` exits cleanly.
 - **View 1 — Dump Timeline**:
-  * `1`–`9`: Quick-filter by mountpoint (`0` shows `ALL`).
-  * `/`: Regex or substring filter across snapshots.
-  * `c`: Cycle or enter another client hostname prefix in the bucket.
-  * `t` / `T`: Toggle default Glacier tier (`Bulk` / `Standard`) or submit a thaw request (`T`) for the highlighted archive.
-  * `D`: Delete the highlighted snapshot bundle (requires `y` confirmation).
-  * `Enter`: Load the snapshot's S3 `STANDARD` catalog into the Snapshot Browser.
+  - `1`–`9`: Quick-filter by mountpoint (`0` shows `ALL`).
+  - `/`: Regex or substring filter across snapshots.
+  - `c`: Cycle or enter another client hostname prefix in the bucket.
+  - `t` / `T`: Toggle default Glacier tier (`Bulk` / `Standard`) or submit a thaw request (`T`) for the highlighted archive.
+  - `D`: Delete the highlighted snapshot bundle (requires `y` confirmation).
+  - `Enter`: Load the snapshot's S3 `STANDARD` catalog into the Snapshot Browser.
 - **View 2 — Snapshot Browser & Time-Travel**:
-  * `[` and `]`: Step **older** (`[`) or **newer** (`]`) across dump dates for the active mountpoint while keeping your cursor anchored on the current file/folder and updating the `[ VERSIONS ]` strip.
-  * `p`: Preload and verify all S3 `STANDARD` catalogs for the active mountpoint so `[ VERSIONS ]` populates across all dates.
-  * `Enter`: Expand/collapse directories (or jump to the highlighted item inside the tree when a `/` filter is active).
-  * `Space` / `u`: Toggle `[✓]` restore marks on individual files or entire directory subtrees (`u` clears all marks).
-  * `m` / `o`: Switch between **OVERWRITE** and **NEW_PATH** restore modes (`o` sets the alternate filename, target directory, or suffix such as `.restored`).
-  * `x` / `X`: Queue and start a staged, HMAC-verified restore (`restore` or `xfsrestore`) for the active snapshot (`x`) or the full chronological `L0 -> Ln` dump chain (`X`).
+  - `[` and `]`: Step **older** (`[`) or **newer** (`]`) across dump dates for the active mountpoint while keeping your cursor anchored on the current file/folder and updating the `[ VERSIONS ]` strip.
+  - `p`: Preload and verify all S3 `STANDARD` catalogs for the active mountpoint so `[ VERSIONS ]` populates across all dates.
+  - `Enter`: Expand/collapse directories (or jump to the highlighted item inside the tree when a `/` filter is active).
+  - `Space` / `u`: Toggle `[✓]` restore marks on individual files or entire directory subtrees (`u` clears all marks).
+  - `m` / `o`: Switch between **OVERWRITE** and **NEW_PATH** restore modes (`o` sets the alternate filename, target directory, or suffix such as `.restored`).
+  - `x` / `X`: Queue and start a staged, HMAC-verified restore (`restore`, `xfsrestore`, or `tar`) for the active snapshot (`x`) or the full chronological `L0 -> Ln` dump chain (`X`).
 - **View 3 — Jobs & Glacier Monitor**:
-  * `r`: Poll S3 `HeadObject` thaw status and run ready jobs immediately.
-  * `R` / `d`: Retry a failed job (`R`) or remove a finished job record (`d`).
+  - `r`: Poll S3 `HeadObject` thaw status and run ready jobs immediately.
+  - `R` / `d`: Retry a failed job (`R`) or remove a finished job record (`d`).
 - **View 4 — S3 & System Config**:
-  * `Enter` / `Space`: Edit S3, keyfile, or SSL binary/`LD_LIBRARY_PATH` fields; `t` runs self-tests; `s` saves `/etc/kerr.d/config.json` (`0600`).
+  - `Enter` / `Space`: Edit S3, keyfile, or SSL binary/`LD_LIBRARY_PATH` fields; `t` runs self-tests; `s` saves `/etc/kerr.d/config.json` (`0600`).
 
 ### Headless CLI Commands
 
 ```sh
-# Dump /srv/xfsdata (XFS on Linux) or /home (FFS on OpenBSD / ext4 on Linux) at Level 0
+# Dump / (Btrfs on Linux), /srv/xfsdata (XFS on Linux), or /home (FFS on OpenBSD / ext4 on Linux) at Level 0
 kerr -m /srv/xfsdata -d 0
 
 # Override SSL binary on the command line if testing a custom build
@@ -350,7 +353,7 @@ kerr -O /opt/kerr/bin/openssl -S
 # Query S3 objects and live Glacier thaw status (FROZEN / THAWING / READY)
 kerr -q ALL
 
-# Restore a full archive to an alternate directory (auto-detects restore vs xfsrestore)
+# Restore a full archive to an alternate directory (auto-detects restore, xfsrestore, or tar)
 kerr -m /srv/xfsdata -r 2026-11-14_02:30:00_myhost_srv_xfsdata_0.zst.dat -t Standard -o /srv/xfsdata/restore_test
 
 # Delete an obsolete snapshot bundle (archive, catalog, and both .hmac files)
@@ -361,7 +364,7 @@ kerr -D 2026-11-14_02:30:00_myhost_srv_xfsdata_0
 
 ## 9. Emergency Bare-Metal Recovery (Without `kerr` Binary)
 
-Every archive can be manually authenticated and extracted using standard OS utilities (`openssl`, `zstd`, and `restore` or `xfsrestore`).
+Every archive can be manually authenticated and extracted using standard OS utilities (`openssl`, `zstd`, and `restore`, `xfsrestore`, or `tar`).
 
 ### Step 1: Verify Domain-Bound `HMAC-SHA256` Before Touching Disk
 
@@ -387,7 +390,7 @@ head -c 64 "$KEYFILE" | \
   zstd -d | /sbin/restore -rf -
 ```
 
-### Step 2B: Decrypt & Extract on Linux (`ext2/3/4` or `xfs`)
+### Step 2B: Decrypt & Extract on Linux (`ext2/3/4`, `xfs`, or `btrfs`)
 
 Set `CIPHER="-chacha20"` when decrypting with OpenSSL, or `CIPHER="-chacha"` when decrypting with LibreSSL:
 
@@ -405,4 +408,9 @@ head -c 64 "$KEYFILE" | \
 head -c 64 "$KEYFILE" | \
   openssl enc "$CIPHER" -pbkdf2 -iter 100000 -d -pass stdin -in "/tmp/${ARCHIVE}" | \
   zstd -d | xfsrestore -F -J - /mnt/recovery
+
+# For Btrfs tar archives:
+head -c 64 "$KEYFILE" | \
+  openssl enc "$CIPHER" -pbkdf2 -iter 100000 -d -pass stdin -in "/tmp/${ARCHIVE}" | \
+  zstd -d | tar --numeric-owner --xattrs --xattrs-include='*' --acls -xpf - -C /mnt/recovery
 ```

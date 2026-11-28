@@ -42,13 +42,15 @@ const (
 	MaxCatalogBytes = 256 * 1024 * 1024
 )
 
-// DumpPipeline encapsulates OS- and filesystem-specific dump and TOC subprocesses.
+// DumpPipeline encapsulates OS- and filesystem-specific dump, TOC, and snapshot cleanup hooks.
 type DumpPipeline struct {
 	DriverName      string
 	DumpCmd         *exec.Cmd
 	TocCmd          *exec.Cmd
 	ParseTOC        func(r io.Reader, mountPoint string, countAtomic *atomic.Int64) ([]CatalogEntry, error)
+	CatalogRoot     string
 	RecordDumpDates bool
+	Cleanup         func() error
 }
 
 // FormatBytes formats a byte count into human-readable IEC units.
@@ -711,7 +713,9 @@ func parseRestoreTVOutput(r io.Reader, mountPoint string, countAtomic *atomic.In
 			if rawPath != "" && rawPath != "." {
 				rel := strings.TrimPrefix(rawPath, "./")
 				rel = strings.TrimLeft(rel, "/")
-				if rel != "" && !strings.HasPrefix(rel, ".kerr_stage_") {
+				if rel != "" &&
+					!strings.HasPrefix(rel, ".kerr_stage_") &&
+					!strings.HasPrefix(rel, ".kerr_btrfs_snap_") {
 					if _, dup := seen[rel]; !dup {
 						seen[rel] = struct{}{}
 						ent := parseStatToCatalogEntry(mountPoint, rel, recType, ino)
@@ -825,9 +829,10 @@ func writeAtomic0600(path string, data []byte) error {
 	return nil
 }
 
-// RunDump executes a full or incremental filesystem dump (OpenBSD FFS dump, Linux ext2/3/4 dump, or Linux XFS xfsdump),
-// builds an exact S3 Standard catalog, encrypts via ChaCha20+PBKDF2, signs with domain-bound HMAC-SHA256,
-// and streams to S3 DEEP_ARCHIVE. Returns (meta, changed=false, nil) if incremental scan found zero modified inodes.
+// RunDump executes a full or incremental filesystem dump (OpenBSD FFS dump, Linux ext2/3/4 dump, Linux XFS xfsdump,
+// or Linux btrfs read-only snapshot + GNU tar), builds an exact S3 Standard catalog, encrypts via ChaCha20+PBKDF2,
+// signs with domain-bound HMAC-SHA256, and streams to S3 DEEP_ARCHIVE. Returns (meta, changed=false, nil) if
+// incremental scan found zero modified inodes.
 func (e *Engine) RunDump(ctx context.Context, mountPoint string, level int, onProgress func(DumpProgress)) (*ArchiveMeta, bool, error) {
 	if level < 0 || level > 9 {
 		return nil, false, fmt.Errorf("invalid dump level %d (must be 0..9)", level)
@@ -901,6 +906,23 @@ func (e *Engine) RunDump(ctx context.Context, mountPoint string, level int, onPr
 		return nil, true, err
 	}
 
+	var cleanupOnce sync.Once
+	cleanupPipe := func() {
+		if pipe != nil && pipe.Cleanup != nil {
+			cleanupOnce.Do(func() {
+				if cErr := pipe.Cleanup(); cErr != nil {
+					Logf(cfg, "warning: pipeline cleanup (%s) failed: %v", pipe.DriverName, cErr)
+				}
+			})
+		}
+	}
+	defer cleanupPipe()
+
+	catalogRoot := mnt.MountPoint
+	if strings.TrimSpace(pipe.CatalogRoot) != "" {
+		catalogRoot = pipe.CatalogRoot
+	}
+
 	Logf(cfg, "starting dump (%s): archive=%s mount=%s level=%d ssl=%q est_bytes=%d",
 		pipe.DriverName, meta.BaseName, mnt.MountPoint, level, sslRT.Summary(), estBytes)
 
@@ -959,8 +981,8 @@ func (e *Engine) RunDump(ctx context.Context, mountPoint string, level int, onPr
 	}
 	catCh := make(chan catResult, 1)
 	go func() {
-		entries, parseErr := pipe.ParseTOC(tocStdout, mnt.MountPoint, &catalogCount)
-		// Close catPipeR once TOC reader completes (early on BSD/ext dump Phase III, or at EOF on xfsdump).
+		entries, parseErr := pipe.ParseTOC(tocStdout, catalogRoot, &catalogCount)
+		// Close catPipeR once TOC reader completes (early on BSD/ext dump Phase III, or at EOF on xfsdump/tar).
 		_ = catPipeR.Close()
 		waitErr := pipe.TocCmd.Wait()
 		if parseErr == nil && waitErr != nil {
@@ -976,6 +998,10 @@ func (e *Engine) RunDump(ctx context.Context, mountPoint string, level int, onPr
 		if zErr != nil {
 			_ = catPipeW.Close()
 			_ = encPlainW.CloseWithError(zErr)
+			if pipe.DumpCmd.Process != nil {
+				_ = pipe.DumpCmd.Process.Kill()
+			}
+			_ = pipe.DumpCmd.Wait()
 			pumpErrCh <- zErr
 			return
 		}
@@ -1091,6 +1117,7 @@ func (e *Engine) RunDump(ctx context.Context, mountPoint string, level int, onPr
 	}
 
 	catRes := <-catCh
+	cleanupPipe()
 	if catRes.err != nil {
 		return nil, true, catRes.err
 	}
@@ -1645,7 +1672,9 @@ func commitNode(src, dst string, count *int) error {
 	}
 	for _, de := range entries {
 		name := de.Name()
-		if name == "restoresymtable" || strings.HasPrefix(name, "xfsrestorehousekeeping") {
+		if name == "restoresymtable" ||
+			strings.HasPrefix(name, "xfsrestorehousekeeping") ||
+			strings.HasPrefix(name, ".kerr_btrfs_snap_") {
 			continue
 		}
 		if err := commitNode(filepath.Join(src, name), filepath.Join(dst, name), count); err != nil {
@@ -1876,9 +1905,9 @@ func (e *Engine) stepJob(ctx context.Context, id string, onProgress func(Restore
 	}
 	defer zstdDec.Close()
 
-	// Peek decompressed magic header (without consuming bytes) so Linux auto-selects restore vs xfsrestore
+	// Peek 512-byte decompressed header (without consuming bytes) so Linux auto-selects restore, xfsrestore, or GNU tar
 	peekReader := bufio.NewReaderSize(zstdDec, 64*1024)
-	magicHeader, peekErr := peekReader.Peek(16)
+	magicHeader, peekErr := peekReader.Peek(512)
 	if len(magicHeader) == 0 && peekErr != nil && peekErr != io.EOF {
 		snap = e.updateJob(id, true, func(j *RestoreJob) {
 			j.Status = JobFailed
@@ -1956,7 +1985,7 @@ func (e *Engine) stepJob(ctx context.Context, id string, onProgress func(Restore
 	_ = resStdinR.Close()
 	copyErr := <-copyErrCh
 
-	if restoreWaitErr != nil {
+	if restoreWaitErr != nil && !IsBenignRestoreExit(restoreCmd, restoreWaitErr, restoreStderr.String(), jobSnap.MarkedPaths, jobSnap.FullSnapshot) {
 		close(stopProg)
 		progWG.Wait()
 		errMsg := fmt.Errorf("%s failed: %w (%s)", filepath.Base(restoreCmd.Path), restoreWaitErr, strings.TrimSpace(restoreStderr.String()))

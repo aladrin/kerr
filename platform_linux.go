@@ -12,9 +12,11 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync/atomic"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -25,7 +27,8 @@ const (
 	DefaultOpenSSLBin    = ""
 	DefaultLDLibraryPath = "/opt/kerr/lib"
 
-	xfsDumpMagic = "xFSdUmP\x00"
+	xfsDumpMagic       = "xFSdUmP\x00"
+	btrfsSubvolRootIno = 256
 )
 
 func getTermios(fd int) (*unix.Termios, error) {
@@ -56,6 +59,33 @@ func resolveSysBin(name string, extraDirs ...string) (string, error) {
 		return p, nil
 	}
 	return "", fmt.Errorf("%s binary not found in system paths", name)
+}
+
+// resolveGNUTarBin locates a GNU tar binary required for pax/xattr/ACL/literal-TOC btrfs streams.
+func resolveGNUTarBin() (string, error) {
+	var candidates []string
+	for _, name := range []string{"gtar", "tar"} {
+		if p, err := resolveSysBin(name); err == nil {
+			candidates = append(candidates, p)
+		}
+	}
+	seen := make(map[string]bool)
+	var lastFound string
+	for _, bin := range candidates {
+		if bin == "" || seen[bin] {
+			continue
+		}
+		seen[bin] = true
+		lastFound = bin
+		out, err := exec.Command(bin, "--version").CombinedOutput()
+		if err == nil && strings.Contains(string(out), "GNU tar") {
+			return bin, nil
+		}
+	}
+	if lastFound != "" {
+		return "", fmt.Errorf("%s is not GNU tar (install GNU tar package)", lastFound)
+	}
+	return "", errors.New("tar binary not found in system paths")
 }
 
 // ResolveSSLRuntime locates and validates either LibreSSL or OpenSSL on Linux,
@@ -219,6 +249,7 @@ func ListMounts() ([]MountInfo, error) {
 			continue
 		}
 
+		subvolRoot := filepath.Clean(unescapeMountField(leftFields[3]))
 		mntPoint := filepath.Clean(unescapeMountField(leftFields[4]))
 		mntOpts := leftFields[5]
 		fsType := unescapeMountField(rightFields[0])
@@ -238,6 +269,7 @@ func ListMounts() ([]MountInfo, error) {
 			RawDevice:       deriveRawDevice(canonDev),
 			DUID:            uuidMap[canonDev],
 			FSType:          fsType,
+			SubvolRoot:      subvolRoot,
 			Options:         mntOpts,
 		}
 		var st unix.Stat_t
@@ -261,7 +293,8 @@ func isExtDumpFS(fsType string) bool {
 	}
 }
 
-// ValidateDumpMount verifies the Linux mountpoint uses ext2/ext3/ext4 or xfs and required tools are installed.
+// ValidateDumpMount verifies the Linux mountpoint uses ext2/ext3/ext4, xfs, or btrfs (subvolume root)
+// and that the required native runtime tools are installed.
 func ValidateDumpMount(mnt *MountInfo) error {
 	if mnt == nil {
 		return errors.New("nil mount info")
@@ -285,19 +318,179 @@ func ValidateDumpMount(mnt *MountInfo) error {
 		}
 		return nil
 
+	case mnt.FSType == "btrfs":
+		var st unix.Stat_t
+		if err := unix.Stat(mnt.MountPoint, &st); err != nil {
+			return fmt.Errorf("stat btrfs mount %s: %w", mnt.MountPoint, err)
+		}
+		if st.Ino != btrfsSubvolRootIno {
+			return fmt.Errorf("btrfs mount %s is a directory bind mount (ino=%d), not a btrfs subvolume root", mnt.MountPoint, st.Ino)
+		}
+		if _, err := resolveSysBin("btrfs"); err != nil {
+			return fmt.Errorf("btrfs filesystem %s requires btrfs-progs (btrfs): %w", mnt.MountPoint, err)
+		}
+		if _, err := resolveGNUTarBin(); err != nil {
+			return fmt.Errorf("btrfs filesystem %s requires GNU tar: %w", mnt.MountPoint, err)
+		}
+		return nil
+
 	default:
-		return fmt.Errorf("%s is %s (Linux kerr supports ext2/ext3/ext4 via dump and xfs via xfsdump)", mnt.MountPoint, mnt.FSType)
+		return fmt.Errorf("%s is %s (Linux kerr supports ext2/ext3/ext4 via dump, xfs via xfsdump, and btrfs via btrfs snapshot + GNU tar)", mnt.MountPoint, mnt.FSType)
 	}
 }
 
-// BuildDumpPipeline constructs either an ext2/3/4 `dump`/`restore` pipeline or an XFS `xfsdump`/`xfsrestore` pipeline.
+func deleteBtrfsSnapshot(btrfsBin, snapDir string) error {
+	if _, err := os.Lstat(snapDir); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+	}
+	delCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(delCtx, btrfsBin, "subvolume", "delete", snapDir).CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("btrfs subvolume delete %s: %w (%s)", snapDir, err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+func sweepStaleBtrfsSnapshots(cfg *Config, btrfsBin, mountPoint string) {
+	entries, err := os.ReadDir(mountPoint)
+	if err != nil {
+		return
+	}
+	for _, de := range entries {
+		name := de.Name()
+		if !strings.HasPrefix(name, ".kerr_btrfs_snap_") {
+			continue
+		}
+		full := filepath.Join(mountPoint, name)
+		if dErr := deleteBtrfsSnapshot(btrfsBin, full); dErr != nil {
+			Logf(cfg, "warning: failed to clean stale btrfs snapshot %s: %v", full, dErr)
+		} else {
+			Logf(cfg, "cleaned stale btrfs snapshot %s", full)
+		}
+	}
+}
+
+func buildBtrfsIncrementalList(snapDir string, since time.Time, dbDir string) (string, error) {
+	var rootStat unix.Stat_t
+	if err := unix.Lstat(snapDir, &rootStat); err != nil {
+		return "", fmt.Errorf("lstat btrfs snapshot %s: %w", snapDir, err)
+	}
+	snapDevID := uint64(rootStat.Dev)
+
+	if err := os.MkdirAll(dbDir, 0700); err != nil {
+		return "", fmt.Errorf("mkdir db dir %s: %w", dbDir, err)
+	}
+	tmpFile, err := os.CreateTemp(dbDir, ".btrfs_inc_*.list")
+	if err != nil {
+		return "", fmt.Errorf("create incremental file list: %w", err)
+	}
+	listPath := tmpFile.Name()
+	ok := false
+	defer func() {
+		if !ok {
+			_ = tmpFile.Close()
+			_ = os.Remove(listPath)
+		}
+	}()
+	if err := tmpFile.Chmod(0600); err != nil {
+		return "", fmt.Errorf("chmod incremental file list: %w", err)
+	}
+
+	bw := bufio.NewWriterSize(tmpFile, 128*1024)
+	writeEntry := func(rel string) error {
+		if _, err := bw.WriteString("./"); err != nil {
+			return err
+		}
+		if _, err := bw.WriteString(rel); err != nil {
+			return err
+		}
+		return bw.WriteByte(0)
+	}
+
+	var walkDir func(absDir, relDir string) error
+	walkDir = func(absDir, relDir string) error {
+		f, err := os.Open(absDir)
+		if err != nil {
+			if os.IsPermission(err) || os.IsNotExist(err) {
+				return nil
+			}
+			return err
+		}
+		names, readErr := f.Readdirnames(-1)
+		_ = f.Close()
+		if readErr != nil {
+			return nil
+		}
+		sort.Strings(names)
+
+		for _, name := range names {
+			if strings.HasPrefix(name, ".kerr_stage_") ||
+				strings.HasPrefix(name, ".kerr_btrfs_snap_") ||
+				strings.HasPrefix(name, "xfsrestorehousekeeping") {
+				continue
+			}
+			fullPath := filepath.Join(absDir, name)
+			var st unix.Stat_t
+			if err := unix.Lstat(fullPath, &st); err != nil {
+				continue
+			}
+			if uint64(st.Dev) != snapDevID {
+				continue
+			}
+			ftype := uint32(st.Mode) & unix.S_IFMT
+			if ftype == unix.S_IFSOCK {
+				continue
+			}
+
+			relPath := name
+			if relDir != "" {
+				relPath = relDir + "/" + name
+			}
+
+			mtime := time.Unix(int64(st.Mtim.Sec), int64(st.Mtim.Nsec))
+			ctime := time.Unix(int64(st.Ctim.Sec), int64(st.Ctim.Nsec))
+			if since.IsZero() || mtime.After(since) || ctime.After(since) {
+				if err := writeEntry(relPath); err != nil {
+					return err
+				}
+			}
+
+			if ftype == unix.S_IFDIR {
+				if err := walkDir(fullPath, relPath); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}
+
+	if err := walkDir(snapDir, ""); err != nil {
+		return "", err
+	}
+	if err := bw.Flush(); err != nil {
+		return "", err
+	}
+	if err := tmpFile.Close(); err != nil {
+		return "", err
+	}
+	ok = true
+	return listPath, nil
+}
+
+// BuildDumpPipeline constructs an ext2/3/4 `dump`/`restore` pipeline, an XFS `xfsdump`/`xfsrestore` pipeline,
+// or an atomic read-only `btrfs subvolume snapshot -r` + GNU `tar` (`pax`) pipeline.
 func BuildDumpPipeline(ctx context.Context, cfg *Config, mnt *MountInfo, meta ArchiveMeta, level int) (*DumpPipeline, error) {
 	if err := ValidateDumpMount(mnt); err != nil {
 		return nil, err
 	}
 	dumpDatesFile := DefaultDumpDatesPath
+	dbDir := DefaultDBDir
 	if cfg != nil {
 		dumpDatesFile = cfg.EffectiveDumpDatesPath()
+		dbDir = cfg.EffectiveDBDir()
 	}
 	if err := os.MkdirAll(filepath.Dir(dumpDatesFile), 0755); err == nil {
 		if f, oErr := os.OpenFile(dumpDatesFile, os.O_CREATE|os.O_RDWR, 0664); oErr == nil {
@@ -335,6 +528,95 @@ func BuildDumpPipeline(ctx context.Context, cfg *Config, mnt *MountInfo, meta Ar
 			TocCmd:          tocCmd,
 			ParseTOC:        parseRestoreTVOutput,
 			RecordDumpDates: false,
+		}, nil
+	}
+
+	if mnt.FSType == "btrfs" {
+		btrfsBin, err := resolveSysBin("btrfs")
+		if err != nil {
+			return nil, err
+		}
+		tarBin, err := resolveGNUTarBin()
+		if err != nil {
+			return nil, err
+		}
+
+		refTime, hasRef, err := ReferenceDumpTime(dumpDatesFile, mnt, level)
+		if err != nil {
+			return nil, err
+		}
+		fullDump := (level == 0 || !hasRef)
+
+		sweepStaleBtrfsSnapshots(cfg, btrfsBin, mnt.MountPoint)
+
+		snapName := fmt.Sprintf(".kerr_btrfs_snap_%d_%d", os.Getpid(), time.Now().UnixNano())
+		snapDir := filepath.Join(mnt.MountPoint, snapName)
+		snapOut, err := exec.CommandContext(ctx, btrfsBin, "subvolume", "snapshot", "-r", mnt.MountPoint, snapDir).CombinedOutput()
+		if err != nil {
+			return nil, fmt.Errorf("btrfs snapshot -r %s -> %s: %w (%s)", mnt.MountPoint, snapDir, err, strings.TrimSpace(string(snapOut)))
+		}
+
+		var incListPath string
+		cleanupFn := func() error {
+			if incListPath != "" {
+				_ = os.Remove(incListPath)
+			}
+			return deleteBtrfsSnapshot(btrfsBin, snapDir)
+		}
+
+		var tarArgs []string
+		if fullDump {
+			tarArgs = []string{
+				"--format=pax",
+				"--numeric-owner",
+				"--xattrs",
+				"--xattrs-include=*",
+				"--acls",
+				"--sparse",
+				"--one-file-system",
+				"--warning=no-file-ignored",
+				"--exclude=./.kerr_stage_*",
+				"--exclude=./.kerr_btrfs_snap_*",
+				"--exclude=./xfsrestorehousekeeping*",
+				"-cf", "-",
+				".",
+			}
+		} else {
+			incListPath, err = buildBtrfsIncrementalList(snapDir, refTime, dbDir)
+			if err != nil {
+				_ = cleanupFn()
+				return nil, err
+			}
+			tarArgs = []string{
+				"--format=pax",
+				"--numeric-owner",
+				"--xattrs",
+				"--xattrs-include=*",
+				"--acls",
+				"--sparse",
+				"--no-recursion",
+				"--warning=no-file-ignored",
+				"--null",
+				"-T", incListPath,
+				"-cf", "-",
+			}
+		}
+
+		dumpCmd := exec.CommandContext(ctx, tarBin, tarArgs...)
+		dumpCmd.Dir = snapDir
+		dumpCmd.SysProcAttr = &unix.SysProcAttr{Setsid: true}
+
+		tocCmd := exec.CommandContext(ctx, tarBin, "--quoting-style=literal", "-tf", "-")
+		tocCmd.SysProcAttr = &unix.SysProcAttr{Setsid: true}
+
+		return &DumpPipeline{
+			DriverName:      "linux-btrfs-tar",
+			DumpCmd:         dumpCmd,
+			TocCmd:          tocCmd,
+			ParseTOC:        parseTarTOCOutput,
+			CatalogRoot:     snapDir,
+			RecordDumpDates: true,
+			Cleanup:         cleanupFn,
 		}, nil
 	}
 
@@ -390,6 +672,48 @@ func BuildDumpPipeline(ctx context.Context, cfg *Config, mnt *MountInfo, meta Ar
 	}, nil
 }
 
+func parseTarTOCOutput(r io.Reader, catalogRoot string, countAtomic *atomic.Int64) ([]CatalogEntry, error) {
+	var entries []CatalogEntry
+	seen := make(map[string]struct{})
+	br := bufio.NewReaderSize(r, 128*1024)
+
+	for {
+		line, err := br.ReadString('\n')
+		if len(line) > 0 {
+			clean := strings.TrimRight(line, "\r\n")
+			if clean != "" {
+				fallbackType := "leaf"
+				if strings.HasSuffix(clean, "/") {
+					fallbackType = "dir"
+				}
+				rel := strings.TrimPrefix(clean, "./")
+				rel = strings.TrimLeft(rel, "/")
+				rel = strings.TrimRight(rel, "/")
+				if rel != "" && rel != "." &&
+					!strings.HasPrefix(rel, ".kerr_stage_") &&
+					!strings.HasPrefix(rel, ".kerr_btrfs_snap_") &&
+					!strings.HasPrefix(rel, "xfsrestorehousekeeping") {
+					if _, dup := seen[rel]; !dup {
+						seen[rel] = struct{}{}
+						ent := parseStatToCatalogEntry(catalogRoot, rel, fallbackType, 0)
+						entries = append(entries, ent)
+						if countAtomic != nil {
+							countAtomic.Add(1)
+						}
+					}
+				}
+			}
+		}
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return entries, err
+		}
+	}
+	return entries, nil
+}
+
 func parseXfsRestoreTOCOutput(r io.Reader, mountPoint string, countAtomic *atomic.Int64) ([]CatalogEntry, error) {
 	var entries []CatalogEntry
 	seen := make(map[string]struct{})
@@ -429,6 +753,7 @@ func parseXfsRestoreTOCOutput(r io.Reader, mountPoint string, countAtomic *atomi
 				rel = strings.TrimRight(rel, "/")
 				if rel != "" && rel != "." &&
 					!strings.HasPrefix(rel, ".kerr_stage_") &&
+					!strings.HasPrefix(rel, ".kerr_btrfs_snap_") &&
 					!strings.HasPrefix(rel, "xfsrestorehousekeeping") {
 					if _, dup := seen[rel]; !dup {
 						seen[rel] = struct{}{}
@@ -451,13 +776,35 @@ func parseXfsRestoreTOCOutput(r io.Reader, mountPoint string, countAtomic *atomi
 	return entries, nil
 }
 
-// BuildRestoreCmd auto-detects XFS (`xFSdUmP\0`) vs BSD/ext2-4 `dump` streams from the decompressed header
-// and constructs the non-interactive `xfsrestore` or `restore` extraction command targeting stageDir.
+func isTarStream(magicHeader []byte) bool {
+	if len(magicHeader) >= 262 && string(magicHeader[257:262]) == "ustar" {
+		return true
+	}
+	if len(magicHeader) >= 512 {
+		for i := 0; i < 512; i++ {
+			if magicHeader[i] != 0 {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+// BuildRestoreCmd auto-detects XFS (`xFSdUmP\0`), btrfs POSIX `tar` (`ustar`), or BSD/ext2-4 `dump` streams
+// from the decompressed header and constructs the non-interactive extraction command targeting stageDir.
 func BuildRestoreCmd(ctx context.Context, magicHeader []byte, stageDir string, mountPoint string, markedPaths []string, fullSnapshot bool) (*exec.Cmd, error) {
 	isXFS := len(magicHeader) >= len(xfsDumpMagic) && string(magicHeader[:len(xfsDumpMagic)]) == xfsDumpMagic
-	if !isXFS && len(magicHeader) == 0 {
-		if mnt, err := ResolveMount(mountPoint); err == nil && mnt.FSType == "xfs" {
-			isXFS = true
+	isTar := !isXFS && isTarStream(magicHeader)
+
+	if !isXFS && !isTar && len(magicHeader) == 0 {
+		if mnt, err := ResolveMount(mountPoint); err == nil {
+			switch mnt.FSType {
+			case "xfs":
+				isXFS = true
+			case "btrfs":
+				isTar = true
+			}
 		}
 	}
 
@@ -483,6 +830,38 @@ func BuildRestoreCmd(ctx context.Context, magicHeader []byte, stageDir string, m
 		return cmd, nil
 	}
 
+	if isTar {
+		tarBin, err := resolveGNUTarBin()
+		if err != nil {
+			return nil, fmt.Errorf("archive is a btrfs tar stream: %w", err)
+		}
+		args := []string{
+			"--numeric-owner",
+			"--xattrs",
+			"--xattrs-include=*",
+			"--acls",
+			"--delay-directory-restore",
+			"--no-wildcards",
+			"--no-unquote",
+			"--same-permissions",
+			"-xf", "-",
+			"-C", stageDir,
+		}
+		if !fullSnapshot && len(markedPaths) > 0 {
+			args = append(args, "--")
+			for _, p := range markedPaths {
+				cleanRel := strings.Trim(strings.TrimPrefix(p, "./"), "/")
+				if cleanRel != "" {
+					args = append(args, "./"+cleanRel)
+				}
+			}
+		}
+		cmd := exec.CommandContext(ctx, tarBin, args...)
+		cmd.Dir = stageDir
+		cmd.SysProcAttr = &unix.SysProcAttr{Setsid: true}
+		return cmd, nil
+	}
+
 	restoreBin, err := resolveSysBin("restore")
 	if err != nil {
 		return nil, fmt.Errorf("archive is an ext/BSD dump stream: %w", err)
@@ -502,7 +881,40 @@ func BuildRestoreCmd(ctx context.Context, magicHeader []byte, stageDir string, m
 	return cmd, nil
 }
 
-// ProbeHostTools reports availability of ext2/3/4 dump/restore and XFS xfsdump/xfsrestore for `kerr -S`.
+// IsBenignRestoreExit allows selective `L0 -> Ln` chain restores on GNU tar archives where a marked file
+// existed in an earlier level and is absent (`Not found in archive`, exit code 2) in a later incremental level.
+func IsBenignRestoreExit(cmd *exec.Cmd, waitErr error, stderr string, markedPaths []string, fullSnapshot bool) bool {
+	if cmd == nil || waitErr == nil || fullSnapshot || len(markedPaths) == 0 {
+		return false
+	}
+	base := filepath.Base(cmd.Path)
+	if base != "tar" && base != "gtar" {
+		return false
+	}
+	var exitErr *exec.ExitError
+	if !errors.As(waitErr, &exitErr) || exitErr.ExitCode() != 2 {
+		return false
+	}
+
+	sawNotFound := false
+	for _, rawLine := range strings.Split(stderr, "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" {
+			continue
+		}
+		switch {
+		case strings.HasSuffix(line, ": Not found in archive"):
+			sawNotFound = true
+		case strings.Contains(line, "Exiting with failure status due to previous errors"):
+		case strings.Contains(line, "time stamp ") && strings.HasSuffix(line, " in the future"):
+		default:
+			return false
+		}
+	}
+	return sawNotFound
+}
+
+// ProbeHostTools reports availability of ext2/3/4, XFS, and Btrfs runtime tools for `kerr -S`.
 func ProbeHostTools() []string {
 	var lines []string
 	for _, item := range [][2]string{
@@ -510,12 +922,18 @@ func ProbeHostTools() []string {
 		{"ext restore", "restore"},
 		{"xfsdump", "xfsdump"},
 		{"xfsrestore", "xfsrestore"},
+		{"btrfs", "btrfs"},
 	} {
 		if path, err := resolveSysBin(item[1]); err == nil {
 			lines = append(lines, fmt.Sprintf("%-11s: READY — %s", item[0], path))
 		} else {
 			lines = append(lines, fmt.Sprintf("%-11s: NOT INSTALLED (%s)", item[0], item[1]))
 		}
+	}
+	if tarPath, err := resolveGNUTarBin(); err == nil {
+		lines = append(lines, fmt.Sprintf("%-11s: READY — %s (GNU tar)", "btrfs tar", tarPath))
+	} else {
+		lines = append(lines, fmt.Sprintf("%-11s: NOT INSTALLED (%v)", "btrfs tar", err))
 	}
 	return lines
 }
