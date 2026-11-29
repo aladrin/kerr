@@ -210,11 +210,11 @@ func BuildDumpPipeline(ctx context.Context, _ *Config, mnt *MountInfo, _ Archive
 
 // BuildRestoreCmd constructs the OpenBSD `/sbin/restore` command inside stageDir.
 func BuildRestoreCmd(ctx context.Context, magicHeader []byte, stageDir string, _ string, markedPaths []string, fullSnapshot bool) (*exec.Cmd, error) {
-	if len(magicHeader) >= 8 && string(magicHeader[:8]) == "xFSdUmP\x00" {
+	if len(magicHeader) >= 8 && string(magicHeader[:8]) == "xFSdump0" {
 		return nil, errors.New("archive is a Linux xfsdump stream; restore on a Linux host with xfsrestore")
 	}
 	if len(magicHeader) >= 262 && string(magicHeader[257:262]) == "ustar" {
-		return nil, errors.New("archive is a Linux btrfs tar stream; restore on a Linux host with GNU tar")
+		return nil, errors.New("archive is a Linux btrfs/zfs tar stream; restore on a Linux host with GNU tar")
 	}
 	if _, err := os.Stat(openbsdRestoreBin); err != nil {
 		return nil, fmt.Errorf("missing %s: %w", openbsdRestoreBin, err)
@@ -248,10 +248,10 @@ func ProbeHostTools() []string {
 		{"ffs dump", openbsdDumpBin},
 		{"ffs restore", openbsdRestoreBin},
 	} {
-		if _, err := os.Stat(item[1]); err == nil {
-			lines = append(lines, fmt.Sprintf("%-11s: READY — %s", item[0], item[1]))
-		} else {
+		if _, err := os.Stat(item[1]); err != nil {
 			lines = append(lines, fmt.Sprintf("%-11s: MISSING (%s)", item[0], item[1]))
+		} else {
+			lines = append(lines, fmt.Sprintf("%-11s: READY — %s", item[0], item[1]))
 		}
 	}
 	return lines

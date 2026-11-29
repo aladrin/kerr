@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -18,12 +19,352 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+var cliSpinnerFrames = [4]byte{'|', '/', '-', '\\'}
+
 func isTerminal(f *os.File) bool {
 	if f == nil {
 		return false
 	}
 	_, err := getTermios(int(f.Fd()))
 	return err == nil
+}
+
+func cliTermCols(f *os.File) int {
+	if f != nil {
+		if ws, err := unix.IoctlGetWinsize(int(f.Fd()), unix.TIOCGWINSZ); err == nil && ws.Col > 0 {
+			return int(ws.Col)
+		}
+	}
+	if envCols := strings.TrimSpace(os.Getenv("COLUMNS")); envCols != "" {
+		if n, err := strconv.Atoi(envCols); err == nil && n > 0 {
+			return n
+		}
+	}
+	return 80
+}
+
+func cliClampASCII(s string, maxCols int) string {
+	if maxCols <= 0 {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		ch := s[i]
+		switch {
+		case ch == '\t' || ch == '\r' || ch == '\n':
+			b.WriteByte(' ')
+		case ch >= 0x20 && ch <= 0x7e:
+			b.WriteByte(ch)
+		default:
+			b.WriteByte('?')
+		}
+	}
+	clean := b.String()
+	if len(clean) <= maxCols {
+		return clean
+	}
+	if maxCols > 3 {
+		return clean[:maxCols-3] + "..."
+	}
+	return clean[:maxCols]
+}
+
+func cliRenderBar(pct float64, innerWidth int) string {
+	if innerWidth < 1 {
+		innerWidth = 1
+	}
+	if pct < 0 {
+		pct = 0
+	}
+	if pct > 100 {
+		pct = 100
+	}
+	var b strings.Builder
+	b.Grow(innerWidth + 2)
+	b.WriteByte('[')
+	if pct >= 100.0 {
+		for i := 0; i < innerWidth; i++ {
+			b.WriteByte('=')
+		}
+		b.WriteByte(']')
+		return b.String()
+	}
+	filled := int((pct / 100.0) * float64(innerWidth))
+	if filled >= innerWidth {
+		filled = innerWidth - 1
+	}
+	for i := 0; i < filled; i++ {
+		b.WriteByte('=')
+	}
+	if pct > 0 {
+		b.WriteByte('>')
+		for i := filled + 1; i < innerWidth; i++ {
+			b.WriteByte(' ')
+		}
+	} else {
+		for i := filled; i < innerWidth; i++ {
+			b.WriteByte(' ')
+		}
+	}
+	b.WriteByte(']')
+	return b.String()
+}
+
+func cliPulseBar(tick int, innerWidth int) string {
+	if innerWidth < 4 {
+		ch := cliSpinnerFrames[tick%len(cliSpinnerFrames)]
+		return "[" + string(ch) + "]"
+	}
+	shuttle := "<==>"
+	if innerWidth < 8 {
+		shuttle = "=="
+	}
+	span := innerWidth - len(shuttle)
+	var pos int
+	if span > 0 {
+		cycle := span * 2
+		step := tick % cycle
+		if step <= span {
+			pos = step
+		} else {
+			pos = cycle - step
+		}
+	}
+	var b strings.Builder
+	b.Grow(innerWidth + 2)
+	b.WriteByte('[')
+	for i := 0; i < pos; i++ {
+		b.WriteByte(' ')
+	}
+	b.WriteString(shuttle)
+	for i := pos + len(shuttle); i < innerWidth; i++ {
+		b.WriteByte(' ')
+	}
+	b.WriteByte(']')
+	return b.String()
+}
+
+func cliFormatETA(seconds float64) string {
+	if seconds <= 0.5 {
+		return "<1s"
+	}
+	sec := int64(seconds + 0.5)
+	switch {
+	case sec < 60:
+		return fmt.Sprintf("%ds", sec)
+	case sec < 3600:
+		return fmt.Sprintf("%dm%02ds", sec/60, sec%60)
+	case sec < 86400:
+		return fmt.Sprintf("%dh%02dm", sec/3600, (sec%3600)/60)
+	default:
+		return fmt.Sprintf("%dd%02dh", sec/86400, (sec%86400)/3600)
+	}
+}
+
+func cliParseStreamingPhase(phase string) (medTag, shortTag, levelTag string, ok bool) {
+	if !strings.HasPrefix(phase, "Streaming ") {
+		return "", "", "", false
+	}
+	rest := strings.TrimPrefix(phase, "Streaming ")
+	parts := strings.Split(rest, " -> ")
+	head := strings.TrimSpace(parts[0])
+	targets := ""
+	if len(parts) > 1 {
+		targets = strings.TrimSpace(parts[len(parts)-1])
+	}
+
+	driver := head
+	lvl := "DUMP"
+	if lIdx := strings.IndexByte(head, '('); lIdx != -1 {
+		if rIdx := strings.IndexByte(head[lIdx:], ')'); rIdx > 1 {
+			lvl = strings.TrimSpace(head[lIdx+1 : lIdx+rIdx])
+			driver = strings.TrimSpace(head[:lIdx])
+		}
+	}
+	driver = strings.TrimPrefix(driver, "linux-")
+	driver = strings.TrimPrefix(driver, "openbsd-")
+
+	levelTag = lvl
+	if targets != "" {
+		shortTag = lvl + " " + targets
+	} else {
+		shortTag = lvl
+	}
+	if driver != "" && targets != "" {
+		medTag = driver + " " + lvl + " " + targets
+	} else {
+		medTag = shortTag
+	}
+	return medTag, shortTag, levelTag, true
+}
+
+func cliFitBarLine(prefix, pctPart, metrics string, pct float64, determinate bool, tick, minBar, maxBar, maxCols int) (string, bool) {
+	prefixPart := ""
+	if prefix != "" {
+		prefixPart = prefix + " "
+	}
+	var rightPart string
+	switch {
+	case pctPart != "" && metrics != "":
+		rightPart = " " + pctPart + "  " + metrics
+	case pctPart != "":
+		rightPart = " " + pctPart
+	case metrics != "":
+		rightPart = "  " + metrics
+	}
+
+	barInner := maxCols - (len(prefixPart) + 2 + len(rightPart))
+	if barInner < minBar {
+		return "", false
+	}
+	if barInner > maxBar {
+		barInner = maxBar
+	}
+
+	var bar string
+	if determinate {
+		bar = cliRenderBar(pct, barInner)
+	} else {
+		bar = cliPulseBar(tick, barInner)
+	}
+	return prefixPart + bar + rightPart, true
+}
+
+func cliFormatDumpProgress(p DumpProgress, tick, cols int) string {
+	maxCols := max(1, cols-1)
+
+	if strings.HasPrefix(p.Phase, "Uploading authenticated catalog") {
+		rawStr := FormatBytes(p.RawBytes)
+		encStr := FormatBytes(p.CipherBytes)
+		candidates := [][2]string{
+			{"CATALOG", fmt.Sprintf("%s  raw:%s  enc:%s  files:%d", p.Phase, rawStr, encStr, p.CatalogCount)},
+			{"CATALOG", fmt.Sprintf("%s  files:%d", p.Phase, p.CatalogCount)},
+			{"", p.Phase},
+		}
+		for _, c := range candidates {
+			if line, ok := cliFitBarLine(c[0], "100.0%", c[1], 100.0, true, tick, 10, 28, maxCols); ok {
+				return cliClampASCII(line, maxCols)
+			}
+		}
+		return cliClampASCII("100.0% "+p.Phase, maxCols)
+	}
+
+	medTag, shortTag, levelTag, isStream := cliParseStreamingPhase(p.Phase)
+	if !isStream {
+		spin := cliSpinnerFrames[tick%len(cliSpinnerFrames)]
+		return cliClampASCII(fmt.Sprintf("[%c] %s", spin, p.Phase), maxCols)
+	}
+
+	rawStr := FormatBytes(p.RawBytes)
+	encStr := FormatBytes(p.CipherBytes)
+	rateStr := fmt.Sprintf("%.2f MiB/s", p.SpeedBPS/1048576.0)
+
+	if p.EstRawBytes <= 0 {
+		candidates := [][2]string{
+			{medTag, fmt.Sprintf("raw:%s  enc:%s  %s  files:%d", rawStr, encStr, rateStr, p.CatalogCount)},
+			{shortTag, fmt.Sprintf("raw:%s  enc:%s  %s", rawStr, encStr, rateStr)},
+			{levelTag, fmt.Sprintf("%s  %s", rawStr, rateStr)},
+		}
+		for _, c := range candidates {
+			if line, ok := cliFitBarLine(c[0], "", c[1], 0, false, tick, 10, 28, maxCols); ok {
+				return cliClampASCII(line, maxCols)
+			}
+		}
+		return cliClampASCII(fmt.Sprintf("%s %s %s", levelTag, rawStr, rateStr), maxCols)
+	}
+
+	estStr := FormatBytes(p.EstRawBytes)
+	var pct float64
+	var tailStr string
+	if p.RawBytes >= p.EstRawBytes {
+		pct = 99.9
+		tailStr = "flushing"
+	} else {
+		pct = float64(p.RawBytes) * 100.0 / float64(p.EstRawBytes)
+		if pct > 99.9 {
+			pct = 99.9
+		}
+		if p.SpeedBPS > 1024 {
+			tailStr = "ETA " + cliFormatETA(float64(p.EstRawBytes-p.RawBytes)/p.SpeedBPS)
+		} else {
+			tailStr = "ETA --:--"
+		}
+	}
+	pctPart := fmt.Sprintf("%5.1f%%", pct)
+
+	candidates := [][2]string{
+		{medTag, fmt.Sprintf("%s/%s  enc:%s  %s  %s", rawStr, estStr, encStr, rateStr, tailStr)},
+		{shortTag, fmt.Sprintf("%s/%s  enc:%s  %s  %s", rawStr, estStr, encStr, rateStr, tailStr)},
+		{shortTag, fmt.Sprintf("%s/%s  %s  %s", rawStr, estStr, rateStr, tailStr)},
+		{levelTag, fmt.Sprintf("%s/%s  %s  %s", rawStr, estStr, rateStr, tailStr)},
+		{levelTag, fmt.Sprintf("%s  %s  %s", rawStr, rateStr, tailStr)},
+		{levelTag, fmt.Sprintf("%s  %s", rawStr, rateStr)},
+		{"", rawStr},
+	}
+	for _, c := range candidates {
+		if line, ok := cliFitBarLine(c[0], pctPart, c[1], pct, true, tick, 10, 32, maxCols); ok {
+			return cliClampASCII(line, maxCols)
+		}
+	}
+	return cliClampASCII(fmt.Sprintf("%s %s %s", levelTag, pctPart, rawStr), maxCols)
+}
+
+func cliFormatRestoreProgress(j RestoreJob, tick, cols int) string {
+	maxCols := max(1, cols-1)
+	if j.Status == JobVerifying || j.Status == JobCommitting {
+		if line, ok := cliFitBarLine(j.Status, "100.0%", j.Message, 100.0, true, tick, 10, 28, maxCols); ok {
+			return cliClampASCII(line, maxCols)
+		}
+		return cliClampASCII(fmt.Sprintf("[%s] 100.0%% %s", j.Status, j.Message), maxCols)
+	}
+
+	doneStr := FormatBytes(j.DoneBytes)
+	rateStr := fmt.Sprintf("%.2f MiB/s", j.SpeedBPS/1048576.0)
+	if j.TotalBytes <= 0 {
+		if line, ok := cliFitBarLine("RESTORE", "", fmt.Sprintf("%s  %s", doneStr, rateStr), 0, false, tick, 10, 28, maxCols); ok {
+			return cliClampASCII(line, maxCols)
+		}
+		return cliClampASCII(fmt.Sprintf("RESTORE %s %s", doneStr, rateStr), maxCols)
+	}
+
+	totStr := FormatBytes(j.TotalBytes)
+	pct := float64(j.DoneBytes) * 100.0 / float64(j.TotalBytes)
+	var tailStr string
+	if j.DoneBytes >= j.TotalBytes {
+		pct = 99.9
+		tailStr = "staging"
+	} else {
+		if pct > 99.9 {
+			pct = 99.9
+		}
+		if j.SpeedBPS > 1024 {
+			tailStr = "ETA " + cliFormatETA(float64(j.TotalBytes-j.DoneBytes)/j.SpeedBPS)
+		} else {
+			tailStr = "ETA --:--"
+		}
+	}
+	pctPart := fmt.Sprintf("%5.1f%%", pct)
+
+	candidates := [][2]string{
+		{"RESTORE", fmt.Sprintf("%s/%s  %s  %s", doneStr, totStr, rateStr, tailStr)},
+		{"RESTORE", fmt.Sprintf("%s  %s  %s", doneStr, rateStr, tailStr)},
+		{"", fmt.Sprintf("%s  %s", doneStr, rateStr)},
+	}
+	for _, c := range candidates {
+		if line, ok := cliFitBarLine(c[0], pctPart, c[1], pct, true, tick, 10, 32, maxCols); ok {
+			return cliClampASCII(line, maxCols)
+		}
+	}
+	return cliClampASCII(fmt.Sprintf("RESTORE %s %s", pctPart, doneStr), maxCols)
+}
+
+func cliWriteStatusLine(f *os.File, line string) {
+	_, _ = f.WriteString("\r" + line + "\033[K")
+}
+
+func cliClearStatusLine(f *os.File) {
+	_, _ = f.WriteString("\r\033[K")
 }
 
 func printUsage(w io.Writer, prog string) {
@@ -364,21 +705,23 @@ func main() {
 			printUsage(os.Stderr, prog)
 			os.Exit(1)
 		}
-		var onProg func(DumpProgress)
+		var (
+			onProg func(DumpProgress)
+			progMu sync.Mutex
+			tick   int
+		)
 		if ttyOut {
 			onProg = func(p DumpProgress) {
-				fmt.Fprintf(os.Stderr, "\r\033[K[%s] raw=%s cipher=%s rate=%.2f MiB/s catalog=%d",
-					p.Phase,
-					FormatBytes(p.RawBytes),
-					FormatBytes(p.CipherBytes),
-					p.SpeedBPS/1048576.0,
-					p.CatalogCount,
-				)
+				progMu.Lock()
+				line := cliFormatDumpProgress(p, tick, cliTermCols(os.Stderr))
+				tick++
+				cliWriteStatusLine(os.Stderr, line)
+				progMu.Unlock()
 			}
 		}
 		meta, changed, err := eng.RunDump(ctx, opts.Mount, opts.DumpLevel, onProg)
 		if ttyOut {
-			fmt.Fprint(os.Stderr, "\r\033[K")
+			cliClearStatusLine(os.Stderr)
 		}
 		if err != nil {
 			if errors.Is(err, context.Canceled) {
@@ -407,10 +750,19 @@ func main() {
 			printUsage(os.Stderr, prog)
 			os.Exit(1)
 		}
-		lastState := ""
+		var (
+			progMu    sync.Mutex
+			tick      int
+			lastState string
+		)
 		onProg := func(j RestoreJob) {
+			progMu.Lock()
+			defer progMu.Unlock()
 			if j.Status == JobThawing {
 				if lastState != JobThawing || !ttyOut {
+					if ttyOut {
+						cliClearStatusLine(os.Stderr)
+					}
 					fmt.Fprintf(os.Stderr, "%s: [%s] %s — polling every 15m...\n",
 						time.Now().Format(time.RFC3339), j.Archive.BaseName, j.Message)
 				}
@@ -419,18 +771,14 @@ func main() {
 			}
 			lastState = j.Status
 			if ttyOut {
-				pct := 0.0
-				if j.TotalBytes > 0 {
-					pct = float64(j.DoneBytes) * 100.0 / float64(j.TotalBytes)
-				}
-				fmt.Fprintf(os.Stderr, "\r\033[K[%s] %5.1f%% (%s / %s) %.2f MiB/s — %s",
-					j.Status, pct, FormatBytes(j.DoneBytes), FormatBytes(j.TotalBytes),
-					j.SpeedBPS/1048576.0, j.Message)
+				line := cliFormatRestoreProgress(j, tick, cliTermCols(os.Stderr))
+				tick++
+				cliWriteStatusLine(os.Stderr, line)
 			}
 		}
 		err := eng.RunCLIRestore(ctx, opts.TargetSlot, opts.RestoreObj, opts.Mount, opts.Tier, opts.RestoreDst, onProg)
 		if ttyOut {
-			fmt.Fprint(os.Stderr, "\r\033[K")
+			cliClearStatusLine(os.Stderr)
 		}
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "%s: restore failed: %v\n", prog, err)
