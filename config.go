@@ -836,11 +836,11 @@ func (l *FileLock) Release() error {
 // MountInfo represents a mounted filesystem on OpenBSD or Linux.
 type MountInfo struct {
 	MountPoint      string
-	Device          string // e.g. /dev/sd0a or /dev/mapper/vg0-root
-	CanonicalDevice string // symlink-resolved block device (e.g. /dev/dm-0)
+	Device          string // e.g. /dev/sd0a, /dev/mapper/vg0-root, or ZFS pool/dataset
+	CanonicalDevice string // symlink-resolved block device (e.g. /dev/dm-0) or dataset name
 	RawDevice       string // OpenBSD raw character device (e.g. /dev/rsd0a)
 	DUID            string // OpenBSD disklabel DUID or Linux filesystem UUID
-	FSType          string // ffs, ext2, ext3, ext4, xfs, btrfs, etc.
+	FSType          string // ffs, ext2, ext3, ext4, xfs, btrfs, zfs, etc.
 	SubvolRoot      string // Linux mountinfo root within filesystem (e.g. /, /@, /@home)
 	Options         string
 	DevID           uint64
@@ -853,12 +853,27 @@ func deriveRawDevice(dev string) string {
 	return dev
 }
 
+func escapeDumpToken(s string) string {
+	s = strings.ReplaceAll(s, " ", "\\040")
+	s = strings.ReplaceAll(s, "\t", "\\011")
+	return s
+}
+
+func unescapeDumpToken(s string) string {
+	if !strings.ContainsRune(s, '\\') {
+		return s
+	}
+	s = strings.ReplaceAll(s, "\\040", " ")
+	s = strings.ReplaceAll(s, "\\011", "\t")
+	return s
+}
+
 func (m MountInfo) normalizedSubvolRoot() string {
 	sub := strings.TrimSpace(m.SubvolRoot)
 	if sub == "" || sub == "." {
 		return "/"
 	}
-	return strings.ReplaceAll(filepath.Clean(sub), " ", "\\040")
+	return escapeDumpToken(filepath.Clean(sub))
 }
 
 // DumpIdent returns the canonical single-token identifier written to dumpdates for this mount.
@@ -868,9 +883,9 @@ func (m MountInfo) DumpIdent() string {
 		ident = m.Device
 	}
 	if m.FSType == "btrfs" {
-		return ident + "[" + m.normalizedSubvolRoot() + "]"
+		return escapeDumpToken(ident) + "[" + m.normalizedSubvolRoot() + "]"
 	}
-	return ident
+	return escapeDumpToken(ident)
 }
 
 func (m MountInfo) matchDeviceOnly(devIdent string) bool {
@@ -895,30 +910,39 @@ func (m MountInfo) matchDeviceOnly(devIdent string) bool {
 	return false
 }
 
-// MatchesDumpIdent reports whether a dumpdates device/DUID/UUID/LVM/subvolume identifier matches this mount.
+// MatchesDumpIdent reports whether a dumpdates device/DUID/UUID/LVM/subvolume/dataset identifier matches this mount.
 func (m MountInfo) MatchesDumpIdent(ident string) bool {
 	ident = strings.TrimSpace(ident)
 	if ident == "" {
 		return false
 	}
 	if m.FSType == "btrfs" {
-		if ident == m.DumpIdent() || ident == m.MountPoint {
+		if ident == m.DumpIdent() || ident == m.MountPoint || ident == escapeDumpToken(m.MountPoint) {
 			return true
 		}
 		openIdx := strings.IndexByte(ident, '[')
 		if openIdx > 0 && strings.HasSuffix(ident, "]") {
 			devPart := ident[:openIdx]
 			subPart := ident[openIdx+1 : len(ident)-1]
-			if subPart == m.normalizedSubvolRoot() && m.matchDeviceOnly(devPart) {
+			if subPart == m.normalizedSubvolRoot() &&
+				(m.matchDeviceOnly(devPart) || m.matchDeviceOnly(unescapeDumpToken(devPart))) {
 				return true
 			}
 		}
 		return false
 	}
-	if ident == m.MountPoint {
+	if ident == m.DumpIdent() || ident == m.MountPoint || ident == escapeDumpToken(m.MountPoint) {
 		return true
 	}
-	return m.matchDeviceOnly(ident)
+	if m.matchDeviceOnly(ident) {
+		return true
+	}
+	if unesc := unescapeDumpToken(ident); unesc != ident {
+		if unesc == m.MountPoint || m.matchDeviceOnly(unesc) {
+			return true
+		}
+	}
+	return false
 }
 
 // ResolveMount locates an active mountpoint by path. If multiple entries share the same mountpoint
@@ -1102,7 +1126,7 @@ func PruneDumpDatesAfter(path string, mnt *MountInfo, keepMaxLevel int, keepRefT
 	return os.WriteFile(path, []byte(content), 0664)
 }
 
-// UpdateDumpDate records a completed dump timestamp for drivers (such as Linux xfsdump and btrfs)
+// UpdateDumpDate records a completed dump timestamp for drivers (such as Linux xfsdump, btrfs, and zfs)
 // that do not write /var/lib/dumpdates directly, clearing any superseded higher-level entries for mnt.
 func UpdateDumpDate(path string, mnt *MountInfo, level int, ts time.Time) error {
 	if mnt == nil {
@@ -1162,7 +1186,7 @@ func ReferenceDumpTime(dumpDatesPath string, mnt *MountInfo, dumpLevel int) (tim
 	return latest, found, nil
 }
 
-// ScanMountChanges walks mnt.MountPoint without crossing filesystem/subvolume boundaries (-xdev),
+// ScanMountChanges walks mnt.MountPoint without crossing filesystem/subvolume/dataset boundaries (-xdev),
 // checking both mtime and ctime against since to match dump(8)/xfsdump(8) incremental semantics.
 func ScanMountChanges(mnt *MountInfo, since time.Time, fullDump bool) (bool, int64, error) {
 	var rootStat unix.Stat_t
@@ -1189,7 +1213,8 @@ func ScanMountChanges(mnt *MountInfo, since time.Time, fullDump bool) (bool, int
 		}
 
 		for _, name := range names {
-			if strings.HasPrefix(name, ".kerr_stage_") ||
+			if name == ".zfs" ||
+				strings.HasPrefix(name, ".kerr_stage_") ||
 				strings.HasPrefix(name, ".kerr_btrfs_snap_") ||
 				strings.HasPrefix(name, "xfsrestorehousekeeping") {
 				continue

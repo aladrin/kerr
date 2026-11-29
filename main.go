@@ -34,7 +34,7 @@ func printUsage(w io.Writer, prog string) {
 	fmt.Fprintf(w, "  (no action)    launch interactive console UI when attached to a TTY\n")
 	fmt.Fprintf(w, "  -u, --ui       launch interactive console UI\n")
 	fmt.Fprintf(w, "  -d level       dump filesystem at -m (level 0..9) simultaneously to configured targets (max %d)\n", MaxTargets)
-	fmt.Fprintf(w, "                 (OpenBSD: ffs | Linux: ext2/3/4, xfs, btrfs -> s3, local/nfs/cifs, ssh, ftps/ftp)\n")
+	fmt.Fprintf(w, "                 (OpenBSD: ffs | Linux: ext2/3/4, xfs, btrfs, zfs -> s3, local/nfs/cifs, ssh, ftps/ftp)\n")
 	fmt.Fprintf(w, "  -r archive     restore archive into -m (prefers fastest READY target unless -g 1|2 is set)\n")
 	fmt.Fprintf(w, "  -J             poll and execute pending/thawing restore jobs (cron-friendly)\n")
 	fmt.Fprintf(w, "  -q class       query objects for client across configured target(s)\n")

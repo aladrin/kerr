@@ -1,0 +1,160 @@
+# Kerr OS & Filesystem Expansion Roadmap
+
+This document records the architectural analysis, compatibility matrix, and prioritized implementation sequence for extending **Kerr** across additional Unix/BSD operating systems, enterprise/HPC distributed filesystems, macOS, and Windows (via WSL2 and native `GOOS=windows`).
+
+---
+
+## 1. Architectural Invariants
+
+Every new operating system or filesystem driver added to Kerr must preserve four core guarantees:
+
+1. **Zero-CGO Static Binary (`CGO_ENABLED=0`):** Cross-compilable from a single Go source tree without linking external C shared libraries.
+2. **End-to-End Authenticated Streaming (`O(1)` Local Staging on Dump):** Single-pass `DumpCmd -> zstd -> ChaCha20 (PBKDF2-100k via fd:3) -> KERR-V2 HMAC-SHA256` fanned out concurrently to 1–2 targets (`s3`, `local`/NFS/CIFS, `ssh`, `ftps`/`ftp`), with self-healing multi-target baseline convergence (`L_inc -> L0 -> promote new L0`).
+3. **Zero Third-Party Packages Where Base OS Provides Primitives:** On BSDs and macOS, Kerr should operate strictly using base-system utilities (`openssl`, `ssh`, `dump`/`restore`, `zfs`, `bsdtar`, `tmutil`).
+4. **Emergency Bare-Metal Recoverability:** Every archive must remain verifiable and extractable using standard OS CLI tools (`openssl`, `zstd`, and `restore`, `xfsrestore`, or `tar`) without requiring the `kerr` binary.
+
+---
+
+## 2. Current Shipped Baseline (`v0.2.x`)
+
+| Platform (`GOOS`) | Filesystems | Snapshot / Dump Mechanism | Stream Format | Crypto Provider | Target Backends |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **OpenBSD** (`openbsd`) | `ffs` (FFS1 / FFS2) | Base `/sbin/dump` + `/sbin/restore` | BSD `dump` | Base LibreSSL (`-chacha`) | `s3`, `local` (Disk/NFS), `ssh`, `ftps`/`ftp` |
+| **Linux** (`linux`) | `ext2`, `ext3`, `ext4` | `dump(8)` + `restore(8)` | Linux `dump` | OpenSSL (`-chacha20`) or `/opt/kerr` LibreSSL (`-chacha`) | `s3`, `local` (Disk/NFS/CIFS), `ssh`, `ftps`/`ftp` |
+| **Linux** (`linux`) | `xfs` | `xfsdump(8)` + `xfsrestore(8)` | `xFSdUmP\0` | OpenSSL or LibreSSL | `s3`, `local`, `ssh`, `ftps`/`ftp` |
+| **Linux** (`linux`) | `btrfs` (subvol root) | `btrfs subvolume snapshot -r` | POSIX `pax` (GNU `tar`) | OpenSSL or LibreSSL | `s3`, `local`, `ssh`, `ftps`/`ftp` |
+| **Linux** (`linux`) | `zfs` (dataset root) | `zfs snapshot` (`<mnt>/.zfs/snapshot/...`) | POSIX `pax` (GNU `tar`) | OpenSSL or LibreSSL | `s3`, `local`, `ssh`, `ftps`/`ftp` |
+
+---
+
+## 3. Shared Cross-Platform Plumbing (Prerequisites for BSD & macOS)
+
+The `btrfs`/`zfs` snapshot-plus-`pax` architecture (`ScanMountChanges` -> NUL-delimited incremental file list -> `tar` stream + frozen `CatalogRoot` stat parser) generalizes to BSD/illumos ZFS, CephFS, GPFS, HAMMER2, and APFS once two small abstractions are factored out:
+
+1. **Two-Dialect `tar` Command Builder (`TarGNU` vs. `TarBSD`):**
+  - **`TarGNU` (Linux / illumos `gtar`):** Uses `--format=pax --numeric-owner --xattrs --xattrs-include=* --acls --sparse --no-recursion --null -T <list>` and `--quoting-style=literal -tf -`; treats exit code `2` (`Not found in archive`) as benign during selective multi-level chain restores.
+  - **`TarBSD` (FreeBSD / NetBSD / DragonFly BSD / macOS `libarchive` `bsdtar`):** Uses `--format pax --numeric-owner --acls --xattrs --fflags --null -n -T <list> -cf -` (substituting `--mac-metadata` on `darwin`) and `--numeric-owner --same-owner -p --acls --xattrs --fflags -S -xf - -C <stageDir>`; treats `bsdtar` exit code `1` (`Not found in archive`) as benign during selective chain restores.
+2. **`Stat_t` Timestamp Accessor (`statTimes`):**
+  - `linux`, `openbsd`, and `freebsd` expose `Stat_t.Atim`, `Stat_t.Mtim`, and `Stat_t.Ctim`.
+  - `netbsd` and `darwin` expose `Stat_t.Atimespec`, `Stat_t.Mtimespec`, and `Stat_t.Ctimespec`.
+  - A 3-line helper per `platform_<os>.go` unifies `config.go` and `engine.go` across all Unix targets.
+
+---
+
+## 4. Master OS & Filesystem Feasibility Matrix
+
+| Priority | OS (`GOOS`) | Filesystem | Snapshot Hook | Stream & Metadata Driver | Extra Host Packages | Effort |
+| :---: | :--- | :--- | :--- | :--- | :--- | :---: |
+| **Done** | **Linux** (`linux`) | **OpenZFS** (`zfs`) | `zfs snapshot ds@kerr_...` (`<mnt>/.zfs/snapshot/...`) | `TarGNU` (`pax`, xattrs, POSIX ACLs, sparse) | `zfsutils-linux`, `tar` | Shipped |
+| **P1** | **Linux** (`linux`) | **CephFS** (`ceph`, `ceph-fuse`) | `mkdir("<mnt>/.snap/...")` + `ceph.dir.rctime` xattr prune | `TarGNU` (`--xattrs-exclude=ceph.dir.*`) | **Zero** (kernel/FUSE + base `tar`) | Very Low |
+| **P1** | **Linux** (`linux`) | **Boot / Live** (`vfat`, `/boot`, `f2fs`) | Optional LVM `lvcreate -s` or opt-in live read | `TarGNU` (`--one-file-system`) | Base `tar` (+ `lvm2` if LVM) | Very Low |
+| **P1** | **Linux** (`linux`) | **Bcachefs** (`bcachefs` DKMS) | `bcachefs subvolume snapshot` | `TarGNU` (`pax`, xattrs, ACLs) | `bcachefs-tools` + DKMS (6.18+) | Low |
+| **P2** | **FreeBSD 14/15** (`freebsd`) | **OpenZFS** (`zfs`) & **UFS2** (`ufs`) | `zfs snapshot` (`.zfs/snapshot`) / `dump -L` (`mksnap_ffs`) | Base `bsdtar` (`TarBSD`) & base `/sbin/dump` | **Zero (100% Base OS)** | Low |
+| **P3** | **NetBSD 10/11** (`netbsd`) | **FFSv2** (`ffs`) & **ZFS** (`zfs`) | `dump -X` (`fss(4)` snapshot) / `.zfs/snapshot` | Base `dump`/`restore` & base `bsdtar` | **Zero (100% Base OS)** | Low–Med |
+| **P3** | **DragonFly BSD** (`dragonfly`) | **HAMMER2** (`hammer2`) | `hammer2 snapshot` + read-only PFS mount | Base `bsdtar` (`TarBSD`, `--fflags`) | **Zero (100% Base OS)** | Medium |
+| **P3** | **illumos / OmniOS** (`illumos`) | **ZFS** (`zfs`) | `zfs snapshot` (`.zfs/snapshot/...`) | `gtar` (`TarGNU`) or `bsdtar` (`TarBSD`) | `gtar` / OpenSSL 3 | Medium |
+| **P4** | **Linux HPC** (`linux`) | **GPFS / Storage Scale** (`gpfs`) | `mmcrsnapshot` (`.snapshots`) + `mmapplypolicy` scan | `TarGNU` + HSM offline stub skip | GPFS client (`mmfs`) | Low–Med |
+| **P5** | **macOS** (`darwin`) | **APFS** (`apfs` Data/User vols) | `tmutil localsnapshot` + `mount_apfs -o nobrowse,ro -s` | Base `bsdtar` (`--format pax --mac-metadata`) | **Zero** (requires TCC Full Disk Access) | Med–High |
+| **P6** | **Linux HPC** (`linux`) | **Lustre** (`lustre`) | Opt-in live subtree only (snapshots require MGS access) | `TarGNU` + pre-extract `lfs setstripe` pass | `lustre-client` (`lfs`) | High |
+| **P7A** | **Windows via WSL2** (`linux`) | **WSL2 `ext4` / Host `ntfs`, `refs`** | Native WSL2 VHD / Host VSS + `subst` + `mount -t drvfs -o ro` | Linux `dump` (VHD) / `TarGNU` (`drvfs` data vols) | WSL2 + base Linux `openssl`/`tar` | Low–Med |
+| **P7B** | **Windows Native** (`windows`) | **NTFS / ReFS** (Data vols only) | WMI `Win32_ShadowCopy` + `GLOBALROOT` symlink | `System32\tar.exe` + pure-Go ChaCha20+PBKDF2 | **Zero** (lacks NTFS SACL/DACL/ADS) | High |
+
+---
+
+## 5. Prioritized Implementation Phases
+
+### Phase 1: Linux Storage Completion (`zfs`, `ceph`, Boot/LVM, `bcachefs`)
+**Goal:** Complete Linux server, cloud, and Ceph cluster coverage inside `platform_linux.go` with zero new OS build targets.
+
+- [x] **OpenZFS (`zfs`) — Completed:**
+  - Resolve dataset name from `/proc/self/mountinfo` (`leftFields`/`rightFields` device string), rejecting snapshot mounts and subdirectory bind mounts.
+  - Create atomic snapshot `zfs snapshot <dataset>@kerr_<pid>_<ns>`, trigger and read `<mount>/.zfs/snapshot/kerr_<pid>_<ns>` (distinct `st_dev` via `buildSnapshotIncrementalList` without crossing child datasets or `.zfs`), and run `zfs destroy` (with busy retry + `-d` deferred fallback and stale crash-snapshot sweep) in `Cleanup`.
+- [ ] **CephFS (`ceph` & `ceph-fuse`):**
+  - Create atomic subdirectory or mount snapshot via `os.Mkdir("<mount>/.snap/.kerr_snap_...")` (honoring custom `snapdirname=` mount options if present) and remove via `os.Remove` in `Cleanup`—requiring **zero** Ceph admin keys or CLI packages on the client.
+  - Read `ceph.dir.rctime` via `unix.Getxattr` during `ScanMountChanges` and incremental list generation to prune unmodified directory trees in `O(changed branches)` without flooding the Ceph MDS with `readdir`/`lstat` RPCs.
+  - Exclude virtual Ceph xattrs (`--xattrs-exclude=ceph.dir.*`, `--xattrs-exclude=ceph.quota.*`) so restores to staging directories succeed cleanly.
+- [ ] **Boot / EFI (`vfat`, `/boot`) & LVM-Backed Live Mounts:**
+  - Support opt-in live `TarGNU` (`--one-file-system`) for small non-snapshotting partitions such as `/boot/efi` (`vfat`), plus automatic read-only LVM snapshot creation (`lvcreate -s -r`) when the source block device is an LVM logical volume with free VG extents.
+- [ ] **Bcachefs (`bcachefs`):**
+  - Detect externally maintained DKMS `bcachefs` mounts (Linux 6.18+ moved Bcachefs out-of-tree to DKMS) and snapshot subvolumes via `bcachefs subvolume snapshot` when `bcachefs-tools` is installed.
+
+---
+
+### Phase 2: FreeBSD (`GOOS=freebsd` — OpenZFS + UFS2)
+**Goal:** Deliver a 100% base-system, zero-package BSD port matching OpenBSD's operational simplicity.
+
+- **Base OS Capabilities (FreeBSD 14.x & 15.x):**
+  - Base `/usr/bin/openssl` (OpenSSL 3.0 / 3.5 LTS supporting `-chacha20 -pbkdf2 -iter 100000 -pass fd:3`), base `/usr/bin/ssh`, `/etc/dumpdates`, `TIOCGETA`/`TIOCSETA` raw terminal ioctls, and identical `unix.Stat_t` timestamp field names (`Atim`/`Mtim`/`Ctim`).
+- **Filesystem Drivers (`platform_freebsd.go`):**
+  - **OpenZFS (`zfs`):** Shares the exact `.zfs/snapshot` lifecycle from Phase 1 paired with base `/usr/bin/bsdtar` (`TarBSD` dialect preserving NFSv4/POSIX ACLs via `--acls`, extended attributes via `--extattr`/`--xattrs`, and BSD file flags via `--fflags`).
+  - **UFS2 (`ufs`):** Uses base `/sbin/dump -L` (which automatically creates a live `.snap` UFS2 snapshot via `mksnap_ffs(8)` when dumping mounted filesystems) and `/sbin/restore`.
+
+---
+
+### Phase 3: NetBSD, DragonFly BSD, & illumos
+**Goal:** Extend the `TarBSD` and `statTimes` abstractions across the remaining BSD and Solaris-derived platforms.
+
+- **NetBSD 10/11 (`GOOS=netbsd`):**
+  - Base OpenSSL 3.x, base `bsdtar`, and `Stat_t` mapped via `Atimespec`/`Mtimespec`/`Ctimespec`.
+  - **FFSv2 (`ffs`):** Base `/sbin/dump -X` leverages NetBSD's kernel `fss(4)` file system snapshot device for live mounted dumps, paired with `/sbin/restore`.
+  - **ZFS (`zfs`):** `.zfs/snapshot` + base `bsdtar`.
+- **DragonFly BSD (`GOOS=dragonfly`):**
+  - **HAMMER2 (`hammer2`):** Atomic `hammer2 snapshot` mounted read-only onto `/var/db/kerr/snaps/...` and streamed via base `bsdtar` (`--fflags`).
+- **illumos / OmniOS / SmartOS (`GOOS=illumos`):**
+  - **ZFS (`zfs`):** `.zfs/snapshot` + `gtar` (`TarGNU`) or `bsdtar` (`TarBSD`), using `/dev/tty` `termios` and Solaris/illumos `/etc/mnttab` parsing.
+
+---
+
+### Phase 4: Enterprise HPC — GPFS / IBM Storage Scale (`gpfs`)
+**Goal:** Provide high-throughput project/home fileset backups on IBM Storage Scale clusters without triggering HSM tape storms or VFS metadata bottlenecks.
+
+- **Snapshot Lifecycle:** Invoke `/usr/lpp/mmfs/bin/mmcrsnapshot <fs> <snap> [-j <fileset>]` (surfacing read-only trees under `.snapshots/<snap>`) and `mmdelsnapshot` during `Cleanup`.
+- **Parallel Inode Scan (`mmapplypolicy`):** When `mmapplypolicy` is available, generate a temporary `LIST` policy filtering `MODIFICATION_TIME` / `CHANGE_TIME > refTime` and run `mmapplypolicy <snapDir> -P <policy> -I defer` to emit `\0`-delimited relative paths directly for `tar --null -T`, bypassing single-threaded POSIX VFS walks.
+- **HSM / ILM Offline Stub Protection:** Skip migrated/offline HSM stub files (`MISC_ATTRIBUTES LIKE '%M%'` in policy rules, or `st.Blocks == 0 && st.Size > 0` during VFS fallback) by default so backups never trigger unintentional petabyte recalls from tape/cloud tiers.
+- **ACL Scope:** Preserve POSIX ACLs and GPFS xattrs natively via GNU `tar`; optionally capture `/usr/lpp/mmfs/bin/mmgetacl` sidecar records if pure NFSv4 ACL restoration (`mmputacl`) is required.
+
+---
+
+### Phase 5: macOS (`GOOS=darwin` — Apple Silicon & Intel APFS)
+**Goal:** Support macOS workstation and server data backups with zero Homebrew dependencies and OpenBSD LibreSSL stream compatibility.
+
+- **Crypto & Terminal Compatibility:**
+  - Base `/usr/bin/openssl` on macOS is **LibreSSL**, supporting `-chacha -pbkdf2 -iter 100000 -pass fd:3` out of the box (producing archives wire-compatible with OpenBSD) while also allowing optional Homebrew OpenSSL (`-chacha20`) overrides.
+  - `/dev/tty`, `TIOCGETA`/`TIOCSETA`, `flock(2)`, and `0400` keyfiles work natively.
+- **APFS Volume Group & Snapshot Architecture (`platform_darwin.go`):**
+  - **Sealed System Root Exclusion:** Reject `/` (the cryptographically signed, read-only macOS System volume) and target `/System/Volumes/Data`, `/Users`, or external `/Volumes/*` APFS mounts directly to avoid firmlink cycles.
+  - **Snapshot Mount:** Create an atomic snapshot via `/usr/bin/tmutil localsnapshot`, mount it hidden from Finder/Spotlight via `/sbin/mount_apfs -o nobrowse,ro -s <snap_name> <mount> /var/db/kerr/snaps/<slug>`, stream via base `/usr/bin/bsdtar --format pax --mac-metadata --numeric-owner` (preserving xattrs, ACLs, BSD `chflags`, and resource forks), and unmount + `tmutil deletelocalsnapshots` on cleanup.
+  - **Operational Requirement:** Document macOS TCC **Full Disk Access** setup for `/usr/local/sbin/kerr` when invoked via `launchd` or `cron`.
+
+---
+
+### Phase 6: Specialized HPC — Lustre (`lustre` Opt-In Subtree Tier)
+**Goal:** Offer guarded, explicit subtree backups for Lustre directories where full MGS snapshot control is unavailable.
+
+- **Architectural Constraints Documented Upfront:**
+  - Lustre lacks client-side snapshots (`lctl snapshot_create` and `snapshot_mount` must run on the MGS and mount a separate target across cluster write barriers).
+  - POSIX `lstat` walks incur MDT + OST glimpse RPC overhead, while `lfs changelog` requires stateful MDT user registration (`changelog_register`) that leaks MDT space if abandoned.
+  - Standard `tar -xf` creates files before setting `lustre.lov` xattrs, losing custom OST stripe geometry unless target files are pre-created with `O_LOV_DELAY_CREATE` / `lfs setstripe`.
+- **Scoped Implementation:** Provide an opt-in live-subtree driver for bounded Lustre project directories, recording `lfs getstripe` layout metadata in `CatalogEntry` so staged restores can optionally pre-apply `lfs setstripe` directory/file templates before extracting data.
+
+---
+
+### Phase 7: Windows Support (`WSL2` First, Native `GOOS=windows` Last)
+
+#### Phase 7A: Windows via WSL2 (`GOOS=linux` — Recommended Windows Path)
+Running Kerr's standard Linux binary inside **WSL2** avoids rewriting `fd:3` pipes, `flock`, `0400` keyfiles, or the raw-mode TUI, splitting Windows coverage into two clean tiers:
+
+1. **WSL2 Linux Disks & `wsl --mount` Block Devices (Supported Today):**
+  - Native WSL2 `ext4`/`btrfs` virtual disks and unmounted secondary physical disks/VHDs attached via `wsl.exe --mount` work immediately with Kerr's existing Linux drivers.
+2. **Windows Host NTFS / ReFS Data Volumes via Elevated `drvfs` + VSS Bridge:**
+  - Because WSL2 `mount -t drvfs` (`plan9` / `virtiofs`) cannot mount raw `\\?\GLOBALROOT\Device\HarddiskVolumeShadowCopyN` paths directly—and direct `GLOBALROOT` symlinks fail `readlink` across 9P—Kerr on WSL2 can invoke `powershell.exe` from an **elevated** WSL2 session to create a `ClientAccessible` VSS shadow copy, map it to an ephemeral drive letter (`diskshadow expose` on Windows Server, or `mklink /D` + `subst` on Windows 10/11), mount `mount -t drvfs -o ro <letter>: /var/db/kerr/snaps/...`, and stream via GNU `tar` (`VirtioFS` recommended in `.wslconfig` for faster metadata scans).
+  - **Scope Boundary:** Intended strictly for **Windows user/application data volumes** (`D:\Data`, project/database dumps). `drvfs` synthesizes POSIX permissions rather than preserving native NTFS SACLs/DACLs, Alternate Data Streams (ADS), or reparse points, and cannot perform bare-metal `C:\Windows` OS recovery.
+
+#### Phase 7B: Native Windows Binary (`GOOS=windows` — Lowest Priority / Deferred)
+Only pursue a standalone native `kerr.exe` if deployment environments forbid WSL2 entirely. A native port requires five invasive subsystem replacements while still inheriting `bsdtar`'s NTFS system-state limitations:
+
+1. **In-Process OpenSSL-Compatible Crypto (`crypto.go`):** Windows `os/exec` rejects `ExtraFiles` (`fd:3`), and Windows ships no base `openssl.exe`. Requires an internal pure-Go `"Salted__"` + `PBKDF2-HMAC-SHA256` (100k iter) + `golang.org/x/crypto/chacha20` stream implementation wire-compatible with `openssl enc -chacha20` for emergency Linux recovery.
+2. **File Locking & Keyfile ACL Enforcement (`config.go`, `crypto.go`):** Replace `unix.Flock` with Win32 `LockFileEx` and replace `mode & 0077` checks with Win32 NTFS DACL verification (`GetNamedSecurityInfo`) restricting keyfiles to `SYSTEM` / `Administrators`.
+3. **VSS Snapshot Orchestration (`platform_windows.go`):** Create/delete WMI `Win32_ShadowCopy` snapshots (`ClientAccessible`), surface via temporary `GLOBALROOT` directory junctions, and stream with `C:\Windows\System32\tar.exe` (`--format pax`).
+4. **Windows Console / ConPTY TUI (`tui_windows.go`):** Replace `/dev/tty` `termios` and `SIGWINCH` with `CONIN$`/`CONOUT$`, `SetConsoleMode` (`ENABLE_VIRTUAL_TERMINAL_PROCESSING`), and console buffer resize events.
+5. **Mandatory File-Lock Handling (`engine.go`):** Handle `ERROR_SHARING_VIOLATION` during `commitNode` when overwriting open files on live NTFS volumes, and document that native Windows backups cover **data volumes only** (no NTFS SACLs/DACLs, ADS, EFS, or bootable `C:\Windows` system state).
