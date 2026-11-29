@@ -11,7 +11,7 @@
 - **Fast Restores + Deep Cloud Archival:** Pair a fast on-site/LAN target (`local`, NFS/CIFS, `ssh`, or `ftps`) with off-site S3 Glacier `DEEP_ARCHIVE`. Restores automatically pull from the fastest `READY` target with zero thaw wait while keeping encrypted off-site disaster copies in Glacier.
 - **Native Tool Integration:** Relies on time-tested OS native dump and snapshot drivers rather than reinventing filesystem traversal:
   - **OpenBSD:** Backs up `ffs` partitions via base `/sbin/dump` and `/sbin/restore`.
-  - **Linux:** Backs up `ext2`/`ext3`/`ext4` partitions via standard `dump`/`restore`, `xfs` partitions via `xfsdump`/`xfsrestore`, and `btrfs` subvolumes via atomic read-only `btrfs subvolume snapshot -r` + GNU `tar` (`pax`).
+  - **Linux:** Backs up `ext2`/`ext3`/`ext4` partitions via standard `dump`/`restore`, `xfs` partitions via `xfsdump`/`xfsrestore`, `btrfs` subvolumes via atomic read-only `btrfs subvolume snapshot -r` + GNU `tar` (`pax`), and OpenZFS (`zfs`) datasets via atomic `zfs snapshot` (`.zfs/snapshot`) + GNU `tar` (`pax`).
 - **Zero Dependencies:** Compiles as a completely static binary (`CGO_ENABLED=0`), requiring no external shared libraries or CGO to operate and enabling clean cross-compilation between Linux and OpenBSD.
 
 ### Terminal Interface Layout
@@ -43,15 +43,16 @@ Kerr automatically detects filesystem types from `/proc/self/mountinfo` and sele
   - `ext2`, `ext3`, `ext4` via `dump(8)` and `restore(8)`
   - `xfs` via `xfsdump(8)` and `xfsrestore(8)` (auto-detected on restore via the `xFSdUmP\0` stream magic header)
   - `btrfs` subvolume roots via atomic read-only `btrfs subvolume snapshot -r` and GNU `tar(1)` (`--format=pax` with xattrs, ACLs, numeric owners, and automatic snapshot cleanup; auto-detected on restore via the `ustar` header without crossing child subvolume boundaries)
+  - `zfs` (OpenZFS) dataset roots via atomic `zfs snapshot` (`<mount>/.zfs/snapshot/...`) and GNU `tar(1)` (`--format=pax` with xattrs, POSIX ACLs, sparse files, numeric owners, and automatic snapshot cleanup without crossing child dataset boundaries)
 - **SSL / Crypto Engine:** Works with either system **OpenSSL** (`-chacha20`) or **LibreSSL** (`-chacha`, including automatic detection of `/opt/kerr/bin/openssl` + `/opt/kerr/lib`)
-- **Dump State:** `/var/lib/dumpdates` (including subvolume-qualified `/dev/sdXN[/subvol]` entries for `btrfs`) and `/var/lib/xfsdump/inventory`
+- **Dump State:** `/var/lib/dumpdates` (including subvolume-qualified `/dev/sdXN[/subvol]` entries for `btrfs` and dataset entries for `zfs`) and `/var/lib/xfsdump/inventory`
 
 #### Installing Runtime Tools on Linux
 
-Install `openssl` plus `dump` (for `ext2`/`ext3`/`ext4`), `xfsdump` (for `xfs`), `btrfs-progs` + GNU `tar` (for `btrfs`), and `openssh-client` (if using `ssh` targets):
+Install `openssl` plus `dump` (for `ext2`/`ext3`/`ext4`), `xfsdump` (for `xfs`), `btrfs-progs` + GNU `tar` (for `btrfs`), `zfsutils-linux` / `zfs` + GNU `tar` (for `zfs`), and `openssh-client` (if using `ssh` targets):
 
 ```sh
-# Debian / Ubuntu
+# Debian / Ubuntu (append zfsutils-linux if backing up ZFS datasets)
 sudo apt update && sudo apt install -y openssl openssh-client dump xfsdump btrfs-progs tar
 
 # RHEL / Rocky / AlmaLinux / Fedora
@@ -84,7 +85,7 @@ doas pkg_add go git
 `build.sh` embeds the semantic version from `VERSION`, automatically configures `core.hooksPath = .githooks` (so `.githooks/pre-commit` auto-increments the patch version on every commit unless `VERSION` was manually bumped), and compiles a static `CGO_ENABLED=0` binary:
 
 ```sh
-git clone https://github.com/aladrin/kerr.git
+git clone [https://github.com/aladrin/kerr.git](https://github.com/aladrin/kerr.git)
 cd kerr
 sh ./build.sh
 ./kerr --version
@@ -135,7 +136,7 @@ sudo install -d -o root -g root -m 0700 /etc/kerr.d /var/db/kerr /var/db/kerr/jo
 | `/var/run/kerr.lock` | `0600` | Kernel `flock(2)` lockfile preventing concurrent local dump/restore runs |
 | `/var/log/kerr` | `0600` | Operational and cryptographic verification audit log |
 | `/etc/dumpdates` | `0664` | OpenBSD `dump(8)` incremental level timestamps |
-| `/var/lib/dumpdates` | `0664` | Linux `dump(8)`, `xfsdump(8)`, & `btrfs` incremental level timestamps |
+| `/var/lib/dumpdates` | `0664` | Linux `dump(8)`, `xfsdump(8)`, `btrfs`, & `zfs` incremental level timestamps |
 | `/var/lib/xfsdump/inventory` | `0755` | Linux `xfsdump(8)` session/media inventory |
 
 ---
@@ -162,7 +163,7 @@ Kerr on Linux automatically probes `/opt/kerr/bin/openssl` and injects `LD_LIBRA
 ## 5. Backup Target Drivers & Multi-Target Baseline Sync
 
 Every snapshot writes four identical files under `{client}/` on each configured target:
-- `{timestamp}_{client}{mount}_{level}.zst.dat` — Compressed, encrypted `dump` / `xfsdump` / `btrfs` (`tar`) stream
+- `{timestamp}_{client}{mount}_{level}.zst.dat` — Compressed, encrypted `dump` / `xfsdump` / `btrfs` & `zfs` (`tar`) stream
 - `{timestamp}_{client}{mount}_{level}.hmac` — Domain-bound `HMAC-SHA256` authentication record for the archive
 - `{timestamp}_{client}{mount}_{level}_list.zst.dat` — Compressed, encrypted JSONL file/inode catalog
 - `{timestamp}_{client}{mount}_{level}_list.hmac` — Domain-bound `HMAC-SHA256` authentication record for the catalog
@@ -179,8 +180,8 @@ For an incremental archive to restore cleanly on any target independently, every
 ### Supported Target Types
 
 1. **`s3` (Amazon S3 `DEEP_ARCHIVE` + `STANDARD`):**
-   - Streams `.zst.dat` archives directly to S3 Glacier `DEEP_ARCHIVE` and stores `.hmac` + `_list.zst.dat` catalogs in S3 `STANDARD`.
-   - Attach the following least-privilege IAM policy to the backup user or instance role (replace `YOUR-BUCKET-NAME`):
+  - Streams `.zst.dat` archives directly to S3 Glacier `DEEP_ARCHIVE` and stores `.hmac` + `_list.zst.dat` catalogs in S3 `STANDARD`.
+  - Attach the following least-privilege IAM policy to the backup user or instance role (replace `YOUR-BUCKET-NAME`):
 
 ```json
 {
@@ -213,15 +214,15 @@ For an incremental archive to restore cleanly on any target independently, every
 ```
 
 2. **`local` (Local Disk, USB, or OS-Mounted NFS / CIFS):**
-   - Writes atomically via same-directory `.tmp` + `fsync` + `rename(2)` under `<path>/<client>/`.
-   - Set `"require_mount": true` when pointing `<path>` at an **NFS**, **CIFS/SMB**, or removable disk mountpoint so Kerr verifies `/proc/self/mountinfo` (Linux) or `/sbin/mount -v` (OpenBSD) and aborts immediately if the share is unmounted instead of filling `/`.
+- Writes atomically via same-directory `.tmp` + `fsync` + `rename(2)` under `<path>/<client>/`.
+  - Set `"require_mount": true` when pointing `<path>` at an **NFS**, **CIFS/SMB**, or removable disk mountpoint so Kerr verifies `/proc/self/mountinfo` (Linux) or `/sbin/mount -v` (OpenBSD) and aborts immediately if the share is unmounted instead of filling `/`.
 
 3. **`ssh` (Remote SSH Host):**
-   - Streams over system `/usr/bin/ssh` (`-o BatchMode=yes`, optional `user`, `port`, and `ssh_key`) into a `0600` `.tmp` file on the remote POSIX host, verifies exact byte count, and commits atomically via `mv -f`.
+- Streams over system `/usr/bin/ssh` (`-o BatchMode=yes`, optional `user`, `port`, and `ssh_key`) into a `0600` `.tmp` file on the remote POSIX host, verifies exact byte count, and commits atomically via `mv -f`.
 
 4. **`ftps` / `ftp` (Pure-Go Explicit FTPS Default):**
-   - Connects via Explicit FTPS (`AUTH TLS` + `PBSZ 0` + `PROT P` with TLS 1.2+ session reuse across control and passive `EPSV`/`PASV` data channels), streams `STOR` to a `.tmp` file, verifies `SIZE`, and commits via `RNFR`/`RNTO`.
-   - `"tls"` defaults to **`true`** (`ftps`); set `"tls": false` (`ftp`) only if unencrypted FTP transport on an isolated LAN is explicitly desired.
+- Connects via Explicit FTPS (`AUTH TLS` + `PBSZ 0` + `PROT P` with TLS 1.2+ session reuse across control and passive `EPSV`/`PASV` data channels), streams `STOR` to a `.tmp` file, verifies `SIZE`, and commits via `RNFR`/`RNTO`.
+  - `"tls"` defaults to **`true`** (`ftps`); set `"tls": false` (`ftp`) only if unencrypted FTP transport on an isolated LAN is explicitly desired.
 
 ---
 
@@ -318,7 +319,8 @@ ext restore: READY — /usr/sbin/restore
 xfsdump    : READY — /usr/sbin/xfsdump
 xfsrestore : READY — /usr/sbin/xfsrestore
 btrfs      : READY — /usr/bin/btrfs
-btrfs tar  : READY — /usr/bin/tar (GNU tar)
+zfs        : READY — /usr/sbin/zfs
+gnu tar    : READY — /usr/bin/tar (GNU tar)
 target 1   : PASS — ssh://backup@nas.example.lan/srv/backups/kerr/myhost/ (SSH reachable)
 target 2   : PASS — s3://your-kerr-backup-bucket/myhost/ (S3 reachable)
 ```
@@ -335,8 +337,8 @@ Inspect supported filesystems on your host before scheduling backups:
 # OpenBSD (FFS partitions)
 mount -t ffs
 
-# Linux (ext2/ext3/ext4, XFS, and Btrfs subvolumes)
-findmnt -t ext2,ext3,ext4,xfs,btrfs
+# Linux (ext2/ext3/ext4, XFS, Btrfs subvolumes, and OpenZFS datasets)
+findmnt -t ext2,ext3,ext4,xfs,btrfs,zfs
 ```
 
 Add tiered backup schedules and periodic restore job polling to `root`'s crontab (`doas crontab -e` or `sudo crontab -e`):
@@ -444,7 +446,7 @@ head -c 64 "$KEYFILE" | \
   zstd -d | /sbin/restore -rf -
 ```
 
-### Step 2B: Decrypt & Extract on Linux (`ext2/3/4`, `xfs`, or `btrfs`)
+### Step 2B: Decrypt & Extract on Linux (`ext2/3/4`, `xfs`, `btrfs`, or `zfs`)
 
 Set `CIPHER="-chacha20"` when decrypting with OpenSSL, or `CIPHER="-chacha"` when decrypting with LibreSSL:
 
@@ -463,7 +465,7 @@ head -c 64 "$KEYFILE" | \
   openssl enc "$CIPHER" -pbkdf2 -iter 100000 -d -pass stdin -in "/tmp/${ARCHIVE}" | \
   zstd -d | xfsrestore -F -J - /mnt/recovery
 
-# For Btrfs tar archives:
+# For Btrfs and OpenZFS (zfs) tar archives:
 head -c 64 "$KEYFILE" | \
   openssl enc "$CIPHER" -pbkdf2 -iter 100000 -d -pass stdin -in "/tmp/${ARCHIVE}" | \
   zstd -d | tar --numeric-owner --xattrs --xattrs-include='*' --acls -xpf - -C /mnt/recovery

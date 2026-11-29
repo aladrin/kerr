@@ -2156,7 +2156,7 @@ func (s *tuiState) buildAboutModal(maxCols int) ([]string, int) {
 		kvRow("Crypto", "ChaCha20 + PBKDF2-100k + KERR-V2 HMAC-SHA256", RESET),
 		kvRow("SSL", s.sslSummary, LIME),
 		kvRow("Key ID", s.keyFP, RESET),
-		kvRow("Drivers", "OpenBSD ffs │ Linux ext2/3/4, xfs, btrfs", RESET),
+		kvRow("Drivers", "OpenBSD ffs │ Linux ext2/3/4, xfs, btrfs, zfs", RESET),
 		kvRow("Targets", "s3, local/nfs/cifs, ssh, ftps/ftp (max 2)", CYAN),
 		kvRow("Source", RepoURL, BLUE+BOLD),
 		divider,

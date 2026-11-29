@@ -777,6 +777,8 @@ func parseRestoreTVOutput(r io.Reader, mountPoint string, countAtomic *atomic.In
 				rel = strings.TrimLeft(rel, "/")
 				rel = strings.TrimRight(rel, "/")
 				if rel != "" && rel != "." &&
+					rel != ".zfs" &&
+					!strings.HasPrefix(rel, ".zfs/") &&
 					!strings.HasPrefix(rel, ".kerr_stage_") &&
 					!strings.HasPrefix(rel, ".kerr_btrfs_snap_") {
 					if _, dup := seen[rel]; !dup {
@@ -2008,6 +2010,7 @@ func commitNode(src, dst string, count *int) error {
 	for _, de := range entries {
 		name := de.Name()
 		if name == "restoresymtable" ||
+			name == ".zfs" ||
 			strings.HasPrefix(name, "xfsrestorehousekeeping") ||
 			strings.HasPrefix(name, ".kerr_btrfs_snap_") {
 			continue
