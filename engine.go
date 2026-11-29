@@ -475,12 +475,14 @@ type DumpProgress struct {
 	CatalogCount int
 }
 
-// RestoreJob tracks persistent and live progress for S3 / Glacier Deep Archive restore operations.
+// RestoreJob tracks persistent and live progress for local, SSH, FTPS/FTP, or S3 Glacier restore operations.
 type RestoreJob struct {
 	ID            string      `json:"id"`
 	CreatedAt     time.Time   `json:"created_at"`
 	UpdatedAt     time.Time   `json:"updated_at"`
 	Client        string      `json:"client"`
+	TargetSlot    int         `json:"target_slot,omitempty"` // 0 = auto fastest READY target; 1..2 = explicit target slot
+	SourceURI     string      `json:"source_uri,omitempty"`
 	Archive       ArchiveMeta `json:"archive"`
 	MountPoint    string      `json:"mount_point"`
 	Tier          string      `json:"tier"`
@@ -509,7 +511,7 @@ func (j RestoreJob) IsTerminal() bool {
 	return j.Status == JobCompleted || j.Status == JobFailed
 }
 
-// Engine coordinates configuration, SSL cryptography, S3 catalogs, dumps, and staged restores.
+// Engine coordinates configuration, SSL cryptography, multi-target stores, catalogs, dumps, and staged restores.
 type Engine struct {
 	cfgMu      sync.RWMutex
 	cfg        *Config
@@ -590,10 +592,44 @@ func (e *Engine) UpdateAndSaveConfig(newCfg *Config) error {
 	return nil
 }
 
-// NewStore builds a fresh S3Store from the current engine configuration.
-func (e *Engine) NewStore(ctx context.Context) (*S3Store, error) {
-	cfg := e.ConfigSnapshot()
-	return NewS3Store(ctx, cfg)
+// NewStores builds all active TargetStores (1 or 2) from the current engine configuration.
+func (e *Engine) NewStores(ctx context.Context) ([]TargetStore, error) {
+	return NewTargetStores(ctx, e.ConfigSnapshot())
+}
+
+// SelectStores returns all active stores when targetSlot == 0, or the single requested slot (1 or 2).
+func (e *Engine) SelectStores(ctx context.Context, targetSlot int) ([]TargetStore, error) {
+	stores, err := e.NewStores(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if targetSlot == 0 {
+		return stores, nil
+	}
+	for _, st := range stores {
+		if st.Slot() == targetSlot {
+			return []TargetStore{st}, nil
+		}
+	}
+	return nil, fmt.Errorf("target slot %d is not enabled (configured active targets: %d)", targetSlot, len(stores))
+}
+
+func sortStoresByPriority(stores []TargetStore, preferredSlot int) []TargetStore {
+	ordered := append([]TargetStore(nil), stores...)
+	sort.SliceStable(ordered, func(i, j int) bool {
+		if preferredSlot > 0 {
+			pi := ordered[i].Slot() == preferredSlot
+			pj := ordered[j].Slot() == preferredSlot
+			if pi != pj {
+				return pi
+			}
+		}
+		if ordered[i].Priority() != ordered[j].Priority() {
+			return ordered[i].Priority() < ordered[j].Priority()
+		}
+		return ordered[i].Slot() < ordered[j].Slot()
+	})
+	return ordered
 }
 
 // ResolveSSL resolves and validates the active OS SSL runtime (LibreSSL on OpenBSD; LibreSSL or OpenSSL on Linux).
@@ -862,16 +898,213 @@ func writeAtomic0600(path string, data []byte) error {
 	return nil
 }
 
-// RunDump executes a full or incremental filesystem dump (OpenBSD FFS dump, Linux ext2/3/4 dump, Linux XFS xfsdump,
-// or Linux btrfs read-only snapshot + GNU tar), builds an exact S3 Standard catalog, encrypts via ChaCha20+PBKDF2,
-// signs with domain-bound HMAC-SHA256, and streams to S3 DEEP_ARCHIVE. Returns (meta, changed=false, nil) if
-// incremental scan found zero modified inodes.
+func formatTargetsLabel(stores []TargetStore) string {
+	parts := make([]string, 0, len(stores))
+	for _, st := range stores {
+		parts = append(parts, strings.ToUpper(st.Driver()))
+	}
+	return strings.Join(parts, "+")
+}
+
+func sameSnapshotChain(a, b []SnapshotRecord) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i].Meta.BaseName != b[i].Meta.BaseName || a[i].Meta.Level != b[i].Meta.Level {
+			return false
+		}
+	}
+	return true
+}
+
+type baselineResolution struct {
+	effectiveLevel int
+	fullDump       bool
+	refTime        time.Time
+	chain          []SnapshotRecord
+	note           string
+}
+
+// resolveCommonTargetBaseline silently enforces cross-target incremental consistency across all active targets:
+//  1. Explicit full (-d 0) -> new L0 on all targets.
+//  2. Incremental (-d 1..9) -> newest matching incremental (< requestedLevel) complete on all targets with an
+//     unbroken shared chain back to L0 and valid local driver state.
+//  3. Fallback -> newest matching full (L0) complete on all targets with valid local driver state.
+//  4. Remediation -> promote to new full (L0) when no shared baseline exists across all targets.
+func resolveCommonTargetBaseline(
+	ctx context.Context,
+	cfg *Config,
+	stores []TargetStore,
+	client string,
+	mnt *MountInfo,
+	requestedLevel int,
+) baselineResolution {
+	if requestedLevel <= 0 {
+		return baselineResolution{
+			effectiveLevel: 0,
+			fullDump:       true,
+			note:           "explicit-L0",
+		}
+	}
+
+	knownMounts, _ := ListMounts()
+	mountSlug := strings.ReplaceAll(filepath.Clean(mnt.MountPoint), "/", "_")
+
+	perTargetSnaps := make([][]SnapshotRecord, len(stores))
+	perTargetByBase := make([]map[string]SnapshotRecord, len(stores))
+
+	for i, st := range stores {
+		snaps, err := st.ListSnapshots(ctx, client, knownMounts, false)
+		if err != nil {
+			Logf(cfg, "notice: target %d (%s) snapshot listing unavailable (%v); promoting mount=%s L%d->L0",
+				st.Slot(), st.DisplayURI(client), err, mnt.MountPoint, requestedLevel)
+			return baselineResolution{
+				effectiveLevel: 0,
+				fullDump:       true,
+				note:           fmt.Sprintf("promoted-L%d->L0(target-%d-inventory-reset)", requestedLevel, st.Slot()),
+			}
+		}
+
+		idxMap := make(map[string]SnapshotRecord)
+		var mSnaps []SnapshotRecord
+		for _, rec := range snaps {
+			if rec.Meta.MountSlug == mountSlug && rec.IsComplete() && rec.HasAuthenticatedCatalog() {
+				mSnaps = append(mSnaps, rec)
+				idxMap[rec.Meta.BaseName] = rec
+			}
+		}
+		if len(mSnaps) == 0 {
+			return baselineResolution{
+				effectiveLevel: 0,
+				fullDump:       true,
+				note:           fmt.Sprintf("promoted-L%d->L0(target-%d-missing-baseline)", requestedLevel, st.Slot()),
+			}
+		}
+		perTargetSnaps[i] = mSnaps
+		perTargetByBase[i] = idxMap
+	}
+
+	var commonSnaps []SnapshotRecord
+	for _, rec := range perTargetSnaps[0] {
+		shared := true
+		for i := 1; i < len(stores); i++ {
+			peer, ok := perTargetByBase[i][rec.Meta.BaseName]
+			if !ok || peer.Meta.Level != rec.Meta.Level {
+				shared = false
+				break
+			}
+		}
+		if shared {
+			commonSnaps = append(commonSnaps, rec)
+		}
+	}
+
+	if len(commonSnaps) == 0 {
+		return baselineResolution{
+			effectiveLevel: 0,
+			fullDump:       true,
+			note:           fmt.Sprintf("promoted-L%d->L0(no-matching-snapshots)", requestedLevel),
+		}
+	}
+
+	sort.Slice(commonSnaps, func(i, j int) bool {
+		if !commonSnaps[i].Meta.Timestamp.Equal(commonSnaps[j].Meta.Timestamp) {
+			return commonSnaps[i].Meta.Timestamp.After(commonSnaps[j].Meta.Timestamp)
+		}
+		return commonSnaps[i].Meta.Level > commonSnaps[j].Meta.Level
+	})
+
+	tryCandidate := func(cand SnapshotRecord) (baselineResolution, bool) {
+		chain := SnapshotChainForTarget(commonSnaps, cand)
+		if len(chain) == 0 || chain[0].Meta.Level != 0 || chain[len(chain)-1].Meta.BaseName != cand.Meta.BaseName {
+			return baselineResolution{}, false
+		}
+
+		// Verify every target resolves the exact same unbroken L0..cand chain and has no newer unshared L0.
+		for i := range stores {
+			tChain := SnapshotChainForTarget(perTargetSnaps[i], cand)
+			if !sameSnapshotChain(chain, tChain) {
+				return baselineResolution{}, false
+			}
+			for _, s := range perTargetSnaps[i] {
+				if s.Meta.Level == 0 && s.Meta.Timestamp.After(cand.Meta.Timestamp) {
+					return baselineResolution{}, false
+				}
+			}
+		}
+
+		refTime, localCap, ok := CheckLocalBaseline(cfg, mnt, chain)
+		if !ok {
+			return baselineResolution{}, false
+		}
+
+		effLevel := requestedLevel
+		baseLevel := cand.Meta.Level
+		if localCap > baseLevel && localCap < effLevel {
+			effLevel = localCap
+		}
+		// If any target holds an unshared intermediate incremental newer than cand at < effLevel,
+		// clamp effLevel down so the new shared dump cleanly supersedes that orphaned branch on all targets.
+		for i := range stores {
+			for _, s := range perTargetSnaps[i] {
+				if s.Meta.BaseName != cand.Meta.BaseName &&
+					s.Meta.Timestamp.After(cand.Meta.Timestamp) &&
+					s.Meta.Level > baseLevel &&
+					s.Meta.Level < effLevel {
+					effLevel = s.Meta.Level
+				}
+			}
+		}
+
+		note := fmt.Sprintf("anchor=%s(L%d)", cand.Meta.BaseName, cand.Meta.Level)
+		if effLevel != requestedLevel {
+			note = fmt.Sprintf("remediated-L%d->L%d(%s)", requestedLevel, effLevel, note)
+		}
+		return baselineResolution{
+			effectiveLevel: effLevel,
+			fullDump:       false,
+			refTime:        refTime,
+			chain:          chain,
+			note:           note,
+		}, true
+	}
+
+	// Step 1: Newest matching incremental (1 <= level < requestedLevel) valid across all targets + local driver.
+	for _, cand := range commonSnaps {
+		if cand.Meta.Level >= 1 && cand.Meta.Level < requestedLevel {
+			if res, ok := tryCandidate(cand); ok {
+				return res
+			}
+		}
+	}
+
+	// Step 2: Newest matching full (L0) valid across all targets + local driver.
+	for _, cand := range commonSnaps {
+		if cand.Meta.Level == 0 {
+			if res, ok := tryCandidate(cand); ok {
+				return res
+			}
+		}
+	}
+
+	// Step 3: No shared baseline valid across all targets + local state -> silently promote to new full (L0).
+	return baselineResolution{
+		effectiveLevel: 0,
+		fullDump:       true,
+		note:           fmt.Sprintf("promoted-L%d->L0(baseline-exhausted)", requestedLevel),
+	}
+}
+
+// RunDump executes a full or incremental filesystem dump, resolves a shared baseline across all configured targets,
+// compresses via zstd, encrypts via ChaCha20+PBKDF2, signs with domain-bound HMAC-SHA256, and streams concurrently
+// to 1 or 2 targets (S3, Local/NFS/CIFS, SSH, FTPS/FTP).
 func (e *Engine) RunDump(ctx context.Context, mountPoint string, level int, onProgress func(DumpProgress)) (*ArchiveMeta, bool, error) {
 	if level < 0 || level > 9 {
 		return nil, false, fmt.Errorf("invalid dump level %d (must be 0..9)", level)
 	}
 	cfg := e.ConfigSnapshot()
-	if err := cfg.ValidateS3(); err != nil {
+	if err := cfg.ValidateTargets(); err != nil {
 		return nil, false, err
 	}
 	if err := EnsureDirs(cfg); err != nil {
@@ -902,40 +1135,67 @@ func (e *Engine) RunDump(ctx context.Context, mountPoint string, level int, onPr
 	}
 	defer km.Wipe()
 
-	store, err := NewS3Store(ctx, cfg)
+	stores, err := NewTargetStores(ctx, cfg)
 	if err != nil {
 		return nil, false, err
 	}
 
-	dumpDatesPath := cfg.EffectiveDumpDatesPath()
-	refTime, hasRef, err := ReferenceDumpTime(dumpDatesPath, mnt, level)
-	if err != nil {
-		return nil, false, err
+	client := cfg.EffectiveClient()
+	// Preflight all configured targets before resolving shared baselines or starting dump subprocesses.
+	for _, st := range stores {
+		if onProgress != nil {
+			onProgress(DumpProgress{Phase: fmt.Sprintf("Checking target %d (%s)", st.Slot(), st.Driver())})
+		}
+		if tErr := st.TestConnection(ctx, client); tErr != nil {
+			return nil, true, fmt.Errorf("target %d (%s) preflight failed: %w", st.Slot(), st.DisplayURI(client), tErr)
+		}
 	}
+
+	if onProgress != nil && level > 0 {
+		onProgress(DumpProgress{Phase: "Syncing baseline across target(s)"})
+	}
+	base := resolveCommonTargetBaseline(ctx, cfg, stores, client, mnt, level)
+	effectiveLevel := base.effectiveLevel
+	fullDump := base.fullDump
+	refTime := base.refTime
 
 	if onProgress != nil {
 		onProgress(DumpProgress{Phase: "Scanning inodes"})
 	}
-	fullDump := (level == 0 || !hasRef)
 	changed, estBytes, err := ScanMountChanges(mnt, refTime, fullDump)
 	if err != nil {
 		return nil, false, err
 	}
 	if !fullDump && !changed {
-		Logf(cfg, "dump skipped (no changes): mount=%s fs=%s level=%d since=%s",
-			mnt.MountPoint, mnt.FSType, level, refTime.Format(time.RFC3339))
+		_ = ReconcileLocalBaseline(cfg, mnt, base.chain, refTime, false)
+		Logf(cfg, "dump skipped (no changes): mount=%s fs=%s req_level=%d level=%d since=%s sync=%s",
+			mnt.MountPoint, mnt.FSType, level, effectiveLevel, refTime.Format(time.RFC3339), base.note)
 		return nil, false, nil
 	}
 
+	dumpDatesPath := cfg.EffectiveDumpDatesPath()
+	origDumpDates, origDumpDatesErr := os.ReadFile(dumpDatesPath)
+	restoreOrigDumpDates := func() {
+		if origDumpDatesErr == nil {
+			_ = os.WriteFile(dumpDatesPath, origDumpDates, 0664)
+		} else if errors.Is(origDumpDatesErr, os.ErrNotExist) {
+			_ = os.Remove(dumpDatesPath)
+		}
+	}
+
+	if rErr := ReconcileLocalBaseline(cfg, mnt, base.chain, refTime, fullDump); rErr != nil {
+		Logf(cfg, "warning: local baseline reconcile (%s) failed: %v", dumpDatesPath, rErr)
+	}
+
 	dumpStartTime := time.Now()
-	client := cfg.EffectiveClient()
-	meta := FormatArchiveBase(dumpStartTime, client, mnt.MountPoint, level)
+	meta := FormatArchiveBase(dumpStartTime, client, mnt.MountPoint, effectiveLevel)
 
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	pipe, err := BuildDumpPipeline(runCtx, cfg, mnt, meta, level)
+	pipe, err := BuildDumpPipeline(runCtx, cfg, mnt, meta, effectiveLevel, refTime, fullDump)
 	if err != nil {
+		restoreOrigDumpDates()
 		return nil, true, err
 	}
 
@@ -956,13 +1216,15 @@ func (e *Engine) RunDump(ctx context.Context, mountPoint string, level int, onPr
 		catalogRoot = pipe.CatalogRoot
 	}
 
-	Logf(cfg, "starting dump (%s): archive=%s mount=%s level=%d ssl=%q est_bytes=%d",
-		pipe.DriverName, meta.BaseName, mnt.MountPoint, level, sslRT.Summary(), estBytes)
+	targetsLabel := formatTargetsLabel(stores)
+	Logf(cfg, "starting dump (%s): archive=%s mount=%s req_level=%d level=%d sync=%s targets=%s ssl=%q est_bytes=%d",
+		pipe.DriverName, meta.BaseName, mnt.MountPoint, level, effectiveLevel, base.note, targetsLabel, sslRT.Summary(), estBytes)
 
 	var dumpStderr bytes.Buffer
 	pipe.DumpCmd.Stderr = &dumpStderr
 	dumpStdout, err := pipe.DumpCmd.StdoutPipe()
 	if err != nil {
+		restoreOrigDumpDates()
 		return nil, true, fmt.Errorf("attach dump stdout: %w", err)
 	}
 
@@ -974,6 +1236,7 @@ func (e *Engine) RunDump(ctx context.Context, mountPoint string, level int, onPr
 	if err != nil {
 		_ = catPipeR.Close()
 		_ = catPipeW.Close()
+		restoreOrigDumpDates()
 		return nil, true, fmt.Errorf("attach TOC stdout: %w", err)
 	}
 
@@ -984,6 +1247,7 @@ func (e *Engine) RunDump(ctx context.Context, mountPoint string, level int, onPr
 		_ = catPipeW.Close()
 		_ = encPlainR.Close()
 		_ = encPlainW.Close()
+		restoreOrigDumpDates()
 		return nil, true, err
 	}
 	defer encStream.Close()
@@ -992,6 +1256,7 @@ func (e *Engine) RunDump(ctx context.Context, mountPoint string, level int, onPr
 		_ = catPipeR.Close()
 		_ = catPipeW.Close()
 		_ = encPlainW.Close()
+		restoreOrigDumpDates()
 		return nil, true, fmt.Errorf("start %s (%s): %w", pipe.DriverName, pipe.DumpCmd.Path, err)
 	}
 	if err := pipe.TocCmd.Start(); err != nil {
@@ -1002,6 +1267,7 @@ func (e *Engine) RunDump(ctx context.Context, mountPoint string, level int, onPr
 			_ = pipe.DumpCmd.Process.Kill()
 		}
 		_ = pipe.DumpCmd.Wait()
+		restoreOrigDumpDates()
 		return nil, true, fmt.Errorf("start TOC reader (%s): %w", pipe.TocCmd.Path, err)
 	}
 
@@ -1015,7 +1281,6 @@ func (e *Engine) RunDump(ctx context.Context, mountPoint string, level int, onPr
 	catCh := make(chan catResult, 1)
 	go func() {
 		entries, parseErr := pipe.ParseTOC(tocStdout, catalogRoot, &catalogCount)
-		// Close catPipeR once TOC reader completes (early on BSD/ext dump Phase III, or at EOF on xfsdump/tar).
 		_ = catPipeR.Close()
 		waitErr := pipe.TocCmd.Wait()
 		if parseErr == nil && waitErr != nil {
@@ -1119,7 +1384,7 @@ func (e *Engine) RunDump(ctx context.Context, mountPoint string, level int, onPr
 						bps = float64(raw) / elapsed
 					}
 					onProgress(DumpProgress{
-						Phase:        fmt.Sprintf("Streaming %s -> zstd -> %s -> S3 DEEP_ARCHIVE", pipe.DriverName, sslRT.Provider),
+						Phase:        fmt.Sprintf("Streaming %s (L%d) -> zstd -> %s -> %s", pipe.DriverName, effectiveLevel, sslRT.Provider, targetsLabel),
 						RawBytes:     raw,
 						EstRawBytes:  estBytes,
 						CipherBytes:  encStream.CiphertextBytes(),
@@ -1131,7 +1396,15 @@ func (e *Engine) RunDump(ctx context.Context, mountPoint string, level int, onPr
 		}()
 	}
 
-	uploadErr := store.UploadDeepArchiveStream(runCtx, meta.DataKey, encStream)
+	rollbackRemoteBundle := func() {
+		cleanCtx, cleanCancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cleanCancel()
+		for _, st := range stores {
+			_ = st.DeleteSnapshot(cleanCtx, meta)
+		}
+	}
+
+	uploadErr := UploadArchiveFanOut(runCtx, stores, meta.DataKey, encStream)
 	close(stopProg)
 	progWG.Wait()
 
@@ -1140,34 +1413,43 @@ func (e *Engine) RunDump(ctx context.Context, mountPoint string, level int, onPr
 		_ = encStream.Close()
 		<-pumpErrCh
 		<-catCh
+		restoreOrigDumpDates()
 		return nil, true, uploadErr
 	}
 
 	if pumpErr := <-pumpErrCh; pumpErr != nil {
 		cancel()
 		<-catCh
+		rollbackRemoteBundle()
+		restoreOrigDumpDates()
 		return nil, true, pumpErr
 	}
 
 	catRes := <-catCh
 	cleanupPipe()
 	if catRes.err != nil {
+		rollbackRemoteBundle()
+		restoreOrigDumpDates()
 		return nil, true, catRes.err
 	}
 
-	// Upload domain-bound HMAC-SHA256 for the DEEP_ARCHIVE dump object
+	// Upload domain-bound HMAC-SHA256 for the archive across all active targets.
 	_, dataHMACRec, err := encStream.SumHMAC()
 	if err != nil {
+		rollbackRemoteBundle()
+		restoreOrigDumpDates()
 		return nil, true, err
 	}
-	if err := store.PutStandardBytes(ctx, meta.DataHMAC, dataHMACRec); err != nil {
+	if err := PutMetadataFanOut(ctx, stores, meta.DataHMAC, dataHMACRec); err != nil {
+		rollbackRemoteBundle()
+		restoreOrigDumpDates()
 		return nil, true, err
 	}
 
-	// Compress, cache locally (0600), encrypt, sign, and upload catalog to S3 STANDARD
+	// Compress, cache locally (0600), encrypt, sign, and upload catalog to all active targets.
 	if onProgress != nil {
 		onProgress(DumpProgress{
-			Phase:        "Uploading authenticated catalog to S3 STANDARD",
+			Phase:        fmt.Sprintf("Uploading authenticated catalog (%s)", targetsLabel),
 			RawBytes:     rawDumpBytes.Load(),
 			EstRawBytes:  estBytes,
 			CipherBytes:  encStream.CiphertextBytes(),
@@ -1177,6 +1459,8 @@ func (e *Engine) RunDump(ctx context.Context, mountPoint string, level int, onPr
 
 	compressedCat, err := encodeCatalogZstd(catRes.entries)
 	if err != nil {
+		rollbackRemoteBundle()
+		restoreOrigDumpDates()
 		return nil, true, err
 	}
 	localCachePath := filepath.Join(cfg.CatalogCacheDir(client), meta.BaseName+"_list.zst")
@@ -1186,24 +1470,30 @@ func (e *Engine) RunDump(ctx context.Context, mountPoint string, level int, onPr
 
 	cipherCat, listHMACRec, err := EncryptAndSignBytes(ctx, sslRT, km, meta.ListKey, compressedCat)
 	if err != nil {
+		rollbackRemoteBundle()
+		restoreOrigDumpDates()
 		return nil, true, fmt.Errorf("encrypt catalog: %w", err)
 	}
-	if err := store.PutStandardBytes(ctx, meta.ListKey, cipherCat); err != nil {
+	if err := PutMetadataFanOut(ctx, stores, meta.ListKey, cipherCat); err != nil {
+		rollbackRemoteBundle()
+		restoreOrigDumpDates()
 		return nil, true, err
 	}
-	if err := store.PutStandardBytes(ctx, meta.ListHMAC, listHMACRec); err != nil {
+	if err := PutMetadataFanOut(ctx, stores, meta.ListHMAC, listHMACRec); err != nil {
+		rollbackRemoteBundle()
+		restoreOrigDumpDates()
 		return nil, true, err
 	}
 
 	if pipe.RecordDumpDates {
-		if uErr := UpdateDumpDate(dumpDatesPath, mnt, level, dumpStartTime); uErr != nil {
+		if uErr := UpdateDumpDate(dumpDatesPath, mnt, effectiveLevel, dumpStartTime); uErr != nil {
 			Logf(cfg, "warning: dumpdates update (%s) failed: %v", dumpDatesPath, uErr)
 		}
 	}
 
 	e.cacheCatalogInMemory(meta.BaseName, catRes.entries)
-	Logf(cfg, "dump complete (%s): archive=%s raw_bytes=%d cipher_bytes=%d entries=%d",
-		pipe.DriverName, meta.BaseName, rawDumpBytes.Load(), encStream.CiphertextBytes(), len(catRes.entries))
+	Logf(cfg, "dump complete (%s): archive=%s req_level=%d level=%d sync=%s targets=%s raw_bytes=%d cipher_bytes=%d entries=%d",
+		pipe.DriverName, meta.BaseName, level, effectiveLevel, base.note, targetsLabel, rawDumpBytes.Load(), encStream.CiphertextBytes(), len(catRes.entries))
 	return &meta, true, nil
 }
 
@@ -1226,8 +1516,9 @@ func (e *Engine) CachedCatalogEntries(baseName string) ([]CatalogEntry, bool) {
 	return entries, ok
 }
 
-// LoadCatalog loads a snapshot's file catalog from memory, local 0600 cache, or S3 STANDARD (verifying HMAC-SHA256).
-func (e *Engine) LoadCatalog(ctx context.Context, meta ArchiveMeta) ([]CatalogEntry, error) {
+// LoadCatalog loads a snapshot's file catalog from memory, local 0600 cache, or the highest-priority target store
+// (verifying domain-bound HMAC-SHA256 before caching).
+func (e *Engine) LoadCatalog(ctx context.Context, meta ArchiveMeta, preferredSlot int) ([]CatalogEntry, error) {
 	if entries, ok := e.CachedCatalogEntries(meta.BaseName); ok {
 		return entries, nil
 	}
@@ -1251,33 +1542,41 @@ func (e *Engine) LoadCatalog(ctx context.Context, meta ArchiveMeta) ([]CatalogEn
 	}
 	defer km.Wipe()
 
-	store, err := NewS3Store(ctx, cfg)
+	stores, err := NewTargetStores(ctx, cfg)
 	if err != nil {
 		return nil, err
 	}
+	ordered := sortStoresByPriority(stores, preferredSlot)
 
-	cipherCat, err := store.GetBytes(ctx, meta.ListKey, MaxCatalogBytes)
-	if err != nil {
-		return nil, err
-	}
-	hmacRec, err := store.GetBytes(ctx, meta.ListHMAC, 4096)
-	if err != nil {
-		return nil, fmt.Errorf("fetch catalog HMAC (%s): %w", meta.ListHMAC, err)
+	var lastErr error
+	for _, store := range ordered {
+		cipherCat, gErr := store.GetBytes(ctx, meta.ListKey, MaxCatalogBytes)
+		if gErr != nil {
+			lastErr = gErr
+			continue
+		}
+		hmacRec, hErr := store.GetBytes(ctx, meta.ListHMAC, 4096)
+		if hErr != nil {
+			lastErr = fmt.Errorf("fetch catalog HMAC (%s) from target %d: %w", meta.ListHMAC, store.Slot(), hErr)
+			continue
+		}
+		compressedCat, vErr := VerifyAndDecryptBytes(ctx, sslRT, km, meta.ListKey, cipherCat, hmacRec)
+		if vErr != nil {
+			return nil, vErr
+		}
+		entries, dErr := decodeCatalogZstd(compressedCat)
+		if dErr != nil {
+			return nil, dErr
+		}
+		_ = writeAtomic0600(localCachePath, compressedCat)
+		e.cacheCatalogInMemory(meta.BaseName, entries)
+		return entries, nil
 	}
 
-	compressedCat, err := VerifyAndDecryptBytes(ctx, sslRT, km, meta.ListKey, cipherCat, hmacRec)
-	if err != nil {
-		return nil, err
+	if lastErr != nil {
+		return nil, lastErr
 	}
-
-	entries, err := decodeCatalogZstd(compressedCat)
-	if err != nil {
-		return nil, err
-	}
-
-	_ = writeAtomic0600(localCachePath, compressedCat)
-	e.cacheCatalogInMemory(meta.BaseName, entries)
-	return entries, nil
+	return nil, errors.New("no target stores available to load catalog")
 }
 
 // FileHistory inspects cached catalogs across snapshots of the same mountpoint to show version history for relPath.
@@ -1386,8 +1685,10 @@ func (e *Engine) JobsSnapshot() []RestoreJob {
 }
 
 // EnqueueRestoreJob creates, persists, and returns a new RestoreJob ready for execution or Glacier thaw.
+// When targetSlot == 0, stepJob automatically selects the fastest READY target holding the archive.
 func (e *Engine) EnqueueRestoreJob(
 	client string,
+	targetSlot int,
 	archive ArchiveMeta,
 	mountPoint string,
 	tier string,
@@ -1417,6 +1718,7 @@ func (e *Engine) EnqueueRestoreJob(
 		CreatedAt:    now,
 		UpdatedAt:    now,
 		Client:       client,
+		TargetSlot:   targetSlot,
 		Archive:      archive,
 		MountPoint:   cleanMount,
 		Tier:         cfg.EffectiveTier(tier),
@@ -1425,7 +1727,7 @@ func (e *Engine) EnqueueRestoreJob(
 		MarkedPaths:  append([]string(nil), markedPaths...),
 		FullSnapshot: fullSnapshot || len(markedPaths) == 0,
 		Status:       JobQueued,
-		Message:      "Queued — checking S3 / Glacier Deep Archive status",
+		Message:      "Queued — checking target archive availability",
 	}
 
 	e.jobMu.Lock()
@@ -1748,6 +2050,55 @@ func resolveNewPathTarget(mountPoint, relPath, rawDest string, multiItem bool) s
 	return dest
 }
 
+func (e *Engine) resolveJobStore(ctx context.Context, cfg *Config, jobSnap RestoreJob) (TargetStore, *ObjectStatus, error) {
+	stores, err := NewTargetStores(ctx, cfg)
+	if err != nil {
+		return nil, nil, err
+	}
+	if jobSnap.TargetSlot > 0 {
+		for _, st := range stores {
+			if st.Slot() == jobSnap.TargetSlot {
+				headSt, hErr := st.HeadStatus(ctx, jobSnap.Archive.DataKey)
+				if hErr != nil {
+					return nil, nil, hErr
+				}
+				return st, headSt, nil
+			}
+		}
+		return nil, nil, fmt.Errorf("target slot %d is not enabled", jobSnap.TargetSlot)
+	}
+
+	ordered := sortStoresByPriority(stores, 0)
+	var fallbackStore TargetStore
+	var fallbackHead *ObjectStatus
+	var firstErr error
+
+	for _, st := range ordered {
+		headSt, hErr := st.HeadStatus(ctx, jobSnap.Archive.DataKey)
+		if hErr != nil {
+			if firstErr == nil {
+				firstErr = hErr
+			}
+			continue
+		}
+		if headSt.GlacierState == GlacierReady {
+			return st, headSt, nil
+		}
+		if fallbackStore == nil {
+			fallbackStore = st
+			fallbackHead = headSt
+		}
+	}
+
+	if fallbackStore != nil {
+		return fallbackStore, fallbackHead, nil
+	}
+	if firstErr != nil {
+		return nil, nil, firstErr
+	}
+	return nil, nil, errors.New("archive not found on any configured target")
+}
+
 func (e *Engine) stepJob(ctx context.Context, id string, onProgress func(RestoreJob)) error {
 	e.jobMu.Lock()
 	jobPtr, exists := e.jobs[id]
@@ -1765,34 +2116,26 @@ func (e *Engine) stepJob(ctx context.Context, id string, onProgress func(Restore
 	}
 
 	cfg := e.ConfigSnapshot()
-	store, err := NewS3Store(ctx, cfg)
+
+	// 1. Resolve target store & archive readiness before acquiring local execution lock.
+	store, headSt, err := e.resolveJobStore(ctx, cfg, jobSnap)
 	if err != nil {
 		snap := e.updateJob(id, true, func(j *RestoreJob) {
 			j.Status = JobFailed
 			j.Error = err.Error()
-			j.Message = "S3 initialization failed"
+			j.Message = "Archive not found or target unreachable"
 		})
 		notify(snap)
 		return err
 	}
 
-	// 1. Check S3 HeadObject & Glacier Deep Archive thaw state before acquiring local execution lock
-	headSt, err := store.HeadStatus(ctx, jobSnap.Archive.DataKey)
-	if err != nil {
-		snap := e.updateJob(id, true, func(j *RestoreJob) {
-			j.Status = JobFailed
-			j.Error = err.Error()
-			j.Message = "Archive not found in S3"
-		})
-		notify(snap)
-		return err
-	}
-
+	srcURI := store.DisplayURI(jobSnap.Client)
 	if headSt.GlacierState != GlacierReady {
 		thawState, thawErr := store.RequestThaw(ctx, jobSnap.Archive.DataKey, jobSnap.Tier, DefaultRestoreDays)
 		if thawErr != nil {
 			snap := e.updateJob(id, true, func(j *RestoreJob) {
 				j.Status = JobFailed
+				j.SourceURI = srcURI
 				j.Error = thawErr.Error()
 				j.Message = "Glacier RestoreObject request failed"
 			})
@@ -1801,6 +2144,7 @@ func (e *Engine) stepJob(ctx context.Context, id string, onProgress func(Restore
 		}
 		snap := e.updateJob(id, true, func(j *RestoreJob) {
 			j.Status = JobThawing
+			j.SourceURI = srcURI
 			j.TotalBytes = headSt.Size
 			j.Message = fmt.Sprintf("Glacier %s thaw in progress (%s tier)", headSt.StorageClass, j.Tier)
 		})
@@ -1810,13 +2154,14 @@ func (e *Engine) stepJob(ctx context.Context, id string, onProgress func(Restore
 		}
 	}
 
-	// 2. Archive is READY: serialize local mount staging & verification
+	// 2. Archive is READY: serialize local mount staging & verification.
 	e.execMu.Lock()
 	defer e.execMu.Unlock()
 
 	lock, err := AcquireLock(cfg.EffectiveLockFile())
 	if err != nil {
 		snap := e.updateJob(id, true, func(j *RestoreJob) {
+			j.SourceURI = srcURI
 			j.Message = "Waiting for active local kerr lock (" + err.Error() + ")"
 		})
 		notify(snap)
@@ -1828,6 +2173,7 @@ func (e *Engine) stepJob(ctx context.Context, id string, onProgress func(Restore
 	if err != nil {
 		snap := e.updateJob(id, true, func(j *RestoreJob) {
 			j.Status = JobFailed
+			j.SourceURI = srcURI
 			j.Error = err.Error()
 			j.Message = "SSL runtime resolution failed"
 		})
@@ -1839,6 +2185,7 @@ func (e *Engine) stepJob(ctx context.Context, id string, onProgress func(Restore
 	if err != nil {
 		snap := e.updateJob(id, true, func(j *RestoreJob) {
 			j.Status = JobFailed
+			j.SourceURI = srcURI
 			j.Error = err.Error()
 			j.Message = "Keyfile load failed"
 		})
@@ -1851,8 +2198,9 @@ func (e *Engine) stepJob(ctx context.Context, id string, onProgress func(Restore
 	if err != nil {
 		snap := e.updateJob(id, true, func(j *RestoreJob) {
 			j.Status = JobFailed
+			j.SourceURI = srcURI
 			j.Error = err.Error()
-			j.Message = "Missing archive .hmac record in S3"
+			j.Message = "Missing archive .hmac record on target"
 		})
 		notify(snap)
 		return err
@@ -1861,6 +2209,7 @@ func (e *Engine) stepJob(ctx context.Context, id string, onProgress func(Restore
 	if err != nil {
 		snap := e.updateJob(id, true, func(j *RestoreJob) {
 			j.Status = JobFailed
+			j.SourceURI = srcURI
 			j.Error = err.Error()
 			j.Message = "Invalid archive .hmac record"
 		})
@@ -1872,6 +2221,7 @@ func (e *Engine) stepJob(ctx context.Context, id string, onProgress func(Restore
 		mErr := fmt.Errorf("target mountpoint %s does not exist or is not a directory", jobSnap.MountPoint)
 		snap := e.updateJob(id, true, func(j *RestoreJob) {
 			j.Status = JobFailed
+			j.SourceURI = srcURI
 			j.Error = mErr.Error()
 			j.Message = mErr.Error()
 		})
@@ -1884,6 +2234,7 @@ func (e *Engine) stepJob(ctx context.Context, id string, onProgress func(Restore
 	if err := os.MkdirAll(stageDir, 0700); err != nil {
 		snap := e.updateJob(id, true, func(j *RestoreJob) {
 			j.Status = JobFailed
+			j.SourceURI = srcURI
 			j.Error = err.Error()
 			j.Message = "Failed to create 0700 staging directory"
 		})
@@ -1894,27 +2245,32 @@ func (e *Engine) stepJob(ctx context.Context, id string, onProgress func(Restore
 		_ = os.RemoveAll(stageDir)
 	}()
 
-	s3Body, contentLen, err := store.OpenStream(ctx, jobSnap.Archive.DataKey)
+	srcBody, contentLen, err := store.OpenStream(ctx, jobSnap.Archive.DataKey)
 	if err != nil {
 		snap := e.updateJob(id, true, func(j *RestoreJob) {
 			j.Status = JobFailed
+			j.SourceURI = srcURI
 			j.Error = err.Error()
-			j.Message = "Failed to open S3 archive stream"
+			j.Message = "Failed to open target archive stream"
 		})
 		notify(snap)
 		return err
 	}
-	defer s3Body.Close()
+	defer srcBody.Close()
+	if contentLen <= 0 && headSt.Size > 0 {
+		contentLen = headSt.Size
+	}
 
 	snap := e.updateJob(id, true, func(j *RestoreJob) {
 		j.Status = JobDownloading
+		j.SourceURI = srcURI
 		j.TotalBytes = contentLen
 		j.DoneBytes = 0
-		j.Message = fmt.Sprintf("Streaming S3 -> HMAC-SHA256 -> %s -> zstd -> staging", sslRT.Provider)
+		j.Message = fmt.Sprintf("Streaming %s -> HMAC-SHA256 -> %s -> zstd -> staging", strings.ToUpper(store.Driver()), sslRT.Provider)
 	})
 	notify(snap)
 
-	decStream, err := NewDecryptStream(ctx, sslRT, km, jobSnap.Archive.DataKey, expectedMAC, s3Body)
+	decStream, err := NewDecryptStream(ctx, sslRT, km, jobSnap.Archive.DataKey, expectedMAC, srcBody)
 	if err != nil {
 		snap = e.updateJob(id, true, func(j *RestoreJob) {
 			j.Status = JobFailed
@@ -1938,7 +2294,7 @@ func (e *Engine) stepJob(ctx context.Context, id string, onProgress func(Restore
 	}
 	defer zstdDec.Close()
 
-	// Peek 512-byte decompressed header (without consuming bytes) so Linux auto-selects restore, xfsrestore, or GNU tar
+	// Peek 512-byte decompressed header (without consuming bytes) so Linux auto-selects restore, xfsrestore, or GNU tar.
 	peekReader := bufio.NewReaderSize(zstdDec, 64*1024)
 	magicHeader, peekErr := peekReader.Peek(512)
 	if len(magicHeader) == 0 && peekErr != nil && peekErr != io.EOF {
@@ -2046,7 +2402,7 @@ func (e *Engine) stepJob(ctx context.Context, id string, onProgress func(Restore
 		return copyErr
 	}
 
-	// 3. Enforce full-object HMAC-SHA256 authenticity BEFORE moving any staged file into place
+	// 3. Enforce full-object HMAC-SHA256 authenticity BEFORE moving any staged file into place.
 	snap = e.updateJob(id, false, func(j *RestoreJob) {
 		j.Status = JobVerifying
 		j.Message = "Verifying full-archive HMAC-SHA256 before committing files"
@@ -2064,11 +2420,11 @@ func (e *Engine) stepJob(ctx context.Context, id string, onProgress func(Restore
 			j.Message = "CRITICAL: HMAC-SHA256 verification failed! Staging wiped, zero files touched"
 		})
 		notify(snap)
-		Logf(cfg, "SECURITY ALERT: restore HMAC verification failed for %s: %v", jobSnap.Archive.DataKey, verifyErr)
+		Logf(cfg, "SECURITY ALERT: restore HMAC verification failed for %s (%s): %v", jobSnap.Archive.DataKey, srcURI, verifyErr)
 		return verifyErr
 	}
 
-	// 4. Authenticated commit from staging directory to target paths
+	// 4. Authenticated commit from staging directory to target paths.
 	snap = e.updateJob(id, false, func(j *RestoreJob) {
 		j.Status = JobCommitting
 		j.DoneBytes = j.TotalBytes
@@ -2125,18 +2481,19 @@ func (e *Engine) stepJob(ctx context.Context, id string, onProgress func(Restore
 		j.DoneBytes = j.TotalBytes
 		j.SpeedBPS = 0
 		j.RestoredCount = restoredCount
-		j.Message = fmt.Sprintf("Verified & restored (%s mode, %d file items)", j.Mode, restoredCount)
+		j.Message = fmt.Sprintf("Verified & restored from %s (%s mode, %d file items)", strings.ToUpper(store.Driver()), j.Mode, restoredCount)
 	})
 	notify(snap)
-	Logf(cfg, "restore complete: job=%s archive=%s mode=%s items=%d",
-		id, jobSnap.Archive.BaseName, jobSnap.Mode, restoredCount)
+	Logf(cfg, "restore complete: job=%s source=%s archive=%s mode=%s items=%d",
+		id, srcURI, jobSnap.Archive.BaseName, jobSnap.Mode, restoredCount)
 	return nil
 }
 
-// RunCLIRestore executes a CLI restore (`kerr -r <archive> -m <mount> [-t Standard|Bulk] [-o <dest>]`),
-// polling Glacier Deep Archive thaw progress automatically if frozen.
+// RunCLIRestore executes a CLI restore (`kerr [-g 1|2] -r <archive> -m <mount> [-t Standard|Bulk] [-o <dest>]`),
+// automatically preferring READY local/SSH/FTPS targets unless targetSlot > 0 is specified, and polling Glacier thaws when needed.
 func (e *Engine) RunCLIRestore(
 	ctx context.Context,
+	targetSlot int,
 	archiveArg string,
 	mountPoint string,
 	tier string,
@@ -2144,7 +2501,7 @@ func (e *Engine) RunCLIRestore(
 	onProgress func(RestoreJob),
 ) error {
 	cfg := e.ConfigSnapshot()
-	if err := cfg.ValidateS3(); err != nil {
+	if err := cfg.ValidateTargets(); err != nil {
 		return err
 	}
 	if strings.TrimSpace(mountPoint) == "" {
@@ -2162,7 +2519,7 @@ func (e *Engine) RunCLIRestore(
 		mode = RestoreModeNewPath
 	}
 
-	job, err := e.EnqueueRestoreJob(meta.Client, meta, mountPoint, tier, mode, targetDest, nil, true)
+	job, err := e.EnqueueRestoreJob(meta.Client, targetSlot, meta, mountPoint, tier, mode, targetDest, nil, true)
 	if err != nil {
 		return err
 	}

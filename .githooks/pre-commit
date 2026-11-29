@@ -1,0 +1,51 @@
+#!/bin/sh
+set -eu
+
+REPO_ROOT="$(git rev-parse --show-toplevel)"
+cd "$REPO_ROOT"
+
+# Skip empty commits with no staged changes.
+if git diff --cached --quiet; then
+	exit 0
+fi
+
+# Respect explicit manual edits or additions to VERSION.
+if git diff --cached --name-only | grep -qx 'VERSION'; then
+	exit 0
+fi
+
+VER_FILE="VERSION"
+if [ ! -f "$VER_FILE" ]; then
+	printf '0.2.0\n' > "$VER_FILE"
+	git add "$VER_FILE"
+	exit 0
+fi
+
+CUR_VER="$(tr -d ' \t\r\n' < "$VER_FILE")"
+OLD_IFS="$IFS"
+IFS='.'
+# shellcheck disable=SC2086
+set -- $CUR_VER
+IFS="$OLD_IFS"
+
+if [ "$#" -ne 3 ]; then
+	echo "pre-commit: invalid VERSION format '$CUR_VER' (expected MAJOR.MINOR.PATCH)" >&2
+	exit 1
+fi
+
+MAJOR="$1"
+MINOR="$2"
+PATCH="$3"
+
+case "$MAJOR$MINOR$PATCH" in
+	*[!0-9]*|"")
+		echo "pre-commit: non-numeric VERSION '$CUR_VER'" >&2
+		exit 1
+		;;
+esac
+
+NEXT_PATCH=$((PATCH + 1))
+NEXT_VER="${MAJOR}.${MINOR}.${NEXT_PATCH}"
+printf '%s\n' "$NEXT_VER" > "$VER_FILE"
+git add "$VER_FILE"
+echo "[pre-commit] VERSION bumped: ${CUR_VER} -> ${NEXT_VER}" >&2

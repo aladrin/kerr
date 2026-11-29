@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -18,6 +19,7 @@ import (
 const (
 	PlatformName         = "OpenBSD"
 	DefaultDumpDatesPath = "/etc/dumpdates"
+	DumpDatesWriteLayout = "Mon Jan _2 15:04:05 2006"
 	DefaultOpenSSLBin    = "/usr/bin/openssl"
 	DefaultLDLibraryPath = ""
 
@@ -139,8 +141,55 @@ func ValidateDumpMount(mnt *MountInfo) error {
 	return nil
 }
 
+// CheckLocalBaseline verifies that every link in a candidate shared snapshot chain exists in /etc/dumpdates
+// and has not been overwritten by a newer entry at <= base.Level.
+func CheckLocalBaseline(cfg *Config, mnt *MountInfo, chain []SnapshotRecord) (time.Time, int, bool) {
+	if len(chain) == 0 {
+		return time.Time{}, 0, false
+	}
+	dumpDatesPath := DefaultDumpDatesPath
+	if cfg != nil {
+		dumpDatesPath = cfg.EffectiveDumpDatesPath()
+	}
+	entries, err := ReadDumpDates(dumpDatesPath)
+	if err != nil || len(entries) == 0 {
+		return time.Time{}, 0, false
+	}
+
+	var baseEntry DumpDateEntry
+	for i, link := range chain {
+		matched, ok := FindMatchingDumpDate(entries, mnt, link.Meta.Level, link.Meta.Timestamp)
+		if !ok {
+			return time.Time{}, 0, false
+		}
+		if i == len(chain)-1 {
+			baseEntry = matched
+		}
+	}
+
+	baseLevel := chain[len(chain)-1].Meta.Level
+	for _, e := range entries {
+		if mnt.MatchesDumpIdent(e.Ident) && e.Level <= baseLevel && e.Time.After(baseEntry.Time.Add(2*time.Minute)) {
+			return time.Time{}, 0, false
+		}
+	}
+	return baseEntry.Time, 0, true
+}
+
+// ReconcileLocalBaseline prunes divergent /etc/dumpdates entries so /sbin/dump increments strictly from the shared chain.
+func ReconcileLocalBaseline(cfg *Config, mnt *MountInfo, chain []SnapshotRecord, refTime time.Time, fullDump bool) error {
+	dumpDatesPath := DefaultDumpDatesPath
+	if cfg != nil {
+		dumpDatesPath = cfg.EffectiveDumpDatesPath()
+	}
+	if fullDump || len(chain) == 0 {
+		return PruneDumpDatesAfter(dumpDatesPath, mnt, -1, time.Time{})
+	}
+	return PruneDumpDatesAfter(dumpDatesPath, mnt, chain[len(chain)-1].Meta.Level, refTime)
+}
+
 // BuildDumpPipeline constructs the OpenBSD `/sbin/dump` and `/sbin/restore -t -v` commands.
-func BuildDumpPipeline(ctx context.Context, _ *Config, mnt *MountInfo, _ ArchiveMeta, level int) (*DumpPipeline, error) {
+func BuildDumpPipeline(ctx context.Context, _ *Config, mnt *MountInfo, _ ArchiveMeta, level int, _ time.Time, _ bool) (*DumpPipeline, error) {
 	if err := ValidateDumpMount(mnt); err != nil {
 		return nil, err
 	}

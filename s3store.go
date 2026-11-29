@@ -24,73 +24,39 @@ import (
 )
 
 const (
-	GlacierReady   = "READY"
-	GlacierThawing = "THAWING"
-	GlacierFrozen  = "FROZEN"
-	GlacierUnknown = "UNKNOWN"
-
 	DefaultUploadPartSize    = 16 * 1024 * 1024 // 16 MiB multipart chunks
 	DefaultUploadConcurrency = 3
-	DefaultRestoreDays       = 2
 )
-
-// ObjectStatus represents S3 object metadata and Glacier thaw state.
-type ObjectStatus struct {
-	Key           string    `json:"key"`
-	Size          int64     `json:"size"`
-	StorageClass  string    `json:"storage_class"`
-	LastModified  time.Time `json:"last_modified"`
-	GlacierState  string    `json:"glacier_state"`
-	RestoreHeader string    `json:"restore_header,omitempty"`
-	RestoreExpiry time.Time `json:"restore_expiry,omitempty"`
-}
-
-// SnapshotRecord groups a backup archive, its S3 Standard catalog, and both HMAC records.
-type SnapshotRecord struct {
-	Meta          ArchiveMeta `json:"meta"`
-	DataSize      int64       `json:"data_size"`
-	DataClass     string      `json:"data_class"`
-	ListSize      int64       `json:"list_size"`
-	HasData       bool        `json:"has_data"`
-	HasDataHMAC   bool        `json:"has_data_hmac"`
-	HasList       bool        `json:"has_list"`
-	HasListHMAC   bool        `json:"has_list_hmac"`
-	LastModified  time.Time   `json:"last_modified"`
-	GlacierState  string      `json:"glacier_state"`
-	RestoreExpiry time.Time   `json:"restore_expiry,omitempty"`
-}
-
-// IsComplete reports whether both encrypted dump and HMAC exist in S3.
-func (s SnapshotRecord) IsComplete() bool {
-	return s.HasData && s.HasDataHMAC
-}
-
-// HasAuthenticatedCatalog reports whether both the S3 Standard catalog and its HMAC exist.
-func (s SnapshotRecord) HasAuthenticatedCatalog() bool {
-	return s.HasList && s.HasListHMAC
-}
 
 // S3Store manages S3 streaming transfers, catalog fetches, and Glacier Deep Archive thaws.
 type S3Store struct {
+	slot     int
 	client   *s3.Client
 	uploader *manager.Uploader
 	bucket   string
+	region   string
 }
 
-// NewS3Store constructs an AWS S3 client from Config (supporting AWS profiles, static keys, or env/IAM roles).
-func NewS3Store(ctx context.Context, cfg *Config) (*S3Store, error) {
-	if err := cfg.ValidateS3(); err != nil {
+var _ TargetStore = (*S3Store)(nil)
+
+// NewS3TargetStore constructs an AWS S3 TargetStore from a TargetConfig slot.
+func NewS3TargetStore(ctx context.Context, slot int, t TargetConfig) (*S3Store, error) {
+	if err := t.Validate(); err != nil {
 		return nil, err
+	}
+	region := strings.TrimSpace(t.Region)
+	if region == "" {
+		region = defaultAWSRegion()
 	}
 
 	var loadOpts []func(*awsconfig.LoadOptions) error
-	loadOpts = append(loadOpts, awsconfig.WithRegion(strings.TrimSpace(cfg.Region)))
+	loadOpts = append(loadOpts, awsconfig.WithRegion(region))
 
-	if prof := strings.TrimSpace(cfg.AWSProfile); prof != "" {
+	if prof := strings.TrimSpace(t.AWSProfile); prof != "" {
 		loadOpts = append(loadOpts, awsconfig.WithSharedConfigProfile(prof))
 	}
-	if ak := strings.TrimSpace(cfg.AccessKeyID); ak != "" && strings.TrimSpace(cfg.SecretAccessKey) != "" {
-		provider := credentials.NewStaticCredentialsProvider(ak, strings.TrimSpace(cfg.SecretAccessKey), "")
+	if ak := strings.TrimSpace(t.AccessKeyID); ak != "" && strings.TrimSpace(t.SecretAccessKey) != "" {
+		provider := credentials.NewStaticCredentialsProvider(ak, strings.TrimSpace(t.SecretAccessKey), "")
 		loadOpts = append(loadOpts, awsconfig.WithCredentialsProvider(provider))
 	}
 
@@ -99,8 +65,8 @@ func NewS3Store(ctx context.Context, cfg *Config) (*S3Store, error) {
 		return nil, fmt.Errorf("load AWS configuration: %w", err)
 	}
 
-	endpoint := strings.TrimSpace(cfg.Endpoint)
-	forcePath := cfg.ForcePathStyle
+	endpoint := strings.TrimSpace(t.Endpoint)
+	forcePath := t.ForcePathStyle
 	s3Client := s3.NewFromConfig(awsCfg, func(o *s3.Options) {
 		if endpoint != "" {
 			o.BaseEndpoint = aws.String(endpoint)
@@ -111,23 +77,28 @@ func NewS3Store(ctx context.Context, cfg *Config) (*S3Store, error) {
 	uploader := manager.NewUploader(s3Client, func(u *manager.Uploader) {
 		u.PartSize = DefaultUploadPartSize
 		u.Concurrency = DefaultUploadConcurrency
+		u.LeavePartsOnError = false
 	})
 
 	return &S3Store{
+		slot:     slot,
 		client:   s3Client,
 		uploader: uploader,
-		bucket:   strings.TrimSpace(cfg.Bucket),
+		bucket:   strings.TrimSpace(t.Bucket),
+		region:   region,
 	}, nil
 }
 
-// ResolveClientKey ensures nameOrKey is scoped under "<client>/" without duplicating prefixes.
-func ResolveClientKey(client, nameOrKey string) string {
-	cleanKey := strings.TrimLeft(strings.TrimSpace(nameOrKey), "/")
-	cleanClient := strings.Trim(strings.TrimSpace(client), "/")
-	if cleanClient == "" || strings.HasPrefix(cleanKey, cleanClient+"/") {
-		return cleanKey
+func (s *S3Store) Slot() int     { return s.slot }
+func (s *S3Store) Driver() string { return TargetTypeS3 }
+func (s *S3Store) Priority() int  { return 4 }
+
+func (s *S3Store) DisplayURI(client string) string {
+	c := strings.Trim(strings.TrimSpace(client), "/")
+	if c != "" {
+		return fmt.Sprintf("s3://%s/%s/", s.bucket, c)
 	}
-	return cleanClient + "/" + cleanKey
+	return fmt.Sprintf("s3://%s/", s.bucket)
 }
 
 func isArchiveStorageClass(sc string) bool {
@@ -205,6 +176,11 @@ func (s *S3Store) PutStandardBytes(ctx context.Context, key string, data []byte)
 	return nil
 }
 
+// PutMetadataBytes satisfies TargetStore by storing catalogs and HMAC records in S3 STANDARD.
+func (s *S3Store) PutMetadataBytes(ctx context.Context, key string, data []byte) error {
+	return s.PutStandardBytes(ctx, key, data)
+}
+
 // UploadDeepArchiveStream streams an arbitrary-length encrypted dump reader to S3 DEEP_ARCHIVE.
 func (s *S3Store) UploadDeepArchiveStream(ctx context.Context, key string, body io.Reader) error {
 	_, err := s.uploader.Upload(ctx, &s3.PutObjectInput{
@@ -217,6 +193,11 @@ func (s *S3Store) UploadDeepArchiveStream(ctx context.Context, key string, body 
 		return fmt.Errorf("multipart upload S3 DEEP_ARCHIVE %s: %w", key, err)
 	}
 	return nil
+}
+
+// UploadArchiveStream satisfies TargetStore by streaming encrypted dump archives to S3 DEEP_ARCHIVE.
+func (s *S3Store) UploadArchiveStream(ctx context.Context, key string, body io.Reader) error {
+	return s.UploadDeepArchiveStream(ctx, key, body)
 }
 
 // GetBytes downloads an S3 object into memory, bounded by maxBytes.
@@ -438,56 +419,7 @@ func (s *S3Store) ListSnapshots(ctx context.Context, client string, knownMounts 
 	if err != nil {
 		return nil, err
 	}
-
-	byBase := make(map[string]*SnapshotRecord)
-	for _, obj := range objs {
-		meta, ok := ParseArchiveBase(client, obj.Key, knownMounts)
-		if !ok {
-			continue
-		}
-		rec, exists := byBase[meta.BaseName]
-		if !exists {
-			rec = &SnapshotRecord{
-				Meta:         meta,
-				GlacierState: GlacierUnknown,
-			}
-			byBase[meta.BaseName] = rec
-		}
-		if obj.LastModified.After(rec.LastModified) {
-			rec.LastModified = obj.LastModified
-		}
-
-		switch {
-		case strings.HasSuffix(obj.Key, "_list.zst.dat"):
-			rec.HasList = true
-			rec.ListSize = obj.Size
-		case strings.HasSuffix(obj.Key, "_list.hmac"):
-			rec.HasListHMAC = true
-		case strings.HasSuffix(obj.Key, ".zst.dat"):
-			rec.HasData = true
-			rec.DataSize = obj.Size
-			rec.DataClass = obj.StorageClass
-			rec.GlacierState = obj.GlacierState
-		case strings.HasSuffix(obj.Key, ".hmac"):
-			rec.HasDataHMAC = true
-		}
-	}
-
-	records := make([]SnapshotRecord, 0, len(byBase))
-	for _, rec := range byBase {
-		records = append(records, *rec)
-	}
-
-	sort.Slice(records, func(i, j int) bool {
-		if !records[i].Meta.Timestamp.Equal(records[j].Meta.Timestamp) {
-			return records[i].Meta.Timestamp.After(records[j].Meta.Timestamp)
-		}
-		if records[i].Meta.MountGuess != records[j].Meta.MountGuess {
-			return records[i].Meta.MountGuess < records[j].Meta.MountGuess
-		}
-		return records[i].Meta.Level < records[j].Meta.Level
-	})
-
+	records := BuildSnapshotRecords(s.slot, s.DisplayURI(client), client, objs, knownMounts)
 	if probeRestore && len(records) > 0 {
 		s.RefreshSnapshotStates(ctx, records)
 	}

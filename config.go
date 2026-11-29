@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -26,31 +27,287 @@ const (
 	ArchiveTimeLayout = "2006-01-02_15:04:05"
 )
 
-// Config holds persistent S3, SSL/cryptographic, and local OS path settings.
+// BoolPtr returns a pointer to b for tri-state JSON boolean fields.
+func BoolPtr(b bool) *bool {
+	v := b
+	return &v
+}
+
+// TargetConfig defines a single backup/restore destination (maximum 2 active targets per process).
+// Supported types: "s3", "local" (including OS-mounted NFS/CIFS), "ssh", and "ftps" (or "ftp" with "tls": false).
+type TargetConfig struct {
+	Type               string `json:"type"`                           // s3 | local | ssh | ftps | ftp | none
+	Bucket             string `json:"bucket,omitempty"`               // s3
+	Region             string `json:"region,omitempty"`               // s3
+	Endpoint           string `json:"endpoint,omitempty"`             // s3
+	ForcePathStyle     bool   `json:"force_path_style,omitempty"`     // s3
+	AWSProfile         string `json:"aws_profile,omitempty"`          // s3
+	AccessKeyID        string `json:"access_key_id,omitempty"`        // s3
+	SecretAccessKey    string `json:"secret_access_key,omitempty"`    // s3
+	Path               string `json:"path,omitempty"`                 // local / ssh / ftps directory path
+	RequireMount       bool   `json:"require_mount,omitempty"`        // local: require non-root mountpoint (NFS/CIFS/USB safety)
+	Host               string `json:"host,omitempty"`                 // ssh / ftps
+	Port               int    `json:"port,omitempty"`                 // ssh (default 22) / ftps (default 21)
+	User               string `json:"user,omitempty"`                 // ssh / ftps
+	Password           string `json:"password,omitempty"`             // ftps / ftp
+	SSHKey             string `json:"ssh_key,omitempty"`              // ssh optional -i private key path
+	TLS                *bool  `json:"tls,omitempty"`                  // ftps/ftp: nil or true = Explicit FTPS; false = plain FTP
+	InsecureSkipVerify bool   `json:"insecure_skip_verify,omitempty"` // ftps: allow self-signed TLS certs
+}
+
+// Clone returns a deep copy of TargetConfig.
+func (t TargetConfig) Clone() TargetConfig {
+	cp := t
+	if t.TLS != nil {
+		cp.TLS = BoolPtr(*t.TLS)
+	}
+	return cp
+}
+
+// IsEnabled reports whether this target slot is active.
+func (t TargetConfig) IsEnabled() bool {
+	tp := strings.ToLower(strings.TrimSpace(t.Type))
+	return tp != "" && tp != "none" && tp != "disabled"
+}
+
+// DriverKind maps Type aliases ("ftps" and "ftp") onto canonical driver identifiers.
+func (t TargetConfig) DriverKind() string {
+	switch strings.ToLower(strings.TrimSpace(t.Type)) {
+	case "", "none", "disabled":
+		return ""
+	case TargetTypeS3:
+		return TargetTypeS3
+	case TargetTypeLocal:
+		return TargetTypeLocal
+	case TargetTypeSSH:
+		return TargetTypeSSH
+	case TargetTypeFTPS, TargetTypeFTP:
+		return TargetTypeFTP
+	default:
+		return strings.ToLower(strings.TrimSpace(t.Type))
+	}
+}
+
+// UseTLS reports whether Explicit FTPS (AUTH TLS + PROT P) is enabled. Defaults to true when omitted.
+func (t TargetConfig) UseTLS() bool {
+	if t.TLS == nil {
+		return true
+	}
+	return *t.TLS
+}
+
+// EffectivePort returns the configured port or protocol default (22 for SSH, 21 for FTPS/FTP).
+func (t TargetConfig) EffectivePort() int {
+	if t.Port > 0 {
+		return t.Port
+	}
+	switch t.DriverKind() {
+	case TargetTypeSSH:
+		return 22
+	case TargetTypeFTP:
+		return 21
+	default:
+		return 0
+	}
+}
+
+// Normalize cleans whitespace and populates protocol defaults on TargetConfig.
+func (t *TargetConfig) Normalize(defaultRegion, defaultProfile string) {
+	t.Type = strings.ToLower(strings.TrimSpace(t.Type))
+	t.Bucket = strings.TrimSpace(t.Bucket)
+	t.Region = strings.TrimSpace(t.Region)
+	t.Endpoint = strings.TrimSpace(t.Endpoint)
+	t.AWSProfile = strings.TrimSpace(t.AWSProfile)
+	t.AccessKeyID = strings.TrimSpace(t.AccessKeyID)
+	t.SecretAccessKey = strings.TrimSpace(t.SecretAccessKey)
+	t.Path = strings.TrimSpace(t.Path)
+	t.Host = strings.TrimSpace(t.Host)
+	t.User = strings.TrimSpace(t.User)
+	t.SSHKey = strings.TrimSpace(t.SSHKey)
+
+	switch t.DriverKind() {
+	case TargetTypeS3:
+		if t.Region == "" {
+			t.Region = defaultRegion
+		}
+		if t.AWSProfile == "" && defaultProfile != "" {
+			t.AWSProfile = defaultProfile
+		}
+	case TargetTypeLocal:
+		if t.Path != "" {
+			t.Path = filepath.Clean(t.Path)
+		}
+	case TargetTypeFTP:
+		if t.UseTLS() {
+			t.Type = TargetTypeFTPS
+		} else {
+			t.Type = TargetTypeFTP
+		}
+		if t.Path == "" {
+			t.Path = "/"
+		}
+	}
+}
+
+// Validate checks required parameters for an enabled TargetConfig.
+func (t TargetConfig) Validate() error {
+	if !t.IsEnabled() {
+		return errors.New("target is disabled")
+	}
+	switch t.DriverKind() {
+	case TargetTypeS3:
+		if strings.TrimSpace(t.Bucket) == "" {
+			return errors.New("S3 bucket is not configured")
+		}
+		if strings.TrimSpace(t.Region) == "" {
+			return errors.New("S3 region is empty")
+		}
+		return nil
+
+	case TargetTypeLocal:
+		raw := strings.TrimSpace(t.Path)
+		if raw == "" {
+			return errors.New("local target path is empty")
+		}
+		clean := filepath.Clean(raw)
+		if !filepath.IsAbs(clean) || clean == "/" {
+			return fmt.Errorf("local target path %q must be an absolute directory below /", raw)
+		}
+		return nil
+
+	case TargetTypeSSH:
+		if strings.TrimSpace(t.Host) == "" {
+			return errors.New("SSH target host is empty")
+		}
+		if strings.TrimSpace(t.Path) == "" {
+			return errors.New("SSH target remote path is empty")
+		}
+		if t.Port < 0 || t.Port > 65535 {
+			return fmt.Errorf("invalid SSH port %d", t.Port)
+		}
+		return nil
+
+	case TargetTypeFTP:
+		if strings.TrimSpace(t.Host) == "" {
+			return errors.New("FTPS/FTP target host is empty")
+		}
+		if strings.TrimSpace(t.User) == "" {
+			return errors.New("FTPS/FTP target user is empty")
+		}
+		if t.Port < 0 || t.Port > 65535 {
+			return fmt.Errorf("invalid FTPS/FTP port %d", t.Port)
+		}
+		return nil
+
+	default:
+		return fmt.Errorf("unsupported target type %q (expected s3, local, ssh, ftps, or ftp)", t.Type)
+	}
+}
+
+// DisplayURI renders a concise URI label for headers, logs, and TUI views.
+func (t TargetConfig) DisplayURI(client string) string {
+	c := strings.Trim(strings.TrimSpace(client), "/")
+	switch t.DriverKind() {
+	case TargetTypeS3:
+		b := t.Bucket
+		if b == "" {
+			b = "(unset-bucket)"
+		}
+		if c != "" {
+			return fmt.Sprintf("s3://%s/%s/", b, c)
+		}
+		return fmt.Sprintf("s3://%s/", b)
+
+	case TargetTypeLocal:
+		p := t.Path
+		if p == "" {
+			p = "(unset-path)"
+		}
+		if c != "" {
+			return fmt.Sprintf("local:%s/%s/", strings.TrimRight(p, "/"), c)
+		}
+		return fmt.Sprintf("local:%s/", strings.TrimRight(p, "/"))
+
+	case TargetTypeSSH:
+		h := t.Host
+		if h == "" {
+			h = "(unset-host)"
+		}
+		if t.User != "" {
+			h = t.User + "@" + h
+		}
+		if p := t.EffectivePort(); p != 22 {
+			h = fmt.Sprintf("%s:%d", h, p)
+		}
+		rp := strings.TrimLeft(strings.TrimRight(t.Path, "/"), "/")
+		if c != "" && rp != "" {
+			return fmt.Sprintf("ssh://%s/%s/%s/", h, rp, c)
+		}
+		if rp != "" {
+			return fmt.Sprintf("ssh://%s/%s/", h, rp)
+		}
+		return fmt.Sprintf("ssh://%s/", h)
+
+	case TargetTypeFTP:
+		scheme := "ftps"
+		if !t.UseTLS() {
+			scheme = "ftp"
+		}
+		h := t.Host
+		if h == "" {
+			h = "(unset-host)"
+		}
+		if p := t.EffectivePort(); p != 21 {
+			h = net.JoinHostPort(h, strconv.Itoa(p))
+		}
+		if t.User != "" {
+			h = t.User + "@" + h
+		}
+		rp := strings.Trim(t.Path, "/")
+		switch {
+		case rp != "" && c != "":
+			return fmt.Sprintf("%s://%s/%s/%s/", scheme, h, rp, c)
+		case rp != "":
+			return fmt.Sprintf("%s://%s/%s/", scheme, h, rp)
+		case c != "":
+			return fmt.Sprintf("%s://%s/%s/", scheme, h, c)
+		default:
+			return fmt.Sprintf("%s://%s/", scheme, h)
+		}
+
+	default:
+		return "(disabled)"
+	}
+}
+
+// Config holds persistent target definitions (max 2), SSL/cryptographic settings, and local OS paths.
+// Legacy top-level S3 fields remain supported and auto-migrate into Targets[0] when "targets" is omitted.
 type Config struct {
-	Bucket          string `json:"bucket"`
-	Region          string `json:"region"`
-	Endpoint        string `json:"endpoint"`
-	ForcePathStyle  bool   `json:"force_path_style"`
-	AWSProfile      string `json:"aws_profile"`
-	AccessKeyID     string `json:"access_key_id"`
-	SecretAccessKey string `json:"secret_access_key"`
-	Client          string `json:"client"`
-	KeyPath         string `json:"key_path"`
-	DefaultTier     string `json:"default_tier"`
-	OpenSSLBin      string `json:"openssl_bin,omitempty"`
-	LDLibraryPath   string `json:"ld_library_path,omitempty"`
-	DumpDatesFile   string `json:"dumpdates_file,omitempty"`
-	ConfigDir       string `json:"config_dir"`
-	DBDir           string `json:"db_dir"`
-	LockFile        string `json:"lock_file"`
-	LogFile         string `json:"log_file"`
+	Targets         []TargetConfig `json:"targets,omitempty"`
+	Bucket          string         `json:"bucket,omitempty"`
+	Region          string         `json:"region,omitempty"`
+	Endpoint        string         `json:"endpoint,omitempty"`
+	ForcePathStyle  bool           `json:"force_path_style,omitempty"`
+	AWSProfile      string         `json:"aws_profile,omitempty"`
+	AccessKeyID     string         `json:"access_key_id,omitempty"`
+	SecretAccessKey string         `json:"secret_access_key,omitempty"`
+	Client          string         `json:"client"`
+	KeyPath         string         `json:"key_path"`
+	DefaultTier     string         `json:"default_tier"`
+	OpenSSLBin      string         `json:"openssl_bin,omitempty"`
+	LDLibraryPath   string         `json:"ld_library_path,omitempty"`
+	DumpDatesFile   string         `json:"dumpdates_file,omitempty"`
+	ConfigDir       string         `json:"config_dir"`
+	DBDir           string         `json:"db_dir"`
+	LockFile        string         `json:"lock_file"`
+	LogFile         string         `json:"log_file"`
 }
 
 // CLIOptions represents command-line flag overrides and execution modes.
 type CLIOptions struct {
 	ConfigPath string
-	Bucket     string
+	TargetSlot int    // -g 1|2 optional target selector (0 = automatic / all configured targets)
+	Bucket     string // -b S3 bucket override
 	Client     string
 	KeyPath    string
 	OpenSSLBin string
@@ -78,6 +335,16 @@ func DefaultHostnameShort() string {
 	return h
 }
 
+func defaultAWSRegion() string {
+	if r := strings.TrimSpace(os.Getenv("AWS_REGION")); r != "" {
+		return r
+	}
+	if r := strings.TrimSpace(os.Getenv("AWS_DEFAULT_REGION")); r != "" {
+		return r
+	}
+	return "ap-southeast-2"
+}
+
 // NormalizeTier normalizes Glacier retrieval tier names to "Standard" or "Bulk".
 func NormalizeTier(tier string) string {
 	if strings.EqualFold(strings.TrimSpace(tier), "standard") {
@@ -88,15 +355,8 @@ func NormalizeTier(tier string) string {
 
 // DefaultConfig returns a baseline configuration populated with OS-appropriate defaults.
 func DefaultConfig() *Config {
-	region := os.Getenv("AWS_REGION")
-	if region == "" {
-		region = os.Getenv("AWS_DEFAULT_REGION")
-	}
-	if region == "" {
-		region = "ap-southeast-2"
-	}
 	return &Config{
-		Region:        region,
+		Region:        defaultAWSRegion(),
 		AWSProfile:    os.Getenv("AWS_PROFILE"),
 		Client:        DefaultHostnameShort(),
 		DefaultTier:   "Bulk",
@@ -109,26 +369,56 @@ func DefaultConfig() *Config {
 	}
 }
 
-// Clone returns a copy of Config for safe editing inside the TUI.
+// Clone returns a deep copy of Config for safe editing inside the TUI.
 func (c *Config) Clone() *Config {
 	if c == nil {
 		return DefaultConfig()
 	}
 	cp := *c
+	if len(c.Targets) > 0 {
+		cp.Targets = make([]TargetConfig, len(c.Targets))
+		for i := range c.Targets {
+			cp.Targets[i] = c.Targets[i].Clone()
+		}
+	}
 	return &cp
 }
 
-// Normalize fills missing fields with system defaults without clobbering explicit settings.
-func (c *Config) Normalize() {
-	if strings.TrimSpace(c.Region) == "" {
-		if env := os.Getenv("AWS_REGION"); env != "" {
-			c.Region = env
-		} else if env := os.Getenv("AWS_DEFAULT_REGION"); env != "" {
-			c.Region = env
-		} else {
-			c.Region = "ap-southeast-2"
-		}
+func (c *Config) legacyS3Target() TargetConfig {
+	reg := strings.TrimSpace(c.Region)
+	if reg == "" {
+		reg = defaultAWSRegion()
 	}
+	return TargetConfig{
+		Type:            TargetTypeS3,
+		Bucket:          strings.TrimSpace(c.Bucket),
+		Region:          reg,
+		Endpoint:        strings.TrimSpace(c.Endpoint),
+		ForcePathStyle:  c.ForcePathStyle,
+		AWSProfile:      strings.TrimSpace(c.AWSProfile),
+		AccessKeyID:     strings.TrimSpace(c.AccessKeyID),
+		SecretAccessKey: strings.TrimSpace(c.SecretAccessKey),
+	}
+}
+
+// Normalize fills missing fields with system defaults and promotes legacy top-level S3 settings into Targets[0].
+func (c *Config) Normalize() {
+	defReg := strings.TrimSpace(c.Region)
+	if defReg == "" {
+		defReg = defaultAWSRegion()
+	}
+	defProf := strings.TrimSpace(c.AWSProfile)
+	if defProf == "" {
+		defProf = os.Getenv("AWS_PROFILE")
+	}
+
+	if len(c.Targets) == 0 && strings.TrimSpace(c.Bucket) != "" {
+		c.Targets = []TargetConfig{c.legacyS3Target()}
+	}
+	for i := range c.Targets {
+		c.Targets[i].Normalize(defReg, defProf)
+	}
+
 	if strings.TrimSpace(c.Client) == "" {
 		c.Client = DefaultHostnameShort()
 	}
@@ -148,6 +438,107 @@ func (c *Config) Normalize() {
 	if strings.TrimSpace(c.DumpDatesFile) == "" {
 		c.DumpDatesFile = DefaultDumpDatesPath
 	}
+}
+
+// EnsureTargetSlots guarantees exactly 2 editable slots in c.Targets for the interactive TUI editor.
+func (c *Config) EnsureTargetSlots() {
+	c.Normalize()
+	defReg := defaultAWSRegion()
+	for len(c.Targets) < MaxTargets {
+		if len(c.Targets) == 0 {
+			c.Targets = append(c.Targets, TargetConfig{
+				Type:   TargetTypeS3,
+				Region: defReg,
+			})
+		} else {
+			c.Targets = append(c.Targets, TargetConfig{
+				Type:   "none",
+				Region: defReg,
+			})
+		}
+	}
+	if len(c.Targets) > MaxTargets {
+		c.Targets = c.Targets[:MaxTargets]
+	}
+}
+
+// CompactTargets strips disabled slots and clears legacy top-level S3 duplicates prior to marshaling config.json.
+func (c *Config) CompactTargets() error {
+	c.Normalize()
+	var active []TargetConfig
+	for _, tc := range c.Targets {
+		if tc.IsEnabled() {
+			active = append(active, tc.Clone())
+		}
+	}
+	if len(active) > MaxTargets {
+		return fmt.Errorf("kerr allows at most %d targets simultaneously (got %d)", MaxTargets, len(active))
+	}
+	c.Targets = active
+	c.Bucket = ""
+	c.Region = ""
+	c.Endpoint = ""
+	c.ForcePathStyle = false
+	c.AWSProfile = ""
+	c.AccessKeyID = ""
+	c.SecretAccessKey = ""
+	return nil
+}
+
+// ConfiguredTargets returns enabled targets (0, 1, or 2), enforcing the hard 2-target ceiling.
+func (c *Config) ConfiguredTargets() ([]TargetConfig, error) {
+	if c == nil {
+		return nil, errors.New("configuration is nil")
+	}
+	var enabled []TargetConfig
+	for _, tc := range c.Targets {
+		if tc.IsEnabled() {
+			cp := tc.Clone()
+			cp.Normalize(defaultAWSRegion(), os.Getenv("AWS_PROFILE"))
+			enabled = append(enabled, cp)
+		}
+	}
+	if len(enabled) == 0 && strings.TrimSpace(c.Bucket) != "" {
+		enabled = append(enabled, c.legacyS3Target())
+	}
+	if len(enabled) > MaxTargets {
+		return nil, fmt.Errorf("too many targets configured (%d); kerr supports at most %d targets simultaneously", len(enabled), MaxTargets)
+	}
+	return enabled, nil
+}
+
+// ActiveTargets returns 1 or 2 validated TargetConfigs ready for backup/restore execution.
+func (c *Config) ActiveTargets() ([]TargetConfig, error) {
+	enabled, err := c.ConfiguredTargets()
+	if err != nil {
+		return nil, err
+	}
+	if len(enabled) == 0 {
+		return nil, errors.New("no backup targets configured (configure in /etc/kerr.d/config.json or TUI View 4)")
+	}
+	for i, tc := range enabled {
+		if vErr := tc.Validate(); vErr != nil {
+			return nil, fmt.Errorf("target %d (%s): %w", i+1, tc.Type, vErr)
+		}
+	}
+	return enabled, nil
+}
+
+// ValidateTargets verifies client identity and 1..2 valid backup targets.
+func (c *Config) ValidateTargets() error {
+	if c == nil {
+		return errors.New("configuration is nil")
+	}
+	if strings.TrimSpace(c.EffectiveClient()) == "" {
+		return errors.New("client identifier (-c or config client) is empty")
+	}
+	_, err := c.ActiveTargets()
+	return err
+}
+
+// ValidateS3 is preserved as an alias to ValidateTargets.
+func (c *Config) ValidateS3() error {
+	return c.ValidateTargets()
 }
 
 func (c *Config) EffectiveClient() string {
@@ -222,8 +613,29 @@ func (c *Config) CatalogCacheDir(client string) string {
 
 // ApplyCLI overlays non-empty CLI flags onto the in-memory configuration.
 func (c *Config) ApplyCLI(opts CLIOptions) {
-	if strings.TrimSpace(opts.Bucket) != "" {
-		c.Bucket = strings.TrimSpace(opts.Bucket)
+	c.Normalize()
+	if b := strings.TrimSpace(opts.Bucket); b != "" {
+		updated := false
+		for i := range c.Targets {
+			if c.Targets[i].DriverKind() == TargetTypeS3 {
+				c.Targets[i].Bucket = b
+				updated = true
+				break
+			}
+		}
+		if !updated {
+			s3t := c.legacyS3Target()
+			s3t.Bucket = b
+			if len(c.Targets) == 0 {
+				c.Targets = []TargetConfig{s3t}
+			} else if !c.Targets[0].IsEnabled() {
+				c.Targets[0] = s3t
+			} else if len(c.Targets) < MaxTargets {
+				c.Targets = append(c.Targets, s3t)
+			} else {
+				c.Targets[0] = s3t
+			}
+		}
 	}
 	if strings.TrimSpace(opts.Client) != "" {
 		c.Client = strings.TrimSpace(opts.Client)
@@ -238,20 +650,6 @@ func (c *Config) ApplyCLI(opts CLIOptions) {
 		c.DefaultTier = NormalizeTier(opts.Tier)
 	}
 	c.Normalize()
-}
-
-// ValidateS3 checks required S3 configuration parameters before remote calls.
-func (c *Config) ValidateS3() error {
-	if c == nil {
-		return errors.New("configuration is nil")
-	}
-	if strings.TrimSpace(c.Bucket) == "" {
-		return errors.New("S3 bucket (-b or config bucket) is not configured")
-	}
-	if strings.TrimSpace(c.EffectiveClient()) == "" {
-		return errors.New("client identifier (-c or config client) is empty")
-	}
-	return nil
 }
 
 // applyLDLibraryPath prepends ldPath onto LD_LIBRARY_PATH in a child process environment slice.
@@ -293,7 +691,7 @@ func EnsureDirs(cfg *Config) error {
 	return nil
 }
 
-// LoadConfig loads /etc/kerr.d/config.json if present, returning OS defaults if absent.
+// LoadConfig loads /etc/kerr.d/config.json if present, enforcing the 2-target limit.
 func LoadConfig(path string) (*Config, error) {
 	if strings.TrimSpace(path) == "" {
 		path = DefaultConfigFile
@@ -311,6 +709,9 @@ func LoadConfig(path string) (*Config, error) {
 		return nil, fmt.Errorf("parse config %s: %w", path, err)
 	}
 	cfg.Normalize()
+	if _, err := cfg.ConfiguredTargets(); err != nil {
+		return nil, fmt.Errorf("config %s: %w", path, err)
+	}
 	return cfg, nil
 }
 
@@ -319,12 +720,15 @@ func SaveConfig(path string, cfg *Config) error {
 	if strings.TrimSpace(path) == "" {
 		path = DefaultConfigFile
 	}
-	cfg.Normalize()
+	toSave := cfg.Clone()
+	if err := toSave.CompactTargets(); err != nil {
+		return err
+	}
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return fmt.Errorf("mkdir config dir %s: %w", dir, err)
 	}
-	payload, err := json.MarshalIndent(cfg, "", "  ")
+	payload, err := json.MarshalIndent(toSave, "", "  ")
 	if err != nil {
 		return fmt.Errorf("marshal config: %w", err)
 	}
@@ -458,7 +862,6 @@ func (m MountInfo) normalizedSubvolRoot() string {
 }
 
 // DumpIdent returns the canonical single-token identifier written to dumpdates for this mount.
-// For btrfs, the subvolume root is appended so distinct subvolumes on the same block device track independent dump chains.
 func (m MountInfo) DumpIdent() string {
 	ident := m.CanonicalDevice
 	if ident == "" {
@@ -543,17 +946,16 @@ func ResolveMount(mountPoint string) (*MountInfo, error) {
 
 // DumpDateEntry represents a single record in /etc/dumpdates or /var/lib/dumpdates.
 type DumpDateEntry struct {
-	Ident string
-	Level int
-	Time  time.Time
+	Ident   string
+	Level   int
+	Time    time.Time
+	RawLine string
 }
 
 func parseDumpDateTimestamp(fields []string) (time.Time, bool) {
-	// 5 tokens: "Mon Jan 2 15:04:05 2006"
 	if len(fields) >= 5 {
 		s5 := strings.Join(fields[:5], " ")
 		if ts, err := time.ParseInLocation("Mon Jan 2 15:04:05 2006", s5, time.Local); err == nil {
-			// Check if 6th token is a numeric timezone offset like "+0800" or "+1000" (Linux e2fsprogs dump)
 			if len(fields) >= 6 {
 				s6 := strings.Join(fields[:6], " ")
 				if tsTZ, errTZ := time.Parse("Mon Jan 2 15:04:05 2006 -0700", s6); errTZ == nil {
@@ -566,7 +968,6 @@ func parseDumpDateTimestamp(fields []string) (time.Time, bool) {
 			return ts, true
 		}
 	}
-	// 6 tokens with TZ before year: "Mon Jan 2 15:04:05 MST 2006"
 	if len(fields) >= 6 {
 		s6 := strings.Join(fields[:6], " ")
 		if ts, err := time.ParseInLocation("Mon Jan 2 15:04:05 MST 2006", s6, time.Local); err == nil {
@@ -576,7 +977,7 @@ func parseDumpDateTimestamp(fields []string) (time.Time, bool) {
 	return time.Time{}, false
 }
 
-// ReadDumpDates parses BSD and Linux dumpdates entries.
+// ReadDumpDates parses BSD and Linux dumpdates entries while preserving original formatting.
 func ReadDumpDates(path string) ([]DumpDateEntry, error) {
 	if strings.TrimSpace(path) == "" {
 		path = DefaultDumpDatesPath
@@ -591,7 +992,8 @@ func ReadDumpDates(path string) ([]DumpDateEntry, error) {
 	var entries []DumpDateEntry
 	scanner := bufio.NewScanner(strings.NewReader(string(raw)))
 	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
+		rawLine := scanner.Text()
+		line := strings.TrimSpace(rawLine)
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
@@ -605,17 +1007,103 @@ func ReadDumpDates(path string) ([]DumpDateEntry, error) {
 		}
 		if ts, ok := parseDumpDateTimestamp(fields[2:]); ok {
 			entries = append(entries, DumpDateEntry{
-				Ident: fields[0],
-				Level: lvl,
-				Time:  ts,
+				Ident:   fields[0],
+				Level:   lvl,
+				Time:    ts,
+				RawLine: rawLine,
 			})
 		}
 	}
 	return entries, scanner.Err()
 }
 
+func absDuration(d time.Duration) time.Duration {
+	if d < 0 {
+		return -d
+	}
+	return d
+}
+
+// FindMatchingDumpDate locates a dumpdates entry for (mnt, level) matching approxTS within 2 minutes
+// (accounting for dump(8) startup elapsed seconds between FormatArchiveBase and dump's time(NULL) header).
+func FindMatchingDumpDate(entries []DumpDateEntry, mnt *MountInfo, level int, approxTS time.Time) (DumpDateEntry, bool) {
+	if mnt == nil {
+		return DumpDateEntry{}, false
+	}
+	const maxSkew = 2 * time.Minute
+	var best DumpDateEntry
+	bestDelta := maxSkew + time.Second
+	found := false
+
+	for _, e := range entries {
+		if e.Level != level || !mnt.MatchesDumpIdent(e.Ident) {
+			continue
+		}
+		delta := absDuration(e.Time.Sub(approxTS))
+		if delta <= maxSkew && (!found || delta < bestDelta) {
+			best = e
+			bestDelta = delta
+			found = true
+		}
+	}
+	return best, found
+}
+
+// PruneDumpDatesAfter reconciles dumpdates in-place for mnt so native `dump(8)` increments strictly
+// from the shared multi-target baseline (or starts clean when keepMaxLevel < 0 for a promoted Level 0).
+func PruneDumpDatesAfter(path string, mnt *MountInfo, keepMaxLevel int, keepRefTime time.Time) error {
+	if mnt == nil {
+		return nil
+	}
+	if strings.TrimSpace(path) == "" {
+		path = DefaultDumpDatesPath
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+
+	var keptLines []string
+	changed := false
+	sc := bufio.NewScanner(strings.NewReader(string(raw)))
+	for sc.Scan() {
+		rawLine := sc.Text()
+		trimmed := strings.TrimSpace(rawLine)
+		if trimmed == "" {
+			continue
+		}
+		fields := strings.Fields(trimmed)
+		if len(fields) >= 7 && !strings.HasPrefix(trimmed, "#") {
+			if lvl, lErr := strconv.Atoi(fields[1]); lErr == nil {
+				if ts, ok := parseDumpDateTimestamp(fields[2:]); ok && mnt.MatchesDumpIdent(fields[0]) {
+					if keepMaxLevel < 0 || lvl > keepMaxLevel || ts.After(keepRefTime.Add(2*time.Minute)) {
+						changed = true
+						continue
+					}
+				}
+			}
+		}
+		keptLines = append(keptLines, rawLine)
+	}
+	if err := sc.Err(); err != nil {
+		return err
+	}
+	if !changed {
+		return nil
+	}
+
+	content := ""
+	if len(keptLines) > 0 {
+		content = strings.Join(keptLines, "\n") + "\n"
+	}
+	return os.WriteFile(path, []byte(content), 0664)
+}
+
 // UpdateDumpDate records a completed dump timestamp for drivers (such as Linux xfsdump and btrfs)
-// that do not write /var/lib/dumpdates directly.
+// that do not write /var/lib/dumpdates directly, clearing any superseded higher-level entries for mnt.
 func UpdateDumpDate(path string, mnt *MountInfo, level int, ts time.Time) error {
 	if mnt == nil {
 		return nil
@@ -635,7 +1123,7 @@ func UpdateDumpDate(path string, mnt *MountInfo, level int, ts time.Time) error 
 			line := sc.Text()
 			fields := strings.Fields(line)
 			if len(fields) >= 7 {
-				if lvl, lErr := strconv.Atoi(fields[1]); lErr == nil && lvl == level && mnt.MatchesDumpIdent(fields[0]) {
+				if lvl, lErr := strconv.Atoi(fields[1]); lErr == nil && lvl >= level && mnt.MatchesDumpIdent(fields[0]) {
 					continue
 				}
 			}
@@ -645,7 +1133,7 @@ func UpdateDumpDate(path string, mnt *MountInfo, level int, ts time.Time) error 
 		}
 	}
 
-	newLine := fmt.Sprintf("%-16s %d %s", ident, level, ts.Local().Format("Mon Jan _2 15:04:05 2006 -0700"))
+	newLine := fmt.Sprintf("%-16s %d %s", ident, level, ts.Local().Format(DumpDatesWriteLayout))
 	keptLines = append(keptLines, newLine)
 	content := strings.Join(keptLines, "\n") + "\n"
 	return os.WriteFile(path, []byte(content), 0664)
@@ -743,7 +1231,7 @@ func ScanMountChanges(mnt *MountInfo, since time.Time, fullDump bool) (bool, int
 	return changed, totalBytes, nil
 }
 
-// ArchiveMeta describes naming and S3 object keys for a backup snapshot.
+// ArchiveMeta describes naming and relative object keys for a backup snapshot.
 type ArchiveMeta struct {
 	BaseName   string    `json:"base_name"`
 	DataFile   string    `json:"data_file"`
@@ -786,7 +1274,7 @@ func buildArchiveMeta(base, client, mountSlug, mountGuess string, level int, ts 
 	}
 }
 
-// ParseArchiveBase extracts snapshot metadata from an S3 key or archive filename.
+// ParseArchiveBase extracts snapshot metadata from an object key or archive filename.
 func ParseArchiveBase(expectedClient, keyOrName string, knownMounts []MountInfo) (ArchiveMeta, bool) {
 	s := strings.TrimSpace(keyOrName)
 	var prefixClient string

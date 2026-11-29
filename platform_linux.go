@@ -24,6 +24,7 @@ import (
 const (
 	PlatformName         = "Linux"
 	DefaultDumpDatesPath = "/var/lib/dumpdates"
+	DumpDatesWriteLayout = "Mon Jan _2 15:04:05 2006 -0700"
 	DefaultOpenSSLBin    = ""
 	DefaultLDLibraryPath = "/opt/kerr/lib"
 
@@ -339,6 +340,238 @@ func ValidateDumpMount(mnt *MountInfo) error {
 	}
 }
 
+type xfsInvSession struct {
+	mount     string
+	device    string
+	label     string
+	level     int
+	isSubtree bool
+}
+
+type xfsInvFS struct {
+	fsID     string
+	sessions []xfsInvSession
+}
+
+func stripHostPrefixPath(raw string) string {
+	s := strings.TrimSpace(raw)
+	if idx := strings.IndexByte(s, ':'); idx > 0 && idx+1 < len(s) && s[idx+1] == '/' {
+		return filepath.Clean(s[idx+1:])
+	}
+	return filepath.Clean(s)
+}
+
+func parseXfsDumpInventory() ([]xfsInvFS, error) {
+	xfsDumpBin, err := resolveSysBin("xfsdump")
+	if err != nil {
+		return nil, err
+	}
+	invCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(invCtx, xfsDumpBin, "-I").Output()
+	if err != nil {
+		return nil, err
+	}
+
+	var filesystems []xfsInvFS
+	var curFS *xfsInvFS
+	var curSess *xfsInvSession
+
+	flushSess := func() {
+		if curFS != nil && curSess != nil {
+			curFS.sessions = append(curFS.sessions, *curSess)
+			curSess = nil
+		}
+	}
+	flushFS := func() {
+		flushSess()
+		if curFS != nil {
+			filesystems = append(filesystems, *curFS)
+			curFS = nil
+		}
+	}
+
+	sc := bufio.NewScanner(bytes.NewReader(out))
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if line == "" {
+			continue
+		}
+		switch {
+		case strings.HasPrefix(line, "file system ") && strings.HasSuffix(line, ":"):
+			flushFS()
+			curFS = &xfsInvFS{}
+
+		case strings.HasPrefix(line, "session ") && strings.HasSuffix(line, ":") && !strings.HasPrefix(line, "session label:") && !strings.HasPrefix(line, "session id:"):
+			flushSess()
+			if curFS == nil {
+				curFS = &xfsInvFS{}
+			}
+			curSess = &xfsInvSession{level: -1}
+
+		case strings.HasPrefix(line, "fs id:") && curFS != nil && curSess == nil:
+			curFS.fsID = strings.TrimSpace(strings.TrimPrefix(line, "fs id:"))
+
+		case strings.HasPrefix(line, "mount point:") && curSess != nil:
+			curSess.mount = stripHostPrefixPath(strings.TrimPrefix(line, "mount point:"))
+
+		case strings.HasPrefix(line, "device:") && curSess != nil:
+			curSess.device = stripHostPrefixPath(strings.TrimPrefix(line, "device:"))
+
+		case strings.HasPrefix(line, "session label:") && curSess != nil:
+			lbl := strings.TrimSpace(strings.TrimPrefix(line, "session label:"))
+			curSess.label = strings.Trim(lbl, "\"")
+
+		case strings.HasPrefix(line, "level:") && curSess != nil:
+			lvlStr := strings.TrimSpace(strings.TrimPrefix(line, "level:"))
+			if v, pErr := strconv.Atoi(lvlStr); pErr == nil {
+				curSess.level = v
+			}
+
+		case strings.HasPrefix(line, "subtree:") && curSess != nil:
+			subVal := strings.ToUpper(strings.TrimSpace(strings.TrimPrefix(line, "subtree:")))
+			curSess.isSubtree = (subVal == "YES")
+		}
+	}
+	flushFS()
+	return filesystems, sc.Err()
+}
+
+func matchXfsInventoryFS(fs xfsInvFS, mnt *MountInfo, chainRootLabel string) bool {
+	if mnt.DUID != "" && fs.fsID != "" && strings.EqualFold(fs.fsID, mnt.DUID) {
+		return true
+	}
+	for _, s := range fs.sessions {
+		if chainRootLabel != "" && s.label == chainRootLabel {
+			return true
+		}
+		if s.mount == mnt.MountPoint || mnt.MatchesDumpIdent(s.device) {
+			return true
+		}
+	}
+	return false
+}
+
+// CheckLocalBaseline verifies whether a shared multi-target snapshot chain is valid against local Linux driver state.
+// Returns (refTime, localLevelCap, ok). When localLevelCap > 0, effectiveLevel must be clamped to <= localLevelCap
+// so drivers such as xfsdump ignore orphaned local-only incremental sessions without failing.
+func CheckLocalBaseline(cfg *Config, mnt *MountInfo, chain []SnapshotRecord) (time.Time, int, bool) {
+	if mnt == nil || len(chain) == 0 {
+		return time.Time{}, 0, false
+	}
+	dumpDatesPath := DefaultDumpDatesPath
+	if cfg != nil {
+		dumpDatesPath = cfg.EffectiveDumpDatesPath()
+	}
+	entries, _ := ReadDumpDates(dumpDatesPath)
+	baseSnap := chain[len(chain)-1]
+
+	switch {
+	case isExtDumpFS(mnt.FSType):
+		if len(entries) == 0 {
+			return time.Time{}, 0, false
+		}
+		var baseEntry DumpDateEntry
+		for i, link := range chain {
+			matched, ok := FindMatchingDumpDate(entries, mnt, link.Meta.Level, link.Meta.Timestamp)
+			if !ok {
+				return time.Time{}, 0, false
+			}
+			if i == len(chain)-1 {
+				baseEntry = matched
+			}
+		}
+		for _, e := range entries {
+			if mnt.MatchesDumpIdent(e.Ident) && e.Level <= baseSnap.Meta.Level && e.Time.After(baseEntry.Time.Add(2*time.Minute)) {
+				return time.Time{}, 0, false
+			}
+		}
+		return baseEntry.Time, 0, true
+
+	case mnt.FSType == "btrfs":
+		if matched, ok := FindMatchingDumpDate(entries, mnt, baseSnap.Meta.Level, baseSnap.Meta.Timestamp); ok {
+			return matched.Time, 0, true
+		}
+		return baseSnap.Meta.Timestamp, 0, true
+
+	case mnt.FSType == "xfs":
+		invList, err := parseXfsDumpInventory()
+		if err != nil || len(invList) == 0 {
+			return time.Time{}, 0, false
+		}
+		var sessions []xfsInvSession
+		for _, fs := range invList {
+			if matchXfsInventoryFS(fs, mnt, chain[0].Meta.BaseName) {
+				sessions = append(sessions, fs.sessions...)
+			}
+		}
+		if len(sessions) == 0 {
+			return time.Time{}, 0, false
+		}
+
+		lastIdx := -1
+		for _, link := range chain {
+			foundIdx := -1
+			for j := lastIdx + 1; j < len(sessions); j++ {
+				if !sessions[j].isSubtree && sessions[j].label == link.Meta.BaseName && sessions[j].level == link.Meta.Level {
+					foundIdx = j
+					break
+				}
+			}
+			if foundIdx == -1 {
+				return time.Time{}, 0, false
+			}
+			lastIdx = foundIdx
+		}
+
+		localCap := 0
+		for j := lastIdx + 1; j < len(sessions); j++ {
+			if sessions[j].isSubtree || sessions[j].level < 0 {
+				continue
+			}
+			if sessions[j].level <= baseSnap.Meta.Level {
+				return time.Time{}, 0, false
+			}
+			if localCap == 0 || sessions[j].level < localCap {
+				localCap = sessions[j].level
+			}
+		}
+
+		refTime := baseSnap.Meta.Timestamp
+		if matched, ok := FindMatchingDumpDate(entries, mnt, baseSnap.Meta.Level, baseSnap.Meta.Timestamp); ok {
+			refTime = matched.Time
+		}
+		return refTime, localCap, true
+
+	default:
+		return time.Time{}, 0, false
+	}
+}
+
+// ReconcileLocalBaseline aligns /var/lib/dumpdates with the resolved multi-target baseline chain prior to dumping.
+func ReconcileLocalBaseline(cfg *Config, mnt *MountInfo, chain []SnapshotRecord, refTime time.Time, fullDump bool) error {
+	dumpDatesPath := DefaultDumpDatesPath
+	if cfg != nil {
+		dumpDatesPath = cfg.EffectiveDumpDatesPath()
+	}
+	if fullDump || len(chain) == 0 {
+		return PruneDumpDatesAfter(dumpDatesPath, mnt, -1, time.Time{})
+	}
+	baseLevel := chain[len(chain)-1].Meta.Level
+	if err := PruneDumpDatesAfter(dumpDatesPath, mnt, baseLevel, refTime); err != nil {
+		return err
+	}
+	if mnt != nil && mnt.FSType == "btrfs" {
+		entries, _ := ReadDumpDates(dumpDatesPath)
+		for _, link := range chain {
+			if _, ok := FindMatchingDumpDate(entries, mnt, link.Meta.Level, link.Meta.Timestamp); !ok {
+				_ = UpdateDumpDate(dumpDatesPath, mnt, link.Meta.Level, link.Meta.Timestamp)
+			}
+		}
+	}
+	return nil
+}
+
 func deleteBtrfsSnapshot(btrfsBin, snapDir string) error {
 	if _, err := os.Lstat(snapDir); err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -481,8 +714,8 @@ func buildBtrfsIncrementalList(snapDir string, since time.Time, dbDir string) (s
 }
 
 // BuildDumpPipeline constructs an ext2/3/4 `dump`/`restore` pipeline, an XFS `xfsdump`/`xfsrestore` pipeline,
-// or an atomic read-only `btrfs subvolume snapshot -r` + GNU `tar` (`pax`) pipeline.
-func BuildDumpPipeline(ctx context.Context, cfg *Config, mnt *MountInfo, meta ArchiveMeta, level int) (*DumpPipeline, error) {
+// or an atomic read-only `btrfs subvolume snapshot -r` + GNU `tar` (`pax`) pipeline using the verified baseline.
+func BuildDumpPipeline(ctx context.Context, cfg *Config, mnt *MountInfo, meta ArchiveMeta, level int, refTime time.Time, fullDump bool) (*DumpPipeline, error) {
 	if err := ValidateDumpMount(mnt); err != nil {
 		return nil, err
 	}
@@ -541,12 +774,6 @@ func BuildDumpPipeline(ctx context.Context, cfg *Config, mnt *MountInfo, meta Ar
 			return nil, err
 		}
 
-		refTime, hasRef, err := ReferenceDumpTime(dumpDatesFile, mnt, level)
-		if err != nil {
-			return nil, err
-		}
-		fullDump := (level == 0 || !hasRef)
-
 		sweepStaleBtrfsSnapshots(cfg, btrfsBin, mnt.MountPoint)
 
 		snapName := fmt.Sprintf(".kerr_btrfs_snap_%d_%d", os.Getpid(), time.Now().UnixNano())
@@ -565,7 +792,7 @@ func BuildDumpPipeline(ctx context.Context, cfg *Config, mnt *MountInfo, meta Ar
 		}
 
 		var tarArgs []string
-		if fullDump {
+		if fullDump || level == 0 {
 			tarArgs = []string{
 				"--format=pax",
 				"--numeric-owner",
@@ -881,7 +1108,7 @@ func BuildRestoreCmd(ctx context.Context, magicHeader []byte, stageDir string, m
 	return cmd, nil
 }
 
-// IsBenignRestoreExit allows selective `L0 -> Ln` chain restores on GNU tar archives where a marked file
+// IsBenignRestoreExit allows selective chain restores on GNU tar archives where a marked file
 // existed in an earlier level and is absent (`Not found in archive`, exit code 2) in a later incremental level.
 func IsBenignRestoreExit(cmd *exec.Cmd, waitErr error, stderr string, markedPaths []string, fullSnapshot bool) bool {
 	if cmd == nil || waitErr == nil || fullSnapshot || len(markedPaths) == 0 {

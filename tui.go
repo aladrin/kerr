@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -49,8 +50,6 @@ const (
 	totalViews
 )
 
-const totalSettingRows = 15
-
 type tuiKey int
 
 const (
@@ -88,6 +87,53 @@ const (
 	promptEditSetting
 )
 
+type settingFieldID int
+
+const (
+	fieldEditSlot settingFieldID = iota
+	fieldTargetType
+	fieldS3Bucket
+	fieldS3Region
+	fieldS3Endpoint
+	fieldS3PathStyle
+	fieldS3Profile
+	fieldS3AccessKey
+	fieldS3SecretKey
+	fieldLocalPath
+	fieldLocalRequireMount
+	fieldSSHHost
+	fieldSSHPort
+	fieldSSHUser
+	fieldSSHPath
+	fieldSSHKey
+	fieldFTPHost
+	fieldFTPPort
+	fieldFTPUser
+	fieldFTPPassword
+	fieldFTPPath
+	fieldFTPTLS
+	fieldFTPSkipVerify
+	fieldClient
+	fieldKeyPath
+	fieldOpenSSLBin
+	fieldLDLibraryPath
+	fieldDefaultTier
+	fieldActionTest
+	fieldActionSave
+	fieldActionGenKey
+	fieldActionAbout
+)
+
+type settingRow struct {
+	id       settingFieldID
+	label    string
+	value    string
+	isToggle bool
+	isSecret bool
+	isAction bool
+	gapAbove bool
+}
+
 type tuiState struct {
 	ctx         context.Context
 	eng         *Engine
@@ -104,8 +150,10 @@ type tuiState struct {
 	statusMsg   string
 	statusIsErr bool
 	busyLabel   string
+	aboutOpen   bool
 
 	// View 0: Dump Timeline
+	activeTargetSlot int // 1 or 2
 	activeClient     string
 	knownClients     []string
 	snapshots        []SnapshotRecord
@@ -127,22 +175,27 @@ type tuiState struct {
 	restoreMode       string
 	restoreDest       string
 	restoreTier       string
+	restoreSlotPin    int // 0 = AUTO (Fastest READY), 1 = Slot 1, 2 = Slot 2
 
 	// View 2: Jobs & Glacier Monitor
 	jobsSelected int
 	jobsScroll   int
 
-	// View 3: S3 & System Config
+	// View 3: Targets & System Config
 	cfgDraft        *Config
 	cfgDirty        bool
+	editSlotIdx     int // 0 = Slot 1, 1 = Slot 2
 	settingSelected int
+	settingScroll   int
+	pendingField    settingFieldID
 
 	// Shared filter & modal prompt
-	filterText  string
-	promptMode  promptKind
-	promptTitle string
-	promptBuf   string
-	pendingSnap *SnapshotRecord
+	filterText   string
+	promptMode   promptKind
+	promptTitle  string
+	promptBuf    string
+	promptMasked bool
+	pendingSnap  *SnapshotRecord
 }
 
 func openRawTTY() (*os.File, *unix.Termios, error) {
@@ -266,7 +319,6 @@ func startTTYReader(tty *os.File, out chan<- tuiEvent, stop <-chan struct{}) {
 								continue
 							}
 						}
-						// Consume any unrecognized CSI sequence through its final byte (0x40..0x7E).
 						end := 2
 						for end < len(b) && (b[end] < 0x40 || b[end] > 0x7e) {
 							end++
@@ -322,8 +374,8 @@ func compactSSLSummary(summary string) string {
 	return strings.Join(strings.Fields(s), " ")
 }
 
-// RunTUI launches the 4-view bstat-inspired Kerr console on OpenBSD or Linux.
-func RunTUI(ctx context.Context, eng *Engine) error {
+// RunTUI launches the 4-view Kerr terminal console on OpenBSD or Linux.
+func RunTUI(ctx context.Context, eng *Engine, initialSlot int) error {
 	tty, origTerm, err := openRawTTY()
 	if err != nil {
 		return err
@@ -346,6 +398,14 @@ func RunTUI(ctx context.Context, eng *Engine) error {
 	defer cancel()
 
 	cfg := eng.ConfigSnapshot()
+	draft := cfg.Clone()
+	draft.EnsureTargetSlots()
+
+	startSlot := 1
+	if initialSlot >= 1 && initialSlot <= MaxTargets {
+		startSlot = initialSlot
+	}
+
 	cols, rows := queryWinsize(fd)
 	st := &tuiState{
 		ctx:              runCtx,
@@ -356,12 +416,14 @@ func RunTUI(ctx context.Context, eng *Engine) error {
 		rows:             rows,
 		view:             viewTimeline,
 		lastView:         -1,
+		activeTargetSlot: startSlot,
 		activeClient:     cfg.EffectiveClient(),
 		expandedRelPaths: make(map[string]bool),
 		savedMarks:       make(map[string]bool),
 		restoreMode:      RestoreModeOverwrite,
 		restoreTier:      cfg.EffectiveTier(""),
-		cfgDraft:         cfg.Clone(),
+		restoreSlotPin:   initialSlot,
+		cfgDraft:         draft,
 	}
 
 	if rt, err := eng.ResolveSSL(); err == nil {
@@ -376,9 +438,9 @@ func RunTUI(ctx context.Context, eng *Engine) error {
 	}
 	_ = eng.LoadJobs()
 
-	if cfg.ValidateS3() != nil {
+	if cfg.ValidateTargets() != nil {
 		st.view = viewSettings
-		st.setStatus("Configure S3 Bucket & press 's' to save config.", false)
+		st.setStatus("Configure up to 2 backup targets & press 's' to save config.", false)
 	} else {
 		st.triggerRefreshSnapshots(true)
 		st.triggerPollJobs(true)
@@ -431,7 +493,7 @@ func RunTUI(ctx context.Context, eng *Engine) error {
 			}
 			st.renderFrame(tty, false)
 		case <-thawTick.C:
-			if st.eng.ConfigSnapshot().ValidateS3() == nil {
+			if st.eng.ConfigSnapshot().ValidateTargets() == nil {
 				st.triggerPollJobs(true)
 			}
 		case <-renderTick.C:
@@ -468,6 +530,28 @@ func (s *tuiState) post(fn func(*tuiState)) {
 	case s.asyncC <- fn:
 	case <-s.ctx.Done():
 	}
+}
+
+func (s *tuiState) syncDraftToEngine() {
+	working := s.cfgDraft.Clone()
+	_ = working.CompactTargets()
+	s.eng.ApplyRuntimeConfig(working)
+}
+
+func (s *tuiState) headerTargetDisplay(cfg *Config) string {
+	targets, err := cfg.ConfiguredTargets()
+	if err != nil || len(targets) == 0 {
+		return "(no target configured)"
+	}
+	slot := s.activeTargetSlot
+	if slot < 1 || slot > len(targets) {
+		slot = 1
+	}
+	uri := targets[slot-1].DisplayURI(s.activeClient)
+	if len(targets) > 1 {
+		return fmt.Sprintf("[T%d/%d] %s", slot, len(targets), uri)
+	}
+	return uri
 }
 
 func moveCursor(cur, delta, total int) int {
@@ -510,22 +594,33 @@ func clampViewport(sel, scroll, total, height int) (int, int) {
 
 func (s *tuiState) triggerRefreshSnapshots(probeRestore bool) {
 	cfg := s.eng.ConfigSnapshot()
-	if err := cfg.ValidateS3(); err != nil {
+	targets, err := cfg.ActiveTargets()
+	if err != nil {
 		s.setStatus(err.Error(), true)
 		return
 	}
+	if s.activeTargetSlot < 1 || s.activeTargetSlot > len(targets) {
+		s.activeTargetSlot = 1
+	}
+	slot := s.activeTargetSlot
 	client := s.activeClient
 	mounts := append([]MountInfo(nil), s.localMounts...)
-	s.busyLabel = fmt.Sprintf("Querying s3://%s/%s/ ...", cfg.Bucket, client)
+	uri := targets[slot-1].DisplayURI(client)
+	s.busyLabel = fmt.Sprintf("Querying target %d (%s) ...", slot, uri)
 
 	go func() {
 		opCtx, cancel := context.WithTimeout(s.ctx, 45*time.Second)
 		defer cancel()
-		store, err := s.eng.NewStore(opCtx)
-		if err != nil {
-			s.post(func(st *tuiState) { st.busyLabel = ""; st.setStatus(err.Error(), true) })
+		stores, err := s.eng.SelectStores(opCtx, slot)
+		if err != nil || len(stores) == 0 {
+			msg := "target unavailable"
+			if err != nil {
+				msg = err.Error()
+			}
+			s.post(func(st *tuiState) { st.busyLabel = ""; st.setStatus(msg, true) })
 			return
 		}
+		store := stores[0]
 		clients, _ := store.ListClients(opCtx)
 		snaps, err := store.ListSnapshots(opCtx, client, mounts, probeRestore)
 		s.post(func(st *tuiState) {
@@ -552,9 +647,26 @@ func (s *tuiState) triggerRefreshSnapshots(probeRestore bool) {
 			}
 			st.mountSnaps = ms
 			st.refreshKeyFP()
-			st.setStatus(fmt.Sprintf("Loaded %d snapshots for client '%s'", len(snaps), client), false)
+			st.setStatus(fmt.Sprintf("Loaded %d snapshots from target %d (%s)", len(snaps), slot, strings.ToUpper(store.Driver())), false)
 		})
 	}()
+}
+
+func (s *tuiState) cycleActiveTargetSlot() {
+	cfg := s.eng.ConfigSnapshot()
+	targets, err := cfg.ActiveTargets()
+	if err != nil {
+		s.setStatus(err.Error(), true)
+		return
+	}
+	if len(targets) <= 1 {
+		s.setStatus("Only 1 active target configured (configure Slot 2 in View 4).", false)
+		return
+	}
+	s.activeTargetSlot = (s.activeTargetSlot % len(targets)) + 1
+	s.timelineSelected = 0
+	s.timelineScroll = 0
+	s.triggerRefreshSnapshots(true)
 }
 
 func (s *tuiState) filteredTimelineSnapshots() []SnapshotRecord {
@@ -564,7 +676,7 @@ func (s *tuiState) filteredTimelineSnapshots() []SnapshotRecord {
 			continue
 		}
 		if s.filterText != "" && s.view == viewTimeline {
-			hay := snap.Meta.BaseName + " " + snap.Meta.MountGuess + " " + snap.GlacierState
+			hay := snap.Meta.BaseName + " " + snap.Meta.MountGuess + " " + snap.GlacierState + " " + snap.DataClass
 			if rx, err := regexp.Compile("(?i)" + s.filterText); err == nil {
 				if !rx.MatchString(hay) {
 					continue
@@ -643,11 +755,15 @@ func (s *tuiState) openSnapshotInBrowser(snap SnapshotRecord, anchorPath string)
 		return
 	}
 
+	prefSlot := snap.TargetSlot
+	if prefSlot <= 0 {
+		prefSlot = s.activeTargetSlot
+	}
 	s.busyLabel = fmt.Sprintf("Fetching & verifying catalog %s ...", snap.Meta.ListFile)
 	go func() {
 		opCtx, cancel := context.WithTimeout(s.ctx, 45*time.Second)
 		defer cancel()
-		entries, err := s.eng.LoadCatalog(opCtx, snap.Meta)
+		entries, err := s.eng.LoadCatalog(opCtx, snap.Meta, prefSlot)
 		s.post(func(st *tuiState) {
 			st.busyLabel = ""
 			if err != nil {
@@ -667,7 +783,6 @@ func (s *tuiState) openSnapshotInBrowser(snap SnapshotRecord, anchorPath string)
 
 func (s *tuiState) applyLoadedCatalog(snap SnapshotRecord, entries []CatalogEntry, anchorPath string) {
 	tree := BuildCatalogTree(snap.Meta.MountGuess, entries)
-	// Start with top-level directories collapsed unless explicitly expanded by the user.
 	for _, ch := range tree.Root.Children {
 		ch.Expanded = false
 	}
@@ -721,25 +836,29 @@ func (s *tuiState) refreshVisibleNodes(anchorPath string) {
 }
 
 func (s *tuiState) prefetchAdjacentCatalogs() {
-	var metas []ArchiveMeta
+	type req struct {
+		meta ArchiveMeta
+		slot int
+	}
+	var items []req
 	for _, off := range []int{-1, 1, -2, 2} {
 		idx := s.browserSnapIdx + off
 		if idx >= 0 && idx < len(s.browserMountSnaps) {
 			c := s.browserMountSnaps[idx]
 			if c.HasAuthenticatedCatalog() {
 				if _, ok := s.eng.CachedCatalogEntries(c.Meta.BaseName); !ok {
-					metas = append(metas, c.Meta)
+					items = append(items, req{meta: c.Meta, slot: c.TargetSlot})
 				}
 			}
 		}
 	}
-	if len(metas) == 0 {
+	if len(items) == 0 {
 		return
 	}
 	go func() {
-		for _, m := range metas {
+		for _, it := range items {
 			opCtx, cancel := context.WithTimeout(s.ctx, 20*time.Second)
-			_, _ = s.eng.LoadCatalog(opCtx, m)
+			_, _ = s.eng.LoadCatalog(opCtx, it.meta, it.slot)
 			cancel()
 		}
 		s.post(func(_ *tuiState) {})
@@ -751,7 +870,7 @@ func (s *tuiState) preloadAllMountCatalogs() {
 		return
 	}
 	snaps := append([]SnapshotRecord(nil), s.browserMountSnaps...)
-	s.busyLabel = fmt.Sprintf("Preloading %d S3 STANDARD catalogs...", len(snaps))
+	s.busyLabel = fmt.Sprintf("Preloading %d snapshot catalogs...", len(snaps))
 	go func() {
 		loaded := 0
 		for _, sn := range snaps {
@@ -759,7 +878,7 @@ func (s *tuiState) preloadAllMountCatalogs() {
 				continue
 			}
 			opCtx, cancel := context.WithTimeout(s.ctx, 25*time.Second)
-			if _, err := s.eng.LoadCatalog(opCtx, sn.Meta); err == nil {
+			if _, err := s.eng.LoadCatalog(opCtx, sn.Meta, sn.TargetSlot); err == nil {
 				loaded++
 			}
 			cancel()
@@ -793,17 +912,25 @@ func (s *tuiState) stepSnapshotDate(delta int) {
 }
 
 func (s *tuiState) triggerThawSnapshot(snap SnapshotRecord) {
+	slot := snap.TargetSlot
+	if slot <= 0 {
+		slot = s.activeTargetSlot
+	}
 	tier := s.restoreTier
-	s.busyLabel = fmt.Sprintf("Submitting Glacier %s thaw for %s ...", tier, snap.Meta.DataFile)
+	s.busyLabel = fmt.Sprintf("Checking / submitting thaw on target %d for %s ...", slot, snap.Meta.DataFile)
 	go func() {
 		opCtx, cancel := context.WithTimeout(s.ctx, 30*time.Second)
 		defer cancel()
-		store, err := s.eng.NewStore(opCtx)
-		if err != nil {
-			s.post(func(st *tuiState) { st.busyLabel = ""; st.setStatus(err.Error(), true) })
+		stores, err := s.eng.SelectStores(opCtx, slot)
+		if err != nil || len(stores) == 0 {
+			msg := "target unavailable"
+			if err != nil {
+				msg = err.Error()
+			}
+			s.post(func(st *tuiState) { st.busyLabel = ""; st.setStatus(msg, true) })
 			return
 		}
-		state, err := store.RequestThaw(opCtx, snap.Meta.DataKey, tier, DefaultRestoreDays)
+		state, err := stores[0].RequestThaw(opCtx, snap.Meta.DataKey, tier, DefaultRestoreDays)
 		s.post(func(st *tuiState) {
 			st.busyLabel = ""
 			if err != nil {
@@ -818,9 +945,26 @@ func (s *tuiState) triggerThawSnapshot(snap SnapshotRecord) {
 			if st.activeSnap != nil && st.activeSnap.Meta.BaseName == snap.Meta.BaseName {
 				st.activeSnap.GlacierState = state
 			}
-			st.setStatus(fmt.Sprintf("Archive %s Glacier state: %s (%s tier)", snap.Meta.BaseName, state, tier), false)
+			st.setStatus(fmt.Sprintf("Archive %s state on target %d: %s (%s tier)", snap.Meta.BaseName, slot, state, tier), false)
 		})
 	}()
+}
+
+func (s *tuiState) cycleRestoreSlotPin() {
+	cfg := s.eng.ConfigSnapshot()
+	targets, _ := cfg.ActiveTargets()
+	if len(targets) <= 1 {
+		s.restoreSlotPin = 0
+		s.setStatus("Restore source: AUTO (single configured target).", false)
+		return
+	}
+	s.restoreSlotPin = (s.restoreSlotPin + 1) % (len(targets) + 1)
+	if s.restoreSlotPin == 0 {
+		s.setStatus("Restore source: AUTO (prefers fastest READY target: local -> ssh -> ftps -> s3)", false)
+	} else {
+		tc := targets[s.restoreSlotPin-1]
+		s.setStatus(fmt.Sprintf("Restore source pinned to Target %d (%s)", s.restoreSlotPin, tc.DisplayURI(s.activeClient)), false)
+	}
 }
 
 func (s *tuiState) dispatchRestoreFromBrowser(includeChain bool) {
@@ -844,6 +988,7 @@ func (s *tuiState) dispatchRestoreFromBrowser(includeChain bool) {
 			defDest = filepath.Base(paths[0]) + ".restored"
 		}
 		s.promptMode = promptDestPath
+		s.promptMasked = false
 		s.promptTitle = "Enter NEW_PATH filename, directory, or suffix (e.g. .restored)"
 		s.promptBuf = defDest
 		return
@@ -854,7 +999,7 @@ func (s *tuiState) dispatchRestoreFromBrowser(includeChain bool) {
 		targets = SnapshotChainForTarget(s.browserMountSnaps, *s.activeSnap)
 	}
 	for _, snap := range targets {
-		job, err := s.eng.EnqueueRestoreJob(snap.Meta.Client, snap.Meta, snap.Meta.MountGuess, s.restoreTier, s.restoreMode, s.restoreDest, paths, fullSnap)
+		job, err := s.eng.EnqueueRestoreJob(snap.Meta.Client, s.restoreSlotPin, snap.Meta, snap.Meta.MountGuess, s.restoreTier, s.restoreMode, s.restoreDest, paths, fullSnap)
 		if err != nil {
 			s.setStatus("Queue restore failed: "+err.Error(), true)
 			return
@@ -868,7 +1013,7 @@ func (s *tuiState) dispatchRestoreFromBrowser(includeChain bool) {
 
 func (s *tuiState) triggerPollJobs(silent bool) {
 	if !silent {
-		s.busyLabel = "Polling pending S3 / Glacier restore jobs..."
+		s.busyLabel = "Polling pending restore jobs..."
 	}
 	go func() {
 		err := s.eng.PollAndRunPendingJobs(s.ctx)
@@ -886,46 +1031,53 @@ func (s *tuiState) triggerPollJobs(silent bool) {
 }
 
 func (s *tuiState) triggerDeleteSnapshot(snap SnapshotRecord) {
-	s.busyLabel = fmt.Sprintf("Deleting snapshot %s from S3...", snap.Meta.BaseName)
+	slot := snap.TargetSlot
+	if slot <= 0 {
+		slot = s.activeTargetSlot
+	}
+	s.busyLabel = fmt.Sprintf("Deleting snapshot %s from target %d...", snap.Meta.BaseName, slot)
 	go func() {
 		opCtx, cancel := context.WithTimeout(s.ctx, 30*time.Second)
 		defer cancel()
-		store, err := s.eng.NewStore(opCtx)
-		if err != nil {
-			s.post(func(st *tuiState) { st.busyLabel = ""; st.setStatus(err.Error(), true) })
+		stores, err := s.eng.SelectStores(opCtx, slot)
+		if err != nil || len(stores) == 0 {
+			msg := "target unavailable"
+			if err != nil {
+				msg = err.Error()
+			}
+			s.post(func(st *tuiState) { st.busyLabel = ""; st.setStatus(msg, true) })
 			return
 		}
-		err = store.DeleteSnapshot(opCtx, snap.Meta)
+		err = stores[0].DeleteSnapshot(opCtx, snap.Meta)
 		s.post(func(st *tuiState) {
 			st.busyLabel = ""
 			if err != nil {
 				st.setStatus("Delete error: "+err.Error(), true)
 				return
 			}
-			st.setStatus("Deleted snapshot "+snap.Meta.BaseName+" from S3.", false)
+			st.setStatus(fmt.Sprintf("Deleted snapshot %s from target %d (%s).", snap.Meta.BaseName, slot, strings.ToUpper(stores[0].Driver())), false)
 			st.triggerRefreshSnapshots(false)
 		})
 	}()
 }
 
-func (s *tuiState) triggerTestS3AndCrypto() {
-	draft := s.cfgDraft.Clone()
-	draft.Normalize()
-	s.eng.ApplyRuntimeConfig(draft)
-	s.activeClient = draft.EffectiveClient()
-	s.restoreTier = draft.EffectiveTier("")
-	s.busyLabel = "Running SSL ChaCha20+HMAC self-test & S3 check..."
+func (s *tuiState) triggerTestTargetsAndCrypto() {
+	s.syncDraftToEngine()
+	testCfg := s.eng.ConfigSnapshot()
+	s.activeClient = testCfg.EffectiveClient()
+	s.restoreTier = testCfg.EffectiveTier("")
+	s.busyLabel = "Running SSL ChaCha20+HMAC self-test & probing configured target(s)..."
 
 	go func() {
-		opCtx, cancel := context.WithTimeout(s.ctx, 25*time.Second)
+		opCtx, cancel := context.WithTimeout(s.ctx, 35*time.Second)
 		defer cancel()
-		km, err := s.eng.EnsureKeyForClient(draft.EffectiveClient(), true)
+		km, err := s.eng.EnsureKeyForClient(testCfg.EffectiveClient(), true)
 		if err != nil {
 			s.post(func(st *tuiState) { st.busyLabel = ""; st.setStatus("Key error: "+err.Error(), true) })
 			return
 		}
 		fp := km.Fingerprint()
-		rt, err := SelfTestSSL(opCtx, draft, km)
+		rt, err := SelfTestSSL(opCtx, testCfg, km)
 		km.Wipe()
 		if err != nil {
 			s.post(func(st *tuiState) {
@@ -935,10 +1087,19 @@ func (s *tuiState) triggerTestS3AndCrypto() {
 			})
 			return
 		}
-		store, err := NewS3Store(opCtx, draft)
+
+		stores, err := NewTargetStores(opCtx, testCfg)
+		var uris []string
 		if err == nil {
-			err = store.TestConnection(opCtx, draft.EffectiveClient())
+			for _, store := range stores {
+				if tErr := store.TestConnection(opCtx, testCfg.EffectiveClient()); tErr != nil {
+					err = fmt.Errorf("target %d (%s): %w", store.Slot(), store.DisplayURI(testCfg.EffectiveClient()), tErr)
+					break
+				}
+				uris = append(uris, store.DisplayURI(testCfg.EffectiveClient()))
+			}
 		}
+
 		s.post(func(st *tuiState) {
 			st.busyLabel = ""
 			st.sslSummary = compactSSLSummary(rt.Summary())
@@ -946,10 +1107,145 @@ func (s *tuiState) triggerTestS3AndCrypto() {
 			if err != nil {
 				st.setStatus(err.Error(), true)
 			} else {
-				st.setStatus(fmt.Sprintf("PASS: %s (key %s) + s3://%s/%s/ reachable", st.sslSummary, fp, draft.Bucket, draft.EffectiveClient()), false)
+				st.setStatus(fmt.Sprintf("PASS: %s (key %s) + %d target(s): %s", st.sslSummary, fp, len(uris), strings.Join(uris, " & ")), false)
 			}
 		})
 	}()
+}
+
+// --- SETTINGS SCHEMA BUILDER ---
+
+func maskSecret(val string) string {
+	if val == "" {
+		return ""
+	}
+	return strings.Repeat("*", 16) + " (configured)"
+}
+
+func formatPortVal(p int, def int) string {
+	if p <= 0 {
+		return fmt.Sprintf("%d (default)", def)
+	}
+	return strconv.Itoa(p)
+}
+
+func (s *tuiState) buildSettingRows() []settingRow {
+	s.cfgDraft.EnsureTargetSlots()
+	if s.editSlotIdx < 0 || s.editSlotIdx >= MaxTargets {
+		s.editSlotIdx = 0
+	}
+	tc := s.cfgDraft.Targets[s.editSlotIdx]
+	slotNum := s.editSlotIdx + 1
+
+	s1Tag := s.cfgDraft.Targets[0].Type
+	if s1Tag == "" {
+		s1Tag = "none"
+	}
+	s2Tag := s.cfgDraft.Targets[1].Type
+	if s2Tag == "" {
+		s2Tag = "none"
+	}
+	slotSwitch := fmt.Sprintf("Slot 1 (%s)  │  Slot 2 (%s)   [Editing Slot %d — press 1/2 or SPACE]",
+		strings.ToUpper(s1Tag), strings.ToUpper(s2Tag), slotNum)
+
+	typeVal := strings.ToUpper(tc.Type)
+	if !tc.IsEnabled() {
+		typeVal = "NONE (disabled)"
+	}
+
+	rows := []settingRow{
+		{id: fieldEditSlot, label: "Target Slot Selector", value: slotSwitch, isToggle: true},
+		{id: fieldTargetType, label: fmt.Sprintf("Slot %d Target Driver", slotNum), value: typeVal + "  (ENTER/SPACE to cycle)", isToggle: true},
+	}
+
+	switch tc.DriverKind() {
+	case TargetTypeS3:
+		secMask := "(empty — using AWS profile / IAM / env)"
+		if tc.SecretAccessKey != "" {
+			secMask = maskSecret(tc.SecretAccessKey)
+		}
+		rows = append(rows,
+			settingRow{id: fieldS3Bucket, label: fmt.Sprintf("Slot %d S3 Bucket", slotNum), value: tc.Bucket},
+			settingRow{id: fieldS3Region, label: fmt.Sprintf("Slot %d AWS Region", slotNum), value: tc.Region},
+			settingRow{id: fieldS3Endpoint, label: fmt.Sprintf("Slot %d Custom Endpoint", slotNum), value: tc.Endpoint},
+			settingRow{id: fieldS3PathStyle, label: fmt.Sprintf("Slot %d Force Path-Style", slotNum), value: fmt.Sprintf("%v", tc.ForcePathStyle), isToggle: true},
+			settingRow{id: fieldS3Profile, label: fmt.Sprintf("Slot %d AWS Profile", slotNum), value: tc.AWSProfile},
+			settingRow{id: fieldS3AccessKey, label: fmt.Sprintf("Slot %d AWS Access Key ID", slotNum), value: tc.AccessKeyID},
+			settingRow{id: fieldS3SecretKey, label: fmt.Sprintf("Slot %d AWS Secret Key", slotNum), value: secMask, isSecret: true},
+		)
+
+	case TargetTypeLocal:
+		rows = append(rows,
+			settingRow{id: fieldLocalPath, label: fmt.Sprintf("Slot %d Directory Path", slotNum), value: tc.Path},
+			settingRow{id: fieldLocalRequireMount, label: fmt.Sprintf("Slot %d Require Mount", slotNum), value: fmt.Sprintf("%v  (true = NFS/CIFS/USB guard)", tc.RequireMount), isToggle: true},
+		)
+
+	case TargetTypeSSH:
+		usr := tc.User
+		if usr == "" {
+			usr = "(default SSH user / root)"
+		}
+		keyVal := tc.SSHKey
+		if keyVal == "" {
+			keyVal = "(default ~/.ssh key)"
+		}
+		rows = append(rows,
+			settingRow{id: fieldSSHHost, label: fmt.Sprintf("Slot %d SSH Host", slotNum), value: tc.Host},
+			settingRow{id: fieldSSHPort, label: fmt.Sprintf("Slot %d SSH Port", slotNum), value: formatPortVal(tc.Port, 22)},
+			settingRow{id: fieldSSHUser, label: fmt.Sprintf("Slot %d SSH User", slotNum), value: usr},
+			settingRow{id: fieldSSHPath, label: fmt.Sprintf("Slot %d Remote Path", slotNum), value: tc.Path},
+			settingRow{id: fieldSSHKey, label: fmt.Sprintf("Slot %d SSH Identity (-i)", slotNum), value: keyVal},
+		)
+
+	case TargetTypeFTP:
+		rows = append(rows,
+			settingRow{id: fieldFTPHost, label: fmt.Sprintf("Slot %d FTPS/FTP Host", slotNum), value: tc.Host},
+			settingRow{id: fieldFTPPort, label: fmt.Sprintf("Slot %d FTPS/FTP Port", slotNum), value: formatPortVal(tc.Port, 21)},
+			settingRow{id: fieldFTPUser, label: fmt.Sprintf("Slot %d FTPS/FTP User", slotNum), value: tc.User},
+			settingRow{id: fieldFTPPassword, label: fmt.Sprintf("Slot %d FTPS/FTP Password", slotNum), value: maskSecret(tc.Password), isSecret: true},
+			settingRow{id: fieldFTPPath, label: fmt.Sprintf("Slot %d Remote Path", slotNum), value: tc.Path},
+			settingRow{id: fieldFTPTLS, label: fmt.Sprintf("Slot %d Explicit FTPS TLS", slotNum), value: fmt.Sprintf("%v  (AUTH TLS + PROT P)", tc.UseTLS()), isToggle: true},
+			settingRow{id: fieldFTPSkipVerify, label: fmt.Sprintf("Slot %d Skip Cert Verify", slotNum), value: fmt.Sprintf("%v", tc.InsecureSkipVerify), isToggle: true},
+		)
+	}
+
+	sslDisp := s.cfgDraft.OpenSSLBin
+	if sslDisp == "" {
+		sslDisp = "(auto-detect: " + s.sslSummary + ")"
+	}
+	ldDisp := s.cfgDraft.LDLibraryPath
+	if ldDisp == "" && DefaultLDLibraryPath != "" {
+		ldDisp = "(auto if present: " + DefaultLDLibraryPath + ")"
+	}
+
+	rows = append(rows,
+		settingRow{id: fieldClient, label: "Client Identifier", value: s.cfgDraft.EffectiveClient(), gapAbove: true},
+		settingRow{id: fieldKeyPath, label: "Master Keyfile (0400)", value: s.cfgDraft.EffectiveKeyPath()},
+		settingRow{id: fieldOpenSSLBin, label: "SSL Binary Override", value: sslDisp},
+		settingRow{id: fieldLDLibraryPath, label: "SSL LD_LIBRARY_PATH", value: ldDisp},
+		settingRow{id: fieldDefaultTier, label: "Default Glacier Tier", value: s.cfgDraft.EffectiveTier(""), isToggle: true},
+		settingRow{id: fieldActionTest, label: "[ Test Configured Target(s) & SSL ChaCha20+HMAC Self-Test ]", isAction: true, gapAbove: true},
+		settingRow{id: fieldActionSave, label: "[ Save Configuration to Disk (0600) ]", isAction: true},
+		settingRow{id: fieldActionGenKey, label: "[ Generate / Verify Client 0400 Keyfile ]", isAction: true},
+		settingRow{id: fieldActionAbout, label: fmt.Sprintf("[ About Kerr v%s ]", Version()), isAction: true},
+	)
+	return rows
+}
+
+func cycleSlotDriverType(slotIdx int, current string) string {
+	var order []string
+	if slotIdx == 0 {
+		order = []string{TargetTypeS3, TargetTypeLocal, TargetTypeSSH, TargetTypeFTPS, TargetTypeFTP}
+	} else {
+		order = []string{"none", TargetTypeLocal, TargetTypeSSH, TargetTypeFTPS, TargetTypeFTP, TargetTypeS3}
+	}
+	cur := strings.ToLower(strings.TrimSpace(current))
+	for i, v := range order {
+		if v == cur {
+			return order[(i+1)%len(order)]
+		}
+	}
+	return order[0]
 }
 
 // --- INPUT DISPATCH ---
@@ -957,6 +1253,18 @@ func (s *tuiState) triggerTestS3AndCrypto() {
 func (s *tuiState) handleInput(ev tuiEvent) bool {
 	if ev.Kind == keyQuit {
 		return true
+	}
+	if s.aboutOpen {
+		switch ev.Kind {
+		case keyEsc, keyEnter:
+			s.aboutOpen = false
+		case keyRune:
+			switch ev.Ch {
+			case ' ', 'a', 'A', '?', 'q', 'Q':
+				s.aboutOpen = false
+			}
+		}
+		return false
 	}
 	if s.promptMode != promptNone {
 		s.handlePromptInput(ev)
@@ -978,6 +1286,10 @@ func (s *tuiState) handleInput(ev tuiEvent) bool {
 	case keyRune:
 		if ev.Ch == 'q' || ev.Ch == 'Q' {
 			return true
+		}
+		if ev.Ch == 'a' || ev.Ch == 'A' || ev.Ch == '?' {
+			s.aboutOpen = true
+			return false
 		}
 	}
 	switch s.view {
@@ -1014,6 +1326,7 @@ func (s *tuiState) handlePromptInput(ev tuiEvent) {
 			s.refreshVisibleNodes("")
 		}
 		s.promptMode = promptNone
+		s.promptMasked = false
 	case keyCtrlU:
 		s.promptBuf = ""
 		if s.promptMode == promptFilter {
@@ -1038,9 +1351,12 @@ func (s *tuiState) handlePromptInput(ev tuiEvent) {
 			s.refreshVisibleNodes("")
 		}
 	case keyEnter:
-		val := strings.TrimSpace(s.promptBuf)
+		rawVal := s.promptBuf
+		val := strings.TrimSpace(rawVal)
 		mode := s.promptMode
+		masked := s.promptMasked
 		s.promptMode = promptNone
+		s.promptMasked = false
 		switch mode {
 		case promptFilter:
 			s.filterText = val
@@ -1055,11 +1371,15 @@ func (s *tuiState) handlePromptInput(ev tuiEvent) {
 			if val != "" {
 				s.activeClient = val
 				s.cfgDraft.Client = val
-				s.eng.ApplyRuntimeConfig(s.cfgDraft)
+				s.syncDraftToEngine()
 				s.triggerRefreshSnapshots(true)
 			}
 		case promptEditSetting:
-			s.applySettingValue(s.settingSelected, val)
+			if masked {
+				s.applySettingValue(s.pendingField, strings.TrimRight(rawVal, "\r\n"))
+			} else {
+				s.applySettingValue(s.pendingField, val)
+			}
 		}
 	}
 }
@@ -1087,13 +1407,15 @@ func (s *tuiState) handleTimelineInput(ev tuiEvent) {
 	case keyRune:
 		switch ev.Ch {
 		case '/':
-			s.promptMode, s.promptTitle, s.promptBuf = promptFilter, "Filter snapshots (regex/substring)", s.filterText
+			s.promptMode, s.promptMasked, s.promptTitle, s.promptBuf = promptFilter, false, "Filter snapshots (regex/substring)", s.filterText
 		case 'w':
 			s.timelineSelected = moveCursor(s.timelineSelected, -step, len(list))
 		case 's':
 			s.timelineSelected = moveCursor(s.timelineSelected, step, len(list))
 		case 'r':
 			s.triggerRefreshSnapshots(true)
+		case 'g':
+			s.cycleActiveTargetSlot()
 		case 't':
 			if s.restoreTier == "Bulk" {
 				s.restoreTier = "Standard"
@@ -1117,7 +1439,7 @@ func (s *tuiState) handleTimelineInput(ev tuiEvent) {
 				s.activeClient = s.knownClients[idx]
 				s.triggerRefreshSnapshots(true)
 			} else {
-				s.promptMode, s.promptTitle, s.promptBuf = promptClientSwitch, "Switch S3 client prefix", s.activeClient
+				s.promptMode, s.promptMasked, s.promptTitle, s.promptBuf = promptClientSwitch, false, "Switch client prefix", s.activeClient
 			}
 		case '0':
 			s.mountFilter, s.timelineSelected = "", 0
@@ -1135,7 +1457,11 @@ func (s *tuiState) handleTimelineInput(ev tuiEvent) {
 				t := list[s.timelineSelected]
 				s.pendingSnap = &t
 				s.promptMode = promptConfirmDelete
-				s.promptTitle = fmt.Sprintf("Delete S3 snapshot %s? Press 'y' to confirm, any other key to abort", t.Meta.BaseName)
+				slot := t.TargetSlot
+				if slot <= 0 {
+					slot = s.activeTargetSlot
+				}
+				s.promptTitle = fmt.Sprintf("Delete snapshot %s from Target %d? Press 'y' to confirm", t.Meta.BaseName, slot)
 			}
 		}
 	}
@@ -1190,11 +1516,13 @@ func (s *tuiState) handleBrowserInput(ev tuiEvent) {
 		case ']':
 			s.stepSnapshotDate(-1)
 		case '/':
-			s.promptMode, s.promptTitle, s.promptBuf = promptFilter, "Filter snapshot files (regex/substring)", s.filterText
+			s.promptMode, s.promptMasked, s.promptTitle, s.promptBuf = promptFilter, false, "Filter snapshot files (regex/substring)", s.filterText
 		case 'w':
 			s.browserSelected = moveCursor(s.browserSelected, -step, total)
 		case 's':
 			s.browserSelected = moveCursor(s.browserSelected, step, total)
+		case 'g':
+			s.cycleRestoreSlotPin()
 		case 'm':
 			if s.restoreMode == RestoreModeOverwrite {
 				s.restoreMode = RestoreModeNewPath
@@ -1206,7 +1534,7 @@ func (s *tuiState) handleBrowserInput(ev tuiEvent) {
 			}
 			s.setStatus("Restore mode switched to "+s.restoreMode, false)
 		case 'o':
-			s.promptMode, s.promptTitle, s.promptBuf = promptDestPath, "Set NEW_PATH target filename, directory, or suffix", s.restoreDest
+			s.promptMode, s.promptMasked, s.promptTitle, s.promptBuf = promptDestPath, false, "Set NEW_PATH target filename, directory, or suffix", s.restoreDest
 		case 't':
 			if s.restoreTier == "Bulk" {
 				s.restoreTier = "Standard"
@@ -1262,50 +1590,155 @@ func (s *tuiState) handleJobsInput(ev tuiEvent) {
 }
 
 func (s *tuiState) handleSettingsInput(ev tuiEvent) {
+	rows := s.buildSettingRows()
 	switch ev.Kind {
 	case keyUp:
-		s.settingSelected = moveCursor(s.settingSelected, -1, totalSettingRows)
+		s.settingSelected = moveCursor(s.settingSelected, -1, len(rows))
 	case keyDown:
-		s.settingSelected = moveCursor(s.settingSelected, 1, totalSettingRows)
+		s.settingSelected = moveCursor(s.settingSelected, 1, len(rows))
+	case keyPageUp:
+		s.settingSelected = moveCursor(s.settingSelected, -6, len(rows))
+	case keyPageDown:
+		s.settingSelected = moveCursor(s.settingSelected, 6, len(rows))
+	case keyHome:
+		s.settingSelected = 0
+	case keyEnd:
+		s.settingSelected = max(0, len(rows)-1)
 	case keyEnter:
-		s.activateSettingRow(s.settingSelected)
+		if s.settingSelected >= 0 && s.settingSelected < len(rows) {
+			s.activateSettingRow(rows[s.settingSelected])
+		}
 	case keyRune:
 		switch ev.Ch {
+		case '1':
+			s.editSlotIdx = 0
+			s.settingSelected = 0
+			s.settingScroll = 0
+		case '2':
+			s.editSlotIdx = 1
+			s.settingSelected = 0
+			s.settingScroll = 0
+		case 'g':
+			s.editSlotIdx = 1 - s.editSlotIdx
+			s.settingSelected = 0
+			s.settingScroll = 0
 		case ' ':
-			if s.settingSelected == 3 || s.settingSelected == 11 {
-				s.activateSettingRow(s.settingSelected)
+			if s.settingSelected >= 0 && s.settingSelected < len(rows) && rows[s.settingSelected].isToggle {
+				s.activateSettingRow(rows[s.settingSelected])
 			}
 		case 's', 'S':
 			s.saveDraftConfig()
 		case 't', 'T':
-			s.triggerTestS3AndCrypto()
+			s.triggerTestTargetsAndCrypto()
 		}
 	}
 }
 
-func (s *tuiState) activateSettingRow(idx int) {
-	prompts := map[int][2]string{
-		0:  {"S3 Bucket Name", s.cfgDraft.Bucket},
-		1:  {"AWS Region (e.g. ap-southeast-2)", s.cfgDraft.Region},
-		2:  {"Custom S3 Endpoint URL (blank for AWS S3)", s.cfgDraft.Endpoint},
-		4:  {"AWS Shared Credentials Profile", s.cfgDraft.AWSProfile},
-		5:  {"AWS Access Key ID", s.cfgDraft.AccessKeyID},
-		6:  {"AWS Secret Access Key (stored 0600)", s.cfgDraft.SecretAccessKey},
-		7:  {"Client Identifier", s.cfgDraft.EffectiveClient()},
-		8:  {"Master Keyfile Path (0400)", s.cfgDraft.EffectiveKeyPath()},
-		9:  {"SSL Binary Path (blank = OS auto-detect)", s.cfgDraft.OpenSSLBin},
-		10: {"SSL LD_LIBRARY_PATH (Linux custom prefix, e.g. /opt/kerr/lib)", s.cfgDraft.LDLibraryPath},
+func (s *tuiState) activateSettingRow(row settingRow) {
+	s.cfgDraft.EnsureTargetSlots()
+	tc := &s.cfgDraft.Targets[s.editSlotIdx]
+	slotNum := s.editSlotIdx + 1
+
+	openPrompt := func(id settingFieldID, title, cur string, masked bool) {
+		s.pendingField = id
+		s.promptMode = promptEditSetting
+		s.promptMasked = masked
+		s.promptTitle = title
+		s.promptBuf = cur
 	}
-	if p, ok := prompts[idx]; ok {
-		s.promptMode, s.promptTitle, s.promptBuf = promptEditSetting, p[0], p[1]
-		return
-	}
-	switch idx {
-	case 3:
-		s.cfgDraft.ForcePathStyle = !s.cfgDraft.ForcePathStyle
+
+	switch row.id {
+	case fieldEditSlot:
+		s.editSlotIdx = 1 - s.editSlotIdx
+	case fieldTargetType:
+		nextType := cycleSlotDriverType(s.editSlotIdx, tc.Type)
+		tc.Type = nextType
+		if nextType == TargetTypeFTPS {
+			tc.TLS = BoolPtr(true)
+		} else if nextType == TargetTypeFTP {
+			tc.TLS = BoolPtr(false)
+		}
+		tc.Normalize(defaultAWSRegion(), os.Getenv("AWS_PROFILE"))
 		s.cfgDirty = true
-		s.eng.ApplyRuntimeConfig(s.cfgDraft)
-	case 11:
+		s.syncDraftToEngine()
+
+	case fieldS3Bucket:
+		openPrompt(row.id, fmt.Sprintf("Slot %d S3 Bucket Name", slotNum), tc.Bucket, false)
+	case fieldS3Region:
+		openPrompt(row.id, fmt.Sprintf("Slot %d AWS Region (e.g. ap-southeast-2)", slotNum), tc.Region, false)
+	case fieldS3Endpoint:
+		openPrompt(row.id, fmt.Sprintf("Slot %d Custom S3 Endpoint URL (blank = AWS S3)", slotNum), tc.Endpoint, false)
+	case fieldS3PathStyle:
+		tc.ForcePathStyle = !tc.ForcePathStyle
+		s.cfgDirty = true
+		s.syncDraftToEngine()
+	case fieldS3Profile:
+		openPrompt(row.id, fmt.Sprintf("Slot %d AWS Shared Profile", slotNum), tc.AWSProfile, false)
+	case fieldS3AccessKey:
+		openPrompt(row.id, fmt.Sprintf("Slot %d AWS Access Key ID", slotNum), tc.AccessKeyID, false)
+	case fieldS3SecretKey:
+		openPrompt(row.id, fmt.Sprintf("Slot %d AWS Secret Access Key (stored 0600)", slotNum), tc.SecretAccessKey, true)
+
+	case fieldLocalPath:
+		openPrompt(row.id, fmt.Sprintf("Slot %d Local / NFS / CIFS Directory Path", slotNum), tc.Path, false)
+	case fieldLocalRequireMount:
+		tc.RequireMount = !tc.RequireMount
+		s.cfgDirty = true
+		s.syncDraftToEngine()
+
+	case fieldSSHHost:
+		openPrompt(row.id, fmt.Sprintf("Slot %d SSH Hostname or IP", slotNum), tc.Host, false)
+	case fieldSSHPort:
+		cur := ""
+		if tc.Port > 0 {
+			cur = strconv.Itoa(tc.Port)
+		}
+		openPrompt(row.id, fmt.Sprintf("Slot %d SSH Port (blank = 22)", slotNum), cur, false)
+	case fieldSSHUser:
+		openPrompt(row.id, fmt.Sprintf("Slot %d SSH User (blank = default/root)", slotNum), tc.User, false)
+	case fieldSSHPath:
+		openPrompt(row.id, fmt.Sprintf("Slot %d Remote Backup Directory Path", slotNum), tc.Path, false)
+	case fieldSSHKey:
+		openPrompt(row.id, fmt.Sprintf("Slot %d SSH Private Key Path (-i, blank = default)", slotNum), tc.SSHKey, false)
+
+	case fieldFTPHost:
+		openPrompt(row.id, fmt.Sprintf("Slot %d FTPS/FTP Hostname or IP", slotNum), tc.Host, false)
+	case fieldFTPPort:
+		cur := ""
+		if tc.Port > 0 {
+			cur = strconv.Itoa(tc.Port)
+		}
+		openPrompt(row.id, fmt.Sprintf("Slot %d FTPS/FTP Port (blank = 21)", slotNum), cur, false)
+	case fieldFTPUser:
+		openPrompt(row.id, fmt.Sprintf("Slot %d FTPS/FTP Username", slotNum), tc.User, false)
+	case fieldFTPPassword:
+		openPrompt(row.id, fmt.Sprintf("Slot %d FTPS/FTP Password (stored 0600)", slotNum), tc.Password, true)
+	case fieldFTPPath:
+		openPrompt(row.id, fmt.Sprintf("Slot %d Remote FTPS/FTP Directory Path", slotNum), tc.Path, false)
+	case fieldFTPTLS:
+		nextTLS := !tc.UseTLS()
+		tc.TLS = BoolPtr(nextTLS)
+		if nextTLS {
+			tc.Type = TargetTypeFTPS
+		} else {
+			tc.Type = TargetTypeFTP
+		}
+		s.cfgDirty = true
+		s.syncDraftToEngine()
+	case fieldFTPSkipVerify:
+		tc.InsecureSkipVerify = !tc.InsecureSkipVerify
+		s.cfgDirty = true
+		s.syncDraftToEngine()
+
+	case fieldClient:
+		openPrompt(row.id, "Client Identifier", s.cfgDraft.EffectiveClient(), false)
+	case fieldKeyPath:
+		openPrompt(row.id, "Master Keyfile Path (0400)", s.cfgDraft.EffectiveKeyPath(), false)
+	case fieldOpenSSLBin:
+		openPrompt(row.id, "SSL Binary Path (blank = OS auto-detect)", s.cfgDraft.OpenSSLBin, false)
+	case fieldLDLibraryPath:
+		openPrompt(row.id, "SSL LD_LIBRARY_PATH (e.g. /opt/kerr/lib)", s.cfgDraft.LDLibraryPath, false)
+	case fieldDefaultTier:
 		if NormalizeTier(s.cfgDraft.DefaultTier) == "Bulk" {
 			s.cfgDraft.DefaultTier = "Standard"
 		} else {
@@ -1313,13 +1746,14 @@ func (s *tuiState) activateSettingRow(idx int) {
 		}
 		s.restoreTier = s.cfgDraft.DefaultTier
 		s.cfgDirty = true
-		s.eng.ApplyRuntimeConfig(s.cfgDraft)
-	case 12:
-		s.triggerTestS3AndCrypto()
-	case 13:
+		s.syncDraftToEngine()
+
+	case fieldActionTest:
+		s.triggerTestTargetsAndCrypto()
+	case fieldActionSave:
 		s.saveDraftConfig()
-	case 14:
-		s.eng.ApplyRuntimeConfig(s.cfgDraft)
+	case fieldActionGenKey:
+		s.syncDraftToEngine()
 		km, err := s.eng.EnsureKeyForClient(s.cfgDraft.EffectiveClient(), true)
 		if err != nil {
 			s.setStatus("Keyfile error: "+err.Error(), true)
@@ -1333,38 +1767,91 @@ func (s *tuiState) activateSettingRow(idx int) {
 		} else {
 			s.setStatus(fmt.Sprintf("Verified existing keyfile %s (ID %s)", path, fp), false)
 		}
+	case fieldActionAbout:
+		s.aboutOpen = true
 	}
 }
 
-func (s *tuiState) applySettingValue(idx int, val string) {
-	switch idx {
-	case 0:
-		s.cfgDraft.Bucket = val
-	case 1:
-		s.cfgDraft.Region = val
-	case 2:
-		s.cfgDraft.Endpoint = val
-	case 4:
-		s.cfgDraft.AWSProfile = val
-	case 5:
-		s.cfgDraft.AccessKeyID = val
-	case 6:
-		s.cfgDraft.SecretAccessKey = val
-	case 7:
+func parsePortInput(val string) (int, error) {
+	if val == "" {
+		return 0, nil
+	}
+	p, err := strconv.Atoi(val)
+	if err != nil || p < 1 || p > 65535 {
+		return 0, fmt.Errorf("invalid port %q (expected 1..65535)", val)
+	}
+	return p, nil
+}
+
+func (s *tuiState) applySettingValue(id settingFieldID, val string) {
+	s.cfgDraft.EnsureTargetSlots()
+	tc := &s.cfgDraft.Targets[s.editSlotIdx]
+
+	switch id {
+	case fieldS3Bucket:
+		tc.Bucket = val
+	case fieldS3Region:
+		tc.Region = val
+	case fieldS3Endpoint:
+		tc.Endpoint = val
+	case fieldS3Profile:
+		tc.AWSProfile = val
+	case fieldS3AccessKey:
+		tc.AccessKeyID = val
+	case fieldS3SecretKey:
+		tc.SecretAccessKey = val
+
+	case fieldLocalPath:
+		tc.Path = val
+
+	case fieldSSHHost:
+		tc.Host = val
+	case fieldSSHPort:
+		p, err := parsePortInput(val)
+		if err != nil {
+			s.setStatus(err.Error(), true)
+			return
+		}
+		tc.Port = p
+	case fieldSSHUser:
+		tc.User = val
+	case fieldSSHPath:
+		tc.Path = val
+	case fieldSSHKey:
+		tc.SSHKey = val
+
+	case fieldFTPHost:
+		tc.Host = val
+	case fieldFTPPort:
+		p, err := parsePortInput(val)
+		if err != nil {
+			s.setStatus(err.Error(), true)
+			return
+		}
+		tc.Port = p
+	case fieldFTPUser:
+		tc.User = val
+	case fieldFTPPassword:
+		tc.Password = val
+	case fieldFTPPath:
+		tc.Path = val
+
+	case fieldClient:
 		s.cfgDraft.Client = val
 		if val != "" {
 			s.activeClient = val
 		}
-	case 8:
+	case fieldKeyPath:
 		s.cfgDraft.KeyPath = val
-	case 9:
+	case fieldOpenSSLBin:
 		s.cfgDraft.OpenSSLBin = val
-	case 10:
+	case fieldLDLibraryPath:
 		s.cfgDraft.LDLibraryPath = val
 	}
-	s.cfgDraft.Normalize()
+
+	s.cfgDraft.EnsureTargetSlots()
 	s.cfgDirty = true
-	s.eng.ApplyRuntimeConfig(s.cfgDraft)
+	s.syncDraftToEngine()
 	s.refreshKeyFP()
 	s.refreshSSLSummary()
 }
@@ -1374,13 +1861,14 @@ func (s *tuiState) saveDraftConfig() {
 		s.setStatus("Save config failed: "+err.Error(), true)
 		return
 	}
+	s.cfgDraft.EnsureTargetSlots()
 	s.cfgDirty = false
 	s.activeClient = s.cfgDraft.EffectiveClient()
 	s.restoreTier = s.cfgDraft.EffectiveTier("")
 	s.refreshKeyFP()
 	s.refreshSSLSummary()
 	s.setStatus("Saved configuration to "+s.eng.ConfigPath()+" (mode 0600)", false)
-	if s.cfgDraft.ValidateS3() == nil {
+	if s.eng.ConfigSnapshot().ValidateTargets() == nil {
 		s.triggerRefreshSnapshots(true)
 	}
 }
@@ -1497,8 +1985,77 @@ func trimDisplayWidth(str string, maxWidth int) string {
 	return sb.String()
 }
 
-func padOrTrim(str string, maxWidth int) string {
-	return trimDisplayWidth(str, maxWidth)
+func stripANSI(s string) string {
+	var sb strings.Builder
+	sb.Grow(len(s))
+	for i := 0; i < len(s); {
+		if s[i] == 0x1b && i+1 < len(s) && s[i+1] == '[' {
+			j := i + 2
+			for j < len(s) && (s[j] < 0x40 || s[j] > 0x7e) {
+				j++
+			}
+			if j < len(s) {
+				j++
+			}
+			i = j
+			continue
+		}
+		r, sz := utf8.DecodeRuneInString(s[i:])
+		i += sz
+		if r == utf8.RuneError && sz == 1 {
+			r = '?'
+		} else if r == '\t' {
+			r = ' '
+		} else if r < 0x20 || (r >= 0x7f && r <= 0x9f) {
+			r = '?'
+		}
+		sb.WriteRune(r)
+	}
+	return sb.String()
+}
+
+func slicePlainCols(plain string, startCol, width int) string {
+	if width <= 0 {
+		return ""
+	}
+	var sb strings.Builder
+	col := 0
+	outWidth := 0
+	for _, r := range plain {
+		rw := runeDisplayWidth(r)
+		if rw == 0 {
+			continue
+		}
+		nextCol := col + rw
+		if nextCol <= startCol {
+			col = nextCol
+			continue
+		}
+		if col < startCol && nextCol > startCol {
+			sb.WriteByte(' ')
+			outWidth++
+			col = nextCol
+			if outWidth >= width {
+				break
+			}
+			continue
+		}
+		if outWidth+rw > width {
+			sb.WriteByte(' ')
+			outWidth++
+			break
+		}
+		sb.WriteRune(r)
+		outWidth += rw
+		col = nextCol
+		if outWidth >= width {
+			break
+		}
+	}
+	if outWidth < width {
+		sb.WriteString(strings.Repeat(" ", width-outWidth))
+	}
+	return sb.String()
 }
 
 func clampANSILine(line string, maxCols int) string {
@@ -1546,10 +2103,109 @@ func clampANSILine(line string, maxCols int) string {
 	return sb.String()
 }
 
+// --- ABOUT KERR MODAL OVERLAY ---
+
+func (s *tuiState) buildAboutModal(maxCols int) ([]string, int) {
+	boxWidth := min(68, max(26, maxCols-4))
+	innerWidth := boxWidth - 2
+
+	topBorder := func(title string) string {
+		if innerWidth >= len(title)+4 {
+			rem := innerWidth - len(title)
+			lBar := rem / 2
+			rBar := rem - lBar
+			return CYAN + BOLD + "╔" + strings.Repeat("═", lBar) + WHITE_BG + BOLD + title + RESET + CYAN + BOLD + strings.Repeat("═", rBar) + "╗" + RESET
+		}
+		return CYAN + BOLD + "╔" + strings.Repeat("═", innerWidth) + "╗" + RESET
+	}
+
+	divider := CYAN + BOLD + "╟" + strings.Repeat("─", innerWidth) + "╢" + RESET
+	bottomBorder := CYAN + BOLD + "╚" + strings.Repeat("═", innerWidth) + "╝" + RESET
+	blankRow := CYAN + BOLD + "║" + RESET + strings.Repeat(" ", innerWidth) + CYAN + BOLD + "║" + RESET
+
+	centerRow := func(text, style string) string {
+		trimmed := trimDisplayWidth(text, innerWidth)
+		pad := max(0, innerWidth-displayWidth(trimmed))
+		lPad := pad / 2
+		rPad := pad - lPad
+		return CYAN + BOLD + "║" + RESET + strings.Repeat(" ", lPad) + style + trimmed + RESET + strings.Repeat(" ", rPad) + CYAN + BOLD + "║" + RESET
+	}
+
+	kvRow := func(label, val, valStyle string) string {
+		const prefixCols = 13 // "  " (2) + "%-9s" (9) + ": " (2)
+		if innerWidth <= prefixCols+2 {
+			return centerRow(label+": "+val, valStyle)
+		}
+		vTrim := trimDisplayWidth(val, innerWidth-prefixCols)
+		rPad := max(0, innerWidth-prefixCols-displayWidth(vTrim))
+		return fmt.Sprintf("%s║%s  %s%-9s%s: %s%s%s%s%s║%s",
+			CYAN+BOLD, RESET,
+			BOLD, label, RESET,
+			valStyle, vTrim, RESET,
+			strings.Repeat(" ", rPad),
+			CYAN+BOLD, RESET)
+	}
+
+	box := []string{
+		topBorder(" ABOUT KERR "),
+		blankRow,
+		centerRow(fmt.Sprintf("Kerr v%s (%s)", Version(), PlatformArch()), LIME+BOLD),
+		centerRow("Zero-CGO Incremental Streaming Backup & Recovery", BOLD),
+		centerRow("Named in honour of physicist Roy Kerr", DIM),
+		divider,
+		kvRow("Crypto", "ChaCha20 + PBKDF2-100k + KERR-V2 HMAC-SHA256", RESET),
+		kvRow("SSL", s.sslSummary, LIME),
+		kvRow("Key ID", s.keyFP, RESET),
+		kvRow("Drivers", "OpenBSD ffs │ Linux ext2/3/4, xfs, btrfs", RESET),
+		kvRow("Targets", "s3, local/nfs/cifs, ssh, ftps/ftp (max 2)", CYAN),
+		kvRow("Source", RepoURL, BLUE+BOLD),
+		divider,
+		centerRow("[ ENTER / ESC / SPACE / a : Close ]", YELLOW+BOLD),
+		bottomBorder,
+	}
+	return box, boxWidth
+}
+
+func (s *tuiState) applyAboutOverlay(lines []string, maxCols int) []string {
+	boxLines, boxWidth := s.buildAboutModal(maxCols)
+	targetRows := min(s.rows, max(len(lines), len(boxLines)+2))
+	for len(lines) < targetRows {
+		lines = append(lines, "")
+	}
+	if len(boxLines) > len(lines) {
+		boxLines = boxLines[:len(lines)]
+	}
+
+	topRow := max(0, (len(lines)-len(boxLines))/2)
+	leftCol := max(0, (maxCols-boxWidth)/2)
+	rightCol := leftCol + boxWidth
+	rightWidth := max(0, maxCols-rightCol)
+
+	out := make([]string, len(lines))
+	for rIdx, bg := range lines {
+		plainBg := stripANSI(bg)
+		if rIdx < topRow || rIdx >= topRow+len(boxLines) {
+			trimmedBg := trimDisplayWidth(plainBg, maxCols)
+			if trimmedBg == "" {
+				out[rIdx] = ""
+			} else {
+				out[rIdx] = DIM + trimmedBg + RESET
+			}
+			continue
+		}
+		boxRow := boxLines[rIdx-topRow]
+		leftBg := slicePlainCols(plainBg, 0, leftCol)
+		rightBg := slicePlainCols(plainBg, rightCol, rightWidth)
+		out[rIdx] = DIM + leftBg + RESET + boxRow + DIM + rightBg + RESET
+	}
+	return out
+}
+
 // --- FRAME RENDERING ---
 
 func (s *tuiState) viewportRows() int    { return max(4, s.rows-12) }
 func (s *tuiState) browserTreeRows() int { return max(4, s.rows-13) }
+func (s *tuiState) settingViewRows() int { return max(6, s.rows-9) }
 
 func formatGlacierBadge(state string) string {
 	switch state {
@@ -1574,26 +2230,21 @@ func formatProgressBar(done, total int64, width int) string {
 	return fmt.Sprintf("%s%s%s%s%s %5.1f%%", CYAN, strings.Repeat("█", filled), DIM, strings.Repeat("░", width-filled), RESET, ratio*100.0)
 }
 
-func drawTUIHeader(out *strings.Builder, title string, viewIdx int, cfg *Config, client, sslSum, keyFP string, cols int) {
+func drawTUIHeader(out *strings.Builder, title string, viewIdx int, targetDisp, sslSum, keyFP string, cols int) {
 	maxCols := max(20, cols-1)
-	b := cfg.Bucket
-	if b == "" {
-		b = "(unconfigured)"
-	}
 	leftPlain := fmt.Sprintf("[ ◄ %s (%d/%d) ► ]", title, viewIdx+1, totalViews)
 	sslText := trimDisplayWidth(sslSum, 38)
 	keyText := trimDisplayWidth(keyFP, 16)
 	rightPlainLen := 5 + displayWidth(sslText) + 5 + 5 + displayWidth(keyText)
-	s3Full := fmt.Sprintf("s3://%s/%s/", b, client)
 
-	availS3 := maxCols - displayWidth(leftPlain) - 2 - rightPlainLen
-	if availS3 >= 16 {
-		s3Disp := trimDisplayWidth(s3Full, availS3)
+	availTarget := maxCols - displayWidth(leftPlain) - 2 - rightPlainLen
+	if availTarget >= 16 {
+		tDisp := trimDisplayWidth(targetDisp, availTarget)
 		out.WriteString(fmt.Sprintf("%s%s%s  %s%s%s  │  %s%s%s  │  %sKey:%s %s\n",
-			BOLD, leftPlain, RESET, CYAN, s3Disp, RESET, LIME, sslText, RESET, DIM, RESET, keyText))
+			BOLD, leftPlain, RESET, CYAN, tDisp, RESET, LIME, sslText, RESET, DIM, RESET, keyText))
 	} else {
-		s3Disp := trimDisplayWidth(s3Full, max(12, maxCols-displayWidth(leftPlain)-2))
-		out.WriteString(fmt.Sprintf("%s%s%s  %s%s%s\n", BOLD, leftPlain, RESET, CYAN, s3Disp, RESET))
+		tDisp := trimDisplayWidth(targetDisp, max(12, maxCols-displayWidth(leftPlain)-2))
+		out.WriteString(fmt.Sprintf("%s%s%s  %s%s%s\n", BOLD, leftPlain, RESET, CYAN, tDisp, RESET))
 	}
 	out.WriteString(strings.Repeat("─", maxCols) + "\n")
 }
@@ -1627,10 +2278,10 @@ func (s *tuiState) renderFrame(tty *os.File, force bool) {
 	if s.promptMode != promptNone {
 		if s.promptMode == promptConfirmDelete {
 			raw.WriteString(fmt.Sprintf("%s%s %s %s\n", RED_BG, BOLD, trimDisplayWidth(s.promptTitle, maxCols-2), RESET))
-			raw.WriteString(DIM + "[y: Confirm S3 Delete │ Any other key: Cancel]" + RESET)
+			raw.WriteString(DIM + "[y: Confirm Target Delete │ Any other key: Cancel]" + RESET)
 		} else {
 			disp := s.promptBuf
-			if s.promptMode == promptEditSetting && s.settingSelected == 6 {
+			if s.promptMasked {
 				disp = strings.Repeat("*", len(s.promptBuf))
 			}
 			raw.WriteString(fmt.Sprintf("%s%s:%s %s█\n", YELLOW+BOLD, s.promptTitle, RESET, sanitizeDisplay(disp)))
@@ -1649,10 +2300,10 @@ func (s *tuiState) renderFrame(tty *os.File, force bool) {
 			raw.WriteString("\n")
 		}
 		hints := [4]string{
-			"[ ◄/►: Views │ ▲/▼: Select │ ENTER: Browse Files │ 1-9/0: Mount Snap │ /: Filter │ T: Thaw │ c: Client │ r: Refresh │ D: Del │ q: Quit ]",
-			"[ [ / ]: Older/Newer Dump Date │ SPACE: Mark │ u: Unmark │ m: Overwrite/NewPath │ o: Dest │ x: Restore (X: Chain) │ /: Filter │ p: Preload ]",
-			"[ ◄/►: Views │ ▲/▼: Select Job │ r: Poll S3/Glacier Now │ R: Retry Failed │ d: Remove Record │ q: Quit ]",
-			"[ ◄/►: Views │ ▲/▼: Field │ ENTER: Edit/Toggle │ t: Test S3 & SSL Crypto │ s: Save Config (0600) │ q: Quit ]",
+			"[ ◄/►: Views │ ▲/▼: Select │ ENTER: Browse │ g: Target │ 1-9/0: Mount │ /: Filter │ T: Thaw │ c: Client │ r: Refresh │ D: Del │ a: About │ q: Quit ]",
+			"[ [ / ]: Date │ SPACE: Mark │ u: Unmark │ g: Source │ m: Mode │ o: Dest │ x: Restore (X: Chain) │ /: Filter │ p: Preload │ a: About │ q: Quit ]",
+			"[ ◄/►: Views │ ▲/▼: Select Job │ r: Poll Targets Now │ R: Retry Failed │ d: Remove Record │ a: About │ q: Quit ]",
+			"[ ◄/►: Views │ 1/2: Target Slot │ ▲/▼: Field │ ENTER/SPACE: Edit │ t: Self-Test │ s: Save (0600) │ a: About │ q: Quit ]",
 		}
 		raw.WriteString(DIM + trimDisplayWidth(hints[s.view], maxCols) + RESET)
 	}
@@ -1660,6 +2311,9 @@ func (s *tuiState) renderFrame(tty *os.File, force bool) {
 	lines := strings.Split(raw.String(), "\n")
 	if len(lines) > s.rows {
 		lines = lines[:s.rows]
+	}
+	if s.aboutOpen {
+		lines = s.applyAboutOverlay(lines, maxCols)
 	}
 
 	var clamped strings.Builder
@@ -1693,7 +2347,7 @@ func (s *tuiState) renderFrame(tty *os.File, force bool) {
 
 func (s *tuiState) renderTimeline(out *strings.Builder, cfg *Config, cols int) {
 	maxCols := max(20, cols-1)
-	drawTUIHeader(out, "DUMP TIMELINE", viewTimeline, cfg, s.activeClient, s.sslSummary, s.keyFP, cols)
+	drawTUIHeader(out, "DUMP TIMELINE", viewTimeline, s.headerTargetDisplay(cfg), s.sslSummary, s.keyFP, cols)
 
 	out.WriteString(BOLD + "[ MOUNTS ] " + RESET)
 	allCol := DIM
@@ -1713,12 +2367,12 @@ func (s *tuiState) renderTimeline(out *strings.Builder, cfg *Config, cols int) {
 	}
 	out.WriteString(fmt.Sprintf("│ %sTier: %s%s\n%s\n", DIM, s.restoreTier, RESET, strings.Repeat("─", maxCols)))
 	out.WriteString(fmt.Sprintf("%s  %-19s │ %-14s │ %-4s │ %-10s │ %-10s │ %-7s │ %s%s\n%s\n",
-		BOLD, "DUMP TIMESTAMP", "MOUNT", "LVL", "ARCHIVE", "CATALOG", "GLACIER", "AUTH", RESET, strings.Repeat("─", maxCols)))
+		BOLD, "DUMP TIMESTAMP", "MOUNT", "LVL", "ARCHIVE", "CATALOG", "STATE", "AUTH", RESET, strings.Repeat("─", maxCols)))
 
 	list := s.filteredTimelineSnapshots()
 	maxRows := s.viewportRows()
 	if len(list) == 0 {
-		out.WriteString(DIM + "  No snapshots matching current client/filter." + RESET + strings.Repeat("\n", maxRows+1))
+		out.WriteString(DIM + "  No snapshots matching current target/client/filter." + RESET + strings.Repeat("\n", maxRows+1))
 		return
 	}
 
@@ -1766,7 +2420,7 @@ func (s *tuiState) renderTimeline(out *strings.Builder, cfg *Config, cols int) {
 
 func (s *tuiState) renderBrowser(out *strings.Builder, cfg *Config, cols int) {
 	maxCols := max(20, cols-1)
-	drawTUIHeader(out, "SNAPSHOT BROWSER", viewBrowser, cfg, s.activeClient, s.sslSummary, s.keyFP, cols)
+	drawTUIHeader(out, "SNAPSHOT BROWSER", viewBrowser, s.headerTargetDisplay(cfg), s.sslSummary, s.keyFP, cols)
 	if s.activeSnap == nil {
 		out.WriteString(DIM + "  Select a snapshot on View 1 (DUMP TIMELINE) and press ENTER to browse files." + RESET + strings.Repeat("\n", max(1, s.rows-7)))
 		return
@@ -1779,17 +2433,21 @@ func (s *tuiState) renderBrowser(out *strings.Builder, cfg *Config, cols int) {
 		if d == "" {
 			d = "(prompt on restore)"
 		}
-		modeBadge = LIME + BOLD + "NEW_PATH -> " + trimDisplayWidth(d, 26) + RESET
+		modeBadge = LIME + BOLD + "NEW_PATH -> " + trimDisplayWidth(d, 24) + RESET
+	}
+	srcBadge := "AUTO"
+	if s.restoreSlotPin > 0 {
+		srcBadge = fmt.Sprintf("T%d", s.restoreSlotPin)
 	}
 	markedCnt, markedBytes := 0, int64(0)
 	if s.catalogTree != nil {
 		markedCnt, markedBytes = s.catalogTree.MarkedSummary()
 	}
 
-	out.WriteString(fmt.Sprintf("%sMount:%s %-10s │ %sDate [%d/%d]:%s %s%s (L%d)%s │ %s │ %sTier:%s %s\n",
+	out.WriteString(fmt.Sprintf("%sMount:%s %-10s │ %sDate [%d/%d]:%s %s%s (L%d)%s │ %s │ %sSrc:%s %s │ %sTier:%s %s\n",
 		BOLD, RESET, trimDisplayWidth(snap.Meta.MountGuess, 10), BOLD, s.browserSnapIdx+1, len(s.browserMountSnaps), RESET,
 		CYAN+BOLD, snap.Meta.Timestamp.Format("2006-01-02 15:04:05"), snap.Meta.Level, RESET,
-		formatGlacierBadge(snap.GlacierState), DIM, RESET, s.restoreTier))
+		formatGlacierBadge(snap.GlacierState), DIM, RESET, srcBadge, DIM, RESET, s.restoreTier))
 	out.WriteString(fmt.Sprintf("%sMode :%s %s │ %sMarked:%s %s%d items (%s)%s",
 		BOLD, RESET, modeBadge, BOLD, RESET, LIME+BOLD, markedCnt, FormatBytes(markedBytes), RESET))
 	if s.filterText != "" {
@@ -1801,14 +2459,12 @@ func (s *tuiState) renderBrowser(out *strings.Builder, cfg *Config, cols int) {
 	if s.catalogTree == nil || len(s.visibleNodes) == 0 {
 		msg := "No files match filter."
 		if s.catalogTree == nil {
-			msg = "Loading catalog from S3 STANDARD..."
+			msg = "Loading catalog from target store..."
 		}
 		out.WriteString("  " + DIM + msg + RESET + strings.Repeat("\n", treeRows))
 	} else {
 		s.browserSelected, s.browserScroll = clampViewport(s.browserSelected, s.browserScroll, len(s.visibleNodes), treeRows)
 		end := min(len(s.visibleNodes), s.browserScroll+treeRows)
-		// Exact row column budget:
-		// cursor(1) + sp(1) + markBox(3) + sp(1) + nameWidth + sp(1) + mode(10) + sp(2) + size(10) + sp(2) + mtime(16) = nameWidth + 47 <= cols - 1
 		nameWidth := max(16, maxCols-47)
 
 		rendered := 0
@@ -1931,7 +2587,7 @@ func (s *tuiState) renderBrowser(out *strings.Builder, cfg *Config, cols int) {
 
 func (s *tuiState) renderJobs(out *strings.Builder, cfg *Config, cols int) {
 	maxCols := max(20, cols-1)
-	drawTUIHeader(out, "JOBS & GLACIER MONITOR", viewJobs, cfg, s.activeClient, s.sslSummary, s.keyFP, cols)
+	drawTUIHeader(out, "JOBS & GLACIER MONITOR", viewJobs, s.headerTargetDisplay(cfg), s.sslSummary, s.keyFP, cols)
 	jobs := s.eng.JobsSnapshot()
 	maxRows := s.viewportRows()
 
@@ -1978,79 +2634,76 @@ func (s *tuiState) renderJobs(out *strings.Builder, cfg *Config, cols int) {
 	if sel.Mode == RestoreModeNewPath {
 		dest = sel.TargetDest + " (base mount " + sel.MountPoint + ")"
 	}
+	if sel.SourceURI != "" {
+		dest = sel.SourceURI + " -> " + dest
+	}
 	detail := sel.Message
 	if sel.Error != "" {
 		detail = sel.Error
 	}
 	out.WriteString(strings.Repeat("─", maxCols) + "\n")
-	out.WriteString(fmt.Sprintf("%s[ TARGET ]%s %s │ %sTier:%s %s │ %sUpdated:%s %s\n",
+	out.WriteString(fmt.Sprintf("%s[ ROUTE  ]%s %s │ %sTier:%s %s │ %sUpdated:%s %s\n",
 		BOLD, RESET, trimDisplayWidth(dest, max(12, maxCols-44)), DIM, RESET, sel.Tier, DIM, RESET, sel.UpdatedAt.Format("15:04:05")))
 	out.WriteString(fmt.Sprintf("%s[ DETAIL ]%s %s\n", BOLD, RESET, trimDisplayWidth(detail, max(12, maxCols-12))))
 }
 
 func (s *tuiState) renderSettings(out *strings.Builder, cfg *Config, cols int) {
 	maxCols := max(20, cols-1)
-	drawTUIHeader(out, "S3 & SYSTEM CONFIG", viewSettings, cfg, s.activeClient, s.sslSummary, s.keyFP, cols)
+	drawTUIHeader(out, "TARGETS & SYSTEM CONFIG", viewSettings, s.headerTargetDisplay(cfg), s.sslSummary, s.keyFP, cols)
 	dirty := GREEN + "SAVED" + RESET
 	if s.cfgDirty {
 		dirty = YELLOW + BOLD + "UNSAVED CHANGES (press 's' to save)" + RESET
 	}
-	out.WriteString(fmt.Sprintf("%sPlatform:%s %s  │  %sConfig File:%s %s (0600)  │  %s\n\n",
-		BOLD, RESET, PlatformName, BOLD, RESET, s.eng.ConfigPath(), dirty))
 
-	secMask := "(empty — using AWS profile / IAM / env)"
-	if s.cfgDraft.SecretAccessKey != "" {
-		secMask = strings.Repeat("*", 16) + " (configured)"
+	s.cfgDraft.EnsureTargetSlots()
+	activeCnt := 0
+	for _, t := range s.cfgDraft.Targets {
+		if t.IsEnabled() {
+			activeCnt++
+		}
 	}
-	sslDisp := s.cfgDraft.OpenSSLBin
-	if sslDisp == "" {
-		sslDisp = "(auto-detect: " + s.sslSummary + ")"
-	}
-	ldDisp := s.cfgDraft.LDLibraryPath
-	if ldDisp == "" && DefaultLDLibraryPath != "" {
-		ldDisp = "(auto if present: " + DefaultLDLibraryPath + ")"
-	}
+	out.WriteString(fmt.Sprintf("%sPlatform:%s %s (v%s)  │  %sActive Targets:%s %d/%d  │  %sConfig:%s %s (0600)  │  %s\n\n",
+		BOLD, RESET, PlatformName, Version(), BOLD, RESET, activeCnt, MaxTargets, BOLD, RESET, s.eng.ConfigPath(), dirty))
 
-	rows := [totalSettingRows][2]string{
-		{"S3 Bucket", s.cfgDraft.Bucket},
-		{"AWS Region", s.cfgDraft.Region},
-		{"Custom S3 Endpoint", s.cfgDraft.Endpoint},
-		{"Force S3 Path-Style", fmt.Sprintf("%v", s.cfgDraft.ForcePathStyle)},
-		{"AWS Shared Profile", s.cfgDraft.AWSProfile},
-		{"AWS Access Key ID", s.cfgDraft.AccessKeyID},
-		{"AWS Secret Access Key", secMask},
-		{"Client Identifier", s.cfgDraft.EffectiveClient()},
-		{"Master Keyfile (0400)", s.cfgDraft.EffectiveKeyPath()},
-		{"SSL Binary Override", sslDisp},
-		{"SSL LD_LIBRARY_PATH", ldDisp},
-		{"Default Glacier Tier", s.cfgDraft.EffectiveTier("")},
-		{"[ Test S3 Connectivity & SSL ChaCha20+HMAC Self-Test ]", ""},
-		{"[ Save Configuration to Disk (0600) ]", ""},
-		{"[ Generate / Verify Client 0400 Keyfile ]", ""},
-	}
+	rows := s.buildSettingRows()
+	maxRows := s.settingViewRows()
+	s.settingSelected, s.settingScroll = clampViewport(s.settingSelected, s.settingScroll, len(rows), maxRows)
+	end := min(len(rows), s.settingScroll+maxRows)
+
 	valBudget := max(12, maxCols-31)
-	for i, r := range rows {
-		if i == 12 {
+	linesUsed := 0
+	for i := s.settingScroll; i < end; i++ {
+		r := rows[i]
+		if r.gapAbove && i > s.settingScroll && linesUsed+1 < maxRows {
 			out.WriteString("\n")
+			linesUsed++
+		}
+		if linesUsed >= maxRows {
+			break
 		}
 		prefix, lblStyle := "  ", BOLD
 		if i == s.settingSelected {
 			prefix, lblStyle = YELLOW+">"+RESET+" ", WHITE_BG+BOLD
 		}
-		if i >= 12 {
+		if r.isAction {
 			col := CYAN + BOLD
 			if i == s.settingSelected {
 				col = WHITE_BG + BOLD
 			}
-			out.WriteString(fmt.Sprintf("%s%s%s%s\n", prefix, col, trimDisplayWidth(r[0], maxCols-3), RESET))
+			out.WriteString(fmt.Sprintf("%s%s%s%s\n", prefix, col, trimDisplayWidth(r.label, maxCols-3), RESET))
+			linesUsed++
 			continue
 		}
-		val := r[1]
+		val := r.value
 		if val == "" {
 			val = DIM + "(unset)" + RESET
 		} else {
 			val = trimDisplayWidth(val, valBudget)
 		}
-		out.WriteString(fmt.Sprintf("%s%s%-26s%s : %s\n", prefix, lblStyle, r[0], RESET, val))
+		out.WriteString(fmt.Sprintf("%s%s%-26s%s : %s\n", prefix, lblStyle, r.label, RESET, val))
+		linesUsed++
+	}
+	if linesUsed < maxRows {
+		out.WriteString(strings.Repeat("\n", maxRows-linesUsed))
 	}
 }
