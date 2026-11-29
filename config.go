@@ -1186,6 +1186,14 @@ func ReferenceDumpTime(dumpDatesPath string, mnt *MountInfo, dumpLevel int) (tim
 	return latest, found, nil
 }
 
+// inodeModifiedSince evaluates inclusive >= modification/change bounds matching BSD/Linux dump(8) CHANGEDSINCE.
+func inodeModifiedSince(mtime, ctime, since time.Time) bool {
+	if since.IsZero() {
+		return true
+	}
+	return !mtime.Before(since) || !ctime.Before(since)
+}
+
 // ScanMountChanges walks mnt.MountPoint without crossing filesystem/subvolume/dataset boundaries (-xdev),
 // checking both mtime and ctime against since to match dump(8)/xfsdump(8) incremental semantics.
 func ScanMountChanges(mnt *MountInfo, since time.Time, fullDump bool) (bool, int64, error) {
@@ -1234,7 +1242,7 @@ func ScanMountChanges(mnt *MountInfo, since time.Time, fullDump bool) (bool, int
 
 			mtime := time.Unix(int64(st.Mtim.Sec), int64(st.Mtim.Nsec))
 			ctime := time.Unix(int64(st.Ctim.Sec), int64(st.Ctim.Nsec))
-			entryChanged := fullDump || since.IsZero() || mtime.After(since) || ctime.After(since)
+			entryChanged := fullDump || inodeModifiedSince(mtime, ctime, since)
 			if entryChanged {
 				changed = true
 				if ftype == unix.S_IFREG {

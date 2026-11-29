@@ -817,7 +817,7 @@ func buildSnapshotIncrementalList(snapDir string, since time.Time, dbDir string)
 
 			mtime := time.Unix(int64(st.Mtim.Sec), int64(st.Mtim.Nsec))
 			ctime := time.Unix(int64(st.Ctim.Sec), int64(st.Ctim.Nsec))
-			if since.IsZero() || mtime.After(since) || ctime.After(since) {
+			if inodeModifiedSince(mtime, ctime, since) {
 				if err := writeEntry(relPath); err != nil {
 					return err
 				}
