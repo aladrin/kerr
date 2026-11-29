@@ -28,7 +28,7 @@ const (
 	DefaultOpenSSLBin    = ""
 	DefaultLDLibraryPath = "/opt/kerr/lib"
 
-	xfsDumpMagic       = "xFSdUmP\x00"
+	xfsDumpMagic       = "xFSdump0"
 	btrfsSubvolRootIno = 256
 )
 
@@ -311,6 +311,9 @@ func ValidateDumpMount(mnt *MountInfo) error {
 	}
 	switch {
 	case isExtDumpFS(mnt.FSType):
+		if mnt.SubvolRoot != "" && mnt.SubvolRoot != "/" {
+			return fmt.Errorf("%s mount %s is a directory bind mount (root=%s of %s), not a filesystem root", mnt.FSType, mnt.MountPoint, mnt.SubvolRoot, mnt.Device)
+		}
 		if _, err := resolveSysBin("dump"); err != nil {
 			return fmt.Errorf("ext filesystem %s requires dump(8): %w", mnt.MountPoint, err)
 		}
@@ -320,6 +323,9 @@ func ValidateDumpMount(mnt *MountInfo) error {
 		return nil
 
 	case mnt.FSType == "xfs":
+		if mnt.SubvolRoot != "" && mnt.SubvolRoot != "/" {
+			return fmt.Errorf("xfs mount %s is a directory bind mount (root=%s of %s), not a filesystem root", mnt.MountPoint, mnt.SubvolRoot, mnt.Device)
+		}
 		if _, err := resolveSysBin("xfsdump"); err != nil {
 			return fmt.Errorf("xfs filesystem %s requires xfsdump(8): %w", mnt.MountPoint, err)
 		}
@@ -738,8 +744,9 @@ func sweepStaleZFSSnapshots(cfg *Config, zfsBin, dataset string) {
 
 func buildSnapshotIncrementalList(snapDir string, since time.Time, dbDir string) (string, error) {
 	var rootStat unix.Stat_t
-	// Use Stat (not Lstat) on snapDir root so OpenZFS `.zfs/snapshot/<name>` automounts resolve cleanly.
-	if err := unix.Stat(snapDir, &rootStat); err != nil {
+	// Traverse trailing "/." so OpenZFS `.zfs/snapshot/<name>` automounts cross into the mounted snapshot st_dev.
+	snapRootDot := strings.TrimRight(snapDir, "/") + "/."
+	if err := unix.Stat(snapRootDot, &rootStat); err != nil {
 		return "", fmt.Errorf("stat snapshot root %s: %w", snapDir, err)
 	}
 	snapDevID := uint64(rootStat.Dev)
@@ -1005,7 +1012,8 @@ func BuildDumpPipeline(ctx context.Context, cfg *Config, mnt *MountInfo, meta Ar
 		}
 
 		snapDir := filepath.Join(mnt.MountPoint, ".zfs", "snapshot", snapShort)
-		if st, sErr := os.Stat(snapDir); sErr != nil || !st.IsDir() {
+		snapRootDot := strings.TrimRight(snapDir, "/") + "/."
+		if st, sErr := os.Stat(snapRootDot); sErr != nil || !st.IsDir() {
 			_ = destroyZFSSnapshot(zfsBin, snapFull)
 			if sErr != nil {
 				return nil, fmt.Errorf("access zfs snapshot %s at %s (ensure ZFS .zfs automount is available): %w", snapFull, snapDir, sErr)
@@ -1223,7 +1231,7 @@ func isTarStream(magicHeader []byte) bool {
 	return false
 }
 
-// BuildRestoreCmd auto-detects XFS (`xFSdUmP\0`), btrfs/zfs POSIX `tar` (`ustar`), or BSD/ext2-4 `dump` streams
+// BuildRestoreCmd auto-detects XFS (`xFSdump0`), btrfs/zfs POSIX `tar` (`ustar`), or BSD/ext2-4 `dump` streams
 // from the decompressed header and constructs the non-interactive extraction command targeting stageDir.
 func BuildRestoreCmd(ctx context.Context, magicHeader []byte, stageDir string, mountPoint string, markedPaths []string, fullSnapshot bool) (*exec.Cmd, error) {
 	isXFS := len(magicHeader) >= len(xfsDumpMagic) && string(magicHeader[:len(xfsDumpMagic)]) == xfsDumpMagic
@@ -1303,7 +1311,7 @@ func BuildRestoreCmd(ctx context.Context, magicHeader []byte, stageDir string, m
 		for _, p := range markedPaths {
 			cleanRel := strings.Trim(strings.TrimPrefix(p, "./"), "/")
 			if cleanRel != "" {
-				args = append(args, escapeRestoreGlob(cleanRel))
+				args = append(args, "./"+cleanRel)
 			}
 		}
 	}
