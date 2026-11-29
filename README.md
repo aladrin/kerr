@@ -85,7 +85,7 @@ doas pkg_add go git
 `build.sh` embeds the semantic version from `VERSION`, automatically configures `core.hooksPath = .githooks` (so `.githooks/pre-commit` auto-increments the patch version on every commit unless `VERSION` was manually bumped), and compiles a static `CGO_ENABLED=0` binary:
 
 ```sh
-git clone [https://github.com/aladrin/kerr.git](https://github.com/aladrin/kerr.git)
+git clone https://github.com/aladrin/kerr.git
 cd kerr
 sh ./build.sh
 ./kerr --version
