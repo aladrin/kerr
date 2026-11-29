@@ -1098,6 +1098,30 @@ func resolveCommonTargetBaseline(
 	}
 }
 
+// alignDumpSecondBoundary advances past the next whole-second wall-clock tick (+20ms Linux coarse-clock guard)
+// before taking a snapshot or launching dump(8), ensuring pre-existing sub-second mtimes are strictly < dumpStartTime
+// while post-snapshot writes in the new second are >= dumpStartTime.
+func alignDumpSecondBoundary(ctx context.Context) (time.Time, error) {
+	now := time.Now()
+	nextSecUnix := now.Unix() + 1
+	dumpStart := time.Unix(nextSecUnix, 0).In(now.Location())
+	wakeAt := time.Unix(nextSecUnix, 20*int64(time.Millisecond))
+
+	for {
+		rem := time.Until(wakeAt)
+		if rem <= 0 {
+			return dumpStart, nil
+		}
+		timer := time.NewTimer(rem)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return time.Time{}, ctx.Err()
+		case <-timer.C:
+		}
+	}
+}
+
 // RunDump executes a full or incremental filesystem dump, resolves a shared baseline across all configured targets,
 // compresses via zstd, encrypts via ChaCha20+PBKDF2, signs with domain-bound HMAC-SHA256, and streams concurrently
 // to 1 or 2 targets (S3, Local/NFS/CIFS, SSH, FTPS/FTP).
@@ -1175,6 +1199,11 @@ func (e *Engine) RunDump(ctx context.Context, mountPoint string, level int, onPr
 		return nil, false, nil
 	}
 
+	dumpStartTime, err := alignDumpSecondBoundary(ctx)
+	if err != nil {
+		return nil, false, err
+	}
+
 	dumpDatesPath := cfg.EffectiveDumpDatesPath()
 	origDumpDates, origDumpDatesErr := os.ReadFile(dumpDatesPath)
 	restoreOrigDumpDates := func() {
@@ -1189,7 +1218,6 @@ func (e *Engine) RunDump(ctx context.Context, mountPoint string, level int, onPr
 		Logf(cfg, "warning: local baseline reconcile (%s) failed: %v", dumpDatesPath, rErr)
 	}
 
-	dumpStartTime := time.Now()
 	meta := FormatArchiveBase(dumpStartTime, client, mnt.MountPoint, effectiveLevel)
 
 	runCtx, cancel := context.WithCancel(ctx)
@@ -1230,7 +1258,11 @@ func (e *Engine) RunDump(ctx context.Context, mountPoint string, level int, onPr
 		return nil, true, fmt.Errorf("attach dump stdout: %w", err)
 	}
 
-	catPipeR, catPipeW := io.Pipe()
+	catPipeR, catPipeW, err := os.Pipe()
+	if err != nil {
+		restoreOrigDumpDates()
+		return nil, true, fmt.Errorf("create TOC pipe: %w", err)
+	}
 	pipe.TocCmd.Stdin = catPipeR
 	var tocStderr bytes.Buffer
 	pipe.TocCmd.Stderr = &tocStderr
@@ -1257,6 +1289,7 @@ func (e *Engine) RunDump(ctx context.Context, mountPoint string, level int, onPr
 	if err := pipe.DumpCmd.Start(); err != nil {
 		_ = catPipeR.Close()
 		_ = catPipeW.Close()
+		_ = encPlainR.Close()
 		_ = encPlainW.Close()
 		restoreOrigDumpDates()
 		return nil, true, fmt.Errorf("start %s (%s): %w", pipe.DriverName, pipe.DumpCmd.Path, err)
@@ -1264,6 +1297,7 @@ func (e *Engine) RunDump(ctx context.Context, mountPoint string, level int, onPr
 	if err := pipe.TocCmd.Start(); err != nil {
 		_ = catPipeR.Close()
 		_ = catPipeW.Close()
+		_ = encPlainR.Close()
 		_ = encPlainW.Close()
 		if pipe.DumpCmd.Process != nil {
 			_ = pipe.DumpCmd.Process.Kill()
@@ -1272,9 +1306,13 @@ func (e *Engine) RunDump(ctx context.Context, mountPoint string, level int, onPr
 		restoreOrigDumpDates()
 		return nil, true, fmt.Errorf("start TOC reader (%s): %w", pipe.TocCmd.Path, err)
 	}
+	// Hand sole ownership of the read descriptor to TocCmd; os/exec spawns zero stdin-copier goroutine.
+	_ = catPipeR.Close()
 
 	var catalogCount atomic.Int64
 	var rawDumpBytes atomic.Int64
+	var uploadFailed atomic.Bool
+	var upstreamFailed atomic.Bool
 
 	type catResult struct {
 		entries []CatalogEntry
@@ -1283,7 +1321,7 @@ func (e *Engine) RunDump(ctx context.Context, mountPoint string, level int, onPr
 	catCh := make(chan catResult, 1)
 	go func() {
 		entries, parseErr := pipe.ParseTOC(tocStdout, catalogRoot, &catalogCount)
-		_ = catPipeR.Close()
+		_, _ = io.Copy(io.Discard, tocStdout)
 		waitErr := pipe.TocCmd.Wait()
 		if parseErr == nil && waitErr != nil {
 			parseErr = fmt.Errorf("TOC reader (%s) failed: %w (%s)",
@@ -1292,12 +1330,30 @@ func (e *Engine) RunDump(ctx context.Context, mountPoint string, level int, onPr
 		catCh <- catResult{entries: entries, err: parseErr}
 	}()
 
+	var (
+		cachedCatRes catResult
+		waitCatOnce  sync.Once
+	)
+	waitCat := func() catResult {
+		waitCatOnce.Do(func() {
+			cachedCatRes = <-catCh
+		})
+		return cachedCatRes
+	}
+
+	markUpstreamFailure := func(err error) {
+		if !uploadFailed.Load() {
+			upstreamFailed.Store(true)
+		}
+		_ = encPlainW.CloseWithError(err)
+	}
+
 	pumpErrCh := make(chan error, 1)
 	go func() {
 		zw, zErr := zstd.NewWriter(encPlainW, zstd.WithWindowSize(8<<20), zstd.WithEncoderLevel(zstd.SpeedDefault))
 		if zErr != nil {
 			_ = catPipeW.Close()
-			_ = encPlainW.CloseWithError(zErr)
+			markUpstreamFailure(zErr)
 			if pipe.DumpCmd.Process != nil {
 				_ = pipe.DumpCmd.Process.Kill()
 			}
@@ -1340,7 +1396,7 @@ func (e *Engine) RunDump(ctx context.Context, mountPoint string, level int, onPr
 		}
 		if pumpErr != nil {
 			_ = zw.Close()
-			_ = encPlainW.CloseWithError(pumpErr)
+			markUpstreamFailure(pumpErr)
 			if pipe.DumpCmd.Process != nil {
 				_ = pipe.DumpCmd.Process.Kill()
 			}
@@ -1350,15 +1406,21 @@ func (e *Engine) RunDump(ctx context.Context, mountPoint string, level int, onPr
 		}
 
 		if closeErr := zw.Close(); closeErr != nil {
-			_ = encPlainW.CloseWithError(closeErr)
+			fErr := fmt.Errorf("finalize zstd stream: %w", closeErr)
+			markUpstreamFailure(fErr)
 			_ = pipe.DumpCmd.Wait()
-			pumpErrCh <- fmt.Errorf("finalize zstd stream: %w", closeErr)
+			pumpErrCh <- fErr
 			return
 		}
 		if dumpWaitErr := pipe.DumpCmd.Wait(); dumpWaitErr != nil {
 			wErr := fmt.Errorf("%s failed: %w (%s)", pipe.DriverName, dumpWaitErr, strings.TrimSpace(dumpStderr.String()))
-			_ = encPlainW.CloseWithError(wErr)
+			markUpstreamFailure(wErr)
 			pumpErrCh <- wErr
+			return
+		}
+		if cr := waitCat(); cr.err != nil {
+			markUpstreamFailure(cr.err)
+			pumpErrCh <- cr.err
 			return
 		}
 		_ = encPlainW.Close()
@@ -1411,23 +1473,30 @@ func (e *Engine) RunDump(ctx context.Context, mountPoint string, level int, onPr
 	progWG.Wait()
 
 	if uploadErr != nil {
+		uploadFailed.Store(true)
 		cancel()
+		_ = encPlainR.CloseWithError(uploadErr)
 		_ = encStream.Close()
-		<-pumpErrCh
-		<-catCh
+		pumpErr := <-pumpErrCh
+		_ = waitCat()
+		cleanupPipe()
 		restoreOrigDumpDates()
+		if upstreamFailed.Load() && pumpErr != nil {
+			return nil, true, pumpErr
+		}
 		return nil, true, uploadErr
 	}
 
 	if pumpErr := <-pumpErrCh; pumpErr != nil {
 		cancel()
-		<-catCh
+		_ = waitCat()
+		cleanupPipe()
 		rollbackRemoteBundle()
 		restoreOrigDumpDates()
 		return nil, true, pumpErr
 	}
 
-	catRes := <-catCh
+	catRes := waitCat()
 	cleanupPipe()
 	if catRes.err != nil {
 		rollbackRemoteBundle()
@@ -2321,7 +2390,16 @@ func (e *Engine) stepJob(ctx context.Context, id string, onProgress func(Restore
 		return err
 	}
 
-	resStdinR, resStdinW := io.Pipe()
+	resStdinR, resStdinW, err := os.Pipe()
+	if err != nil {
+		snap = e.updateJob(id, true, func(j *RestoreJob) {
+			j.Status = JobFailed
+			j.Error = err.Error()
+			j.Message = "Failed to create restore stdin pipe"
+		})
+		notify(snap)
+		return err
+	}
 	restoreCmd.Stdin = resStdinR
 	var restoreStderr bytes.Buffer
 	restoreCmd.Stderr = &restoreStderr
@@ -2337,6 +2415,7 @@ func (e *Engine) stepJob(ctx context.Context, id string, onProgress func(Restore
 		notify(snap)
 		return err
 	}
+	_ = resStdinR.Close()
 
 	copyErrCh := make(chan error, 1)
 	go func() {
@@ -2374,7 +2453,6 @@ func (e *Engine) stepJob(ctx context.Context, id string, onProgress func(Restore
 	}()
 
 	restoreWaitErr := restoreCmd.Wait()
-	_ = resStdinR.Close()
 	copyErr := <-copyErrCh
 
 	if restoreWaitErr != nil && !IsBenignRestoreExit(restoreCmd, restoreWaitErr, restoreStderr.String(), jobSnap.MarkedPaths, jobSnap.FullSnapshot) {
