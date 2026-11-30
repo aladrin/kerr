@@ -2151,7 +2151,6 @@ func (s *tuiState) buildAboutModal(maxCols int) ([]string, int) {
 		blankRow,
 		centerRow(fmt.Sprintf("Kerr v%s (%s)", Version(), PlatformArch()), LIME+BOLD),
 		centerRow("Zero-CGO Incremental Streaming Backup & Recovery", BOLD),
-		centerRow("Named in honour of physicist Roy Kerr", DIM),
 		divider,
 		kvRow("Crypto", "ChaCha20 + PBKDF2-100k + KERR-V2 HMAC-SHA256", RESET),
 		kvRow("SSL", s.sslSummary, LIME),
