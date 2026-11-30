@@ -89,7 +89,7 @@ func NewS3TargetStore(ctx context.Context, slot int, t TargetConfig) (*S3Store, 
 	}, nil
 }
 
-func (s *S3Store) Slot() int     { return s.slot }
+func (s *S3Store) Slot() int      { return s.slot }
 func (s *S3Store) Driver() string { return TargetTypeS3 }
 func (s *S3Store) Priority() int  { return 4 }
 
