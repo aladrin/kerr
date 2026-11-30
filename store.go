@@ -442,7 +442,7 @@ func NewLocalStore(slot int, t TargetConfig) (*LocalStore, error) {
 	}, nil
 }
 
-func (l *LocalStore) Slot() int     { return l.slot }
+func (l *LocalStore) Slot() int      { return l.slot }
 func (l *LocalStore) Driver() string { return TargetTypeLocal }
 func (l *LocalStore) Priority() int  { return 1 }
 
@@ -861,7 +861,7 @@ func NewSSHStore(slot int, t TargetConfig) (*SSHStore, error) {
 	}, nil
 }
 
-func (s *SSHStore) Slot() int     { return s.slot }
+func (s *SSHStore) Slot() int      { return s.slot }
 func (s *SSHStore) Driver() string { return TargetTypeSSH }
 func (s *SSHStore) Priority() int  { return 2 }
 
