@@ -1,7 +1,7 @@
 ![kerr](screenshot.png)
 # Kerr (OpenBSD & Linux)
 
-**Kerr** is a single-binary, zero-CGO command-line utility and interactive terminal/ncurses UI designed for incremental backups and selective restores on **OpenBSD** and **Linux** systems. Named in honour of physicist Roy Kerr, it compresses, encrypts, and authenticates native OS filesystem dumps in a single pass—streaming simultaneously to **up to 2 targets** across Amazon S3 `DEEP_ARCHIVE`, local disks / OS-mounted NFS & CIFS shares, remote SSH hosts, and Explicit FTPS servers.
+**Kerr** is a single-binary, zero-CGO command-line utility and interactive terminal/ncurses UI designed for incremental backups and selective restores on **OpenBSD** and **Linux** systems. It compresses, encrypts, and authenticates native OS filesystem dumps in a single pass—streaming simultaneously to **up to 2 targets** across Amazon S3 `DEEP_ARCHIVE`, local disks / OS-mounted NFS & CIFS shares, remote SSH hosts, and Explicit FTPS servers.
 
 ### Key Architecture & Features
 
@@ -73,7 +73,8 @@ sudo apk add openssl openssh-client dump xfsdump btrfs-progs tar
 ## 2. Building from Source & Automatic Versioning
 
 ### Build Requirements
-- **Go 1.22 or newer**
+- **Go 1.25 or newer** (or Go 1.22+ with `GOTOOLCHAIN=auto`)
+- **POSIX `make`** (OpenBSD base `/usr/bin/make` or GNU `make`)
 - **Git**
 
 ```sh
@@ -82,14 +83,17 @@ doas pkg_add go git
 
 ### Native Build (OpenBSD or Linux)
 
-`build.sh` embeds the semantic version from `VERSION`, automatically configures `core.hooksPath = .githooks` (so `.githooks/pre-commit` auto-increments the patch version on every commit unless `VERSION` was manually bumped), and compiles a static `CGO_ENABLED=0` binary:
+The committed POSIX `Makefile` embeds the semantic version from `VERSION` via `//go:embed`, configures `core.hooksPath = .githooks` when building inside a Git checkout (so `.githooks/pre-commit` auto-increments the patch version on every commit unless `VERSION` was manually bumped), and compiles a reproducible static `CGO_ENABLED=0` binary without mutating `go.mod` or `go.sum`:
 
 ```sh
 git clone https://github.com/aladrin/kerr.git
 cd kerr
-sh ./build.sh
+make check
+make
 ./kerr --version
 ```
+
+Use `make tidy` explicitly when updating Go module dependencies.
 
 ### Cross-Compilation Matrix
 
@@ -97,13 +101,13 @@ Because Kerr uses `CGO_ENABLED=0`, pure-Go `zstd` and FTPS, and `golang.org/x/sy
 
 ```sh
 # Build for OpenBSD (amd64, arm64, mips64)
-GOOS=openbsd GOARCH=amd64  sh ./build.sh
-GOOS=openbsd GOARCH=arm64  sh ./build.sh
-GOOS=openbsd GOARCH=mips64 sh ./build.sh
+make GOOS=openbsd GOARCH=amd64
+make GOOS=openbsd GOARCH=arm64
+make GOOS=openbsd GOARCH=mips64
 
 # Build for Linux (amd64, arm64)
-GOOS=linux GOARCH=amd64 sh ./build.sh
-GOOS=linux GOARCH=arm64 sh ./build.sh
+make GOOS=linux GOARCH=amd64
+make GOOS=linux GOARCH=arm64
 ```
 
 ---
@@ -113,16 +117,20 @@ GOOS=linux GOARCH=arm64 sh ./build.sh
 ### OpenBSD Installation
 
 ```sh
-doas install -o root -g wheel -m 0755 kerr /usr/local/sbin/kerr
+make
+doas make install
 doas install -d -o root -g wheel -m 0700 /etc/kerr.d /var/db/kerr /var/db/kerr/jobs
 ```
 
 ### Linux Installation
 
 ```sh
-sudo install -o root -g root -m 0755 kerr /usr/local/sbin/kerr
+make
+sudo make install
 sudo install -d -o root -g root -m 0700 /etc/kerr.d /var/db/kerr /var/db/kerr/jobs
 ```
+
+Package maintainers can override `PREFIX` (default `/usr/local`), `SBINDIR` (default `$(PREFIX)/sbin`), and `DESTDIR` (for example, `make DESTDIR=/tmp/pkg PREFIX=/usr install`).
 
 ### Filesystem Paths Used by Kerr
 
@@ -192,6 +200,7 @@ For an incremental archive to restore cleanly on any target independently, every
       "Effect": "Allow",
       "Action": [
         "s3:ListBucket",
+        "s3:ListBucketMultipartUploads",
         "s3:GetBucketLocation"
       ],
       "Resource": "arn:aws:s3:::YOUR-BUCKET-NAME"
@@ -214,14 +223,14 @@ For an incremental archive to restore cleanly on any target independently, every
 ```
 
 2. **`local` (Local Disk, USB, or OS-Mounted NFS / CIFS):**
-- Writes atomically via same-directory `.tmp` + `fsync` + `rename(2)` under `<path>/<client>/`.
+  - Writes atomically via same-directory `.tmp` + `fsync` + `rename(2)` under `<path>/<client>/`.
   - Set `"require_mount": true` when pointing `<path>` at an **NFS**, **CIFS/SMB**, or removable disk mountpoint so Kerr verifies `/proc/self/mountinfo` (Linux) or `/sbin/mount -v` (OpenBSD) and aborts immediately if the share is unmounted instead of filling `/`.
 
 3. **`ssh` (Remote SSH Host):**
-- Streams over system `/usr/bin/ssh` (`-o BatchMode=yes`, optional `user`, `port`, and `ssh_key`) into a `0600` `.tmp` file on the remote POSIX host, verifies exact byte count, and commits atomically via `mv -f`.
+  - Streams over system `/usr/bin/ssh` (`-o BatchMode=yes`, optional `user`, `port`, and `ssh_key`) into a `0600` `.tmp` file on the remote POSIX host, verifies exact byte count, and commits atomically via `mv -f`.
 
 4. **`ftps` / `ftp` (Pure-Go Explicit FTPS Default):**
-- Connects via Explicit FTPS (`AUTH TLS` + `PBSZ 0` + `PROT P` with TLS 1.2+ session reuse across control and passive `EPSV`/`PASV` data channels), streams `STOR` to a `.tmp` file, verifies `SIZE`, and commits via `RNFR`/`RNTO`.
+  - Connects via Explicit FTPS (`AUTH TLS` + `PBSZ 0` + `PROT P` with TLS 1.2+ session reuse across control and passive `EPSV`/`PASV` data channels), streams `STOR` to a `.tmp` file, verifies `SIZE`, and commits via `RNFR`/`RNTO`.
   - `"tls"` defaults to **`true`** (`ftps`); set `"tls": false` (`ftp`) only if unencrypted FTP transport on an isolated LAN is explicitly desired.
 
 ---
