@@ -8,6 +8,7 @@
 - **Security First:** Applies end-to-end encryption using pure-Go `zstd`, `ChaCha20` (via `PBKDF2-HMAC-SHA256` with 100,000 iterations), and domain-bound `HMAC-SHA256` authentication records (`KERR-V2`). Everything is encrypted and authenticated before leaving the host.
 - **Simultaneous Dual-Target Fan-Out (Max 2 Targets):** Compresses and encrypts the dump stream **once**, fanning ciphertext out concurrently across up to **2 configured targets** (`s3`, `local` / NFS / CIFS, `ssh`, `ftps`/`ftp`) with strict atomic rollback so partial uploads never commit.
 - **Self-Healing Multi-Target Baseline Sync:** Before any incremental dump runs, Kerr audits snapshot chains across all configured targets and silently aligns on the newest shared incremental, falls back to the newest shared `L0` full, or promotes the run to a fresh `L0` full—so adding a second target mid-month converges automatically with zero manual intervention.
+- **Automatic Stale Multipart & Temp-File Sweeping:** `kerr -J` automatically runs a lock-guarded once-daily sweep that aborts stranded S3 multipart uploads and removes orphaned `.tmp.kerr.*` files older than 24 hours under `<client>/`, while `kerr -S`, `kerr -q MULTIPART`, and `kerr -P` expose full bucket-wide and on-demand visibility and cleanup.
 - **Fast Restores + Deep Cloud Archival:** Pair a fast on-site/LAN target (`local`, NFS/CIFS, `ssh`, or `ftps`) with off-site S3 Glacier `DEEP_ARCHIVE`. Restores automatically pull from the fastest `READY` target with zero thaw wait while keeping encrypted off-site disaster copies in Glacier.
 - **Native Tool Integration:** Relies on time-tested OS native dump and snapshot drivers rather than reinventing filesystem traversal:
   - **OpenBSD:** Backs up `ffs` partitions via base `/sbin/dump` and `/sbin/restore`.
@@ -141,7 +142,8 @@ Package maintainers can override `PREFIX` (default `/usr/local`), `SBINDIR` (def
 | `/etc/kerr.d/{client}.key` | `0400` | 128-hex-char master keyfile (256-bit encryption secret + 256-bit MAC key) |
 | `/var/db/kerr/{client}/` | `0700` | Local `zstd` cache of HMAC-verified snapshot catalogs |
 | `/var/db/kerr/jobs/` | `0700` | Persistent JSON state for queued and thawing restore jobs |
-| `/var/run/kerr.lock` | `0600` | Kernel `flock(2)` lockfile preventing concurrent local dump/restore runs |
+| `/var/db/kerr/.gc_last` | `0600` | Timestamp stampfile throttling automatic `-J` orphan sweeps to once per 24h |
+| `/var/run/kerr.lock` | `0600` | Kernel `flock(2)` lockfile preventing concurrent local dump/restore/prune runs |
 | `/var/log/kerr` | `0600` | Operational and cryptographic verification audit log |
 | `/etc/dumpdates` | `0664` | OpenBSD `dump(8)` incremental level timestamps |
 | `/var/lib/dumpdates` | `0664` | Linux `dump(8)`, `xfsdump(8)`, `btrfs`, & `zfs` incremental level timestamps |
@@ -189,6 +191,7 @@ For an incremental archive to restore cleanly on any target independently, every
 
 1. **`s3` (Amazon S3 `DEEP_ARCHIVE` + `STANDARD`):**
   - Streams `.zst.dat` archives directly to S3 Glacier `DEEP_ARCHIVE` and stores `.hmac` + `_list.zst.dat` catalogs in S3 `STANDARD`.
+  - Automatically aborts failed multipart streams in-process and sweeps crash-orphaned multipart uploads older than 24 hours under `<client>/` during daily `kerr -J` maintenance (with bucket-wide stale-upload warnings in `kerr -S`). For shared buckets that may also hold retired host prefixes, an optional 7-day `AbortIncompleteMultipartUpload` S3 Bucket Lifecycle rule provides an additional account-level backstop.
   - Attach the following least-privilege IAM policy to the backup user or instance role (replace `YOUR-BUCKET-NAME`):
 
 ```json
@@ -319,7 +322,7 @@ sudo /usr/local/sbin/kerr -S   # or: doas /usr/local/sbin/kerr -S
 Example output with dual targets (`SSH` + `S3`):
 
 ```text
-version    : 0.2.0 (linux/amd64)
+version    : 0.2.10 (linux/amd64)
 platform   : Linux (dumpdates=/var/lib/dumpdates)
 crypto     : PASS — OpenSSL 3.5.9 29 Sep 2026 (/usr/bin/openssl, -chacha20 + PBKDF2-100k + HMAC-SHA256)
 keyfile    : /etc/kerr.d/myhost.key [verified, id=4d91bc07a213]
@@ -332,6 +335,7 @@ zfs        : READY — /usr/sbin/zfs
 gnu tar    : READY — /usr/bin/tar (GNU tar)
 target 1   : PASS — ssh://backup@nas.example.lan/srv/backups/kerr/myhost/ (SSH reachable)
 target 2   : PASS — s3://your-kerr-backup-bucket/myhost/ (S3 reachable)
+multipart  : PASS — 0 incomplete multipart uploads in s3://your-kerr-backup-bucket/
 ```
 
 **CRITICAL — OFFLINE KEY BACKUP:** Copy `/etc/kerr.d/{client}.key` to secure offline storage (such as an encrypted vault or hardware token). Without this 128-character hex keyfile, archives cannot be decrypted or authenticated.
@@ -368,7 +372,7 @@ Add tiered backup schedules and periodic restore job polling to `root`'s crontab
 10 4  *  * 1-6  /usr/local/sbin/kerr -m /var -d 2
 20 4  *  * 1-6  /usr/local/sbin/kerr -m /srv/data -d 2
 
-# Poll queued/thawing restore jobs every 30 minutes
+# Poll queued/thawing restore jobs every 30 minutes (+ automatic once-daily stale orphan sweep)
 */30 * * * *    /usr/local/sbin/kerr -J
 ```
 
@@ -414,6 +418,14 @@ kerr -m / -d 0
 # Query objects across all configured targets (or restrict to Target Slot 2 with -g 2)
 kerr -q ALL
 kerr -g 2 -q DEEP_ARCHIVE
+
+# Inspect incomplete S3 multipart uploads & stranded temp files (for local client or ALL prefixes)
+kerr -q MULTIPART
+kerr -c ALL -q MULTIPART
+
+# Abort/remove stale incomplete uploads & temp files older than 1h (when local kerr.lock is idle)
+kerr -P
+kerr -c ALL -P
 
 # Restore a full archive (auto-selects fastest READY target, or pin Target Slot 2 with -g 2)
 kerr -m /srv/xfsdata -r 2026-11-14_02:30:00_myhost_srv_xfsdata_0.zst.dat -o /srv/xfsdata/restore_test

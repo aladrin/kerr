@@ -53,6 +53,16 @@ type ObjectStatus struct {
 	RestoreExpiry time.Time `json:"restore_expiry,omitempty"`
 }
 
+// IncompleteUpload represents an uncompleted S3 multipart upload or stranded temporary file on a target store.
+type IncompleteUpload struct {
+	Key          string    `json:"key"`
+	UploadID     string    `json:"upload_id,omitempty"`
+	StorageClass string    `json:"storage_class"`
+	Initiated    time.Time `json:"initiated"`
+	Parts        int       `json:"parts,omitempty"`
+	Size         int64     `json:"size"`
+}
+
 // SnapshotRecord groups a backup archive, its file catalog, and both HMAC records on a target store.
 type SnapshotRecord struct {
 	Meta          ArchiveMeta `json:"meta"`
@@ -98,6 +108,26 @@ type TargetStore interface {
 	ListClients(ctx context.Context) ([]string, error)
 	ListObjects(ctx context.Context, client string, storageClassFilter string) ([]ObjectStatus, error)
 	ListSnapshots(ctx context.Context, client string, knownMounts []MountInfo, probeRestore bool) ([]SnapshotRecord, error)
+	ListIncompleteUploads(ctx context.Context, client string) ([]IncompleteUpload, error)
+	PruneIncompleteUploads(ctx context.Context, client string, minAge time.Duration) ([]IncompleteUpload, error)
+}
+
+func isKerrOrphanTempName(name string) bool {
+	return strings.HasPrefix(name, ".tmp.kerr.") ||
+		strings.HasPrefix(name, ".kerr_probe_") ||
+		strings.HasPrefix(name, ".kerr_probe.")
+}
+
+func sortIncompleteUploads(items []IncompleteUpload) {
+	sort.Slice(items, func(i, j int) bool {
+		if !items[i].Initiated.Equal(items[j].Initiated) {
+			return items[i].Initiated.Before(items[j].Initiated)
+		}
+		if items[i].Key != items[j].Key {
+			return items[i].Key < items[j].Key
+		}
+		return items[i].UploadID < items[j].UploadID
+	})
 }
 
 // ResolveClientKey ensures nameOrKey is scoped under "<client>/" without duplicating prefixes.
@@ -429,6 +459,8 @@ type LocalStore struct {
 	basePath     string
 	requireMount bool
 }
+
+var _ TargetStore = (*LocalStore)(nil)
 
 func NewLocalStore(slot int, t TargetConfig) (*LocalStore, error) {
 	clean := filepath.Clean(strings.TrimSpace(t.Path))
@@ -786,6 +818,101 @@ func (l *LocalStore) ListSnapshots(ctx context.Context, client string, knownMoun
 	return BuildSnapshotRecords(l.slot, l.DisplayURI(client), client, objs, knownMounts), nil
 }
 
+func (l *LocalStore) scanClientIncomplete(cleanClient string) ([]IncompleteUpload, error) {
+	dir := filepath.Join(l.basePath, cleanClient)
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("readdir %s: %w", dir, err)
+	}
+	var out []IncompleteUpload
+	for _, de := range entries {
+		name := de.Name()
+		if de.IsDir() || !isKerrOrphanTempName(name) {
+			continue
+		}
+		info, iErr := de.Info()
+		if iErr != nil || !info.Mode().IsRegular() {
+			continue
+		}
+		out = append(out, IncompleteUpload{
+			Key:          cleanClient + "/" + name,
+			UploadID:     "local-temp",
+			StorageClass: "LOCAL_TMP",
+			Initiated:    info.ModTime().Local(),
+			Parts:        1,
+			Size:         info.Size(),
+		})
+	}
+	return out, nil
+}
+
+func (l *LocalStore) ListIncompleteUploads(ctx context.Context, client string) ([]IncompleteUpload, error) {
+	if err := l.checkReady(); err != nil {
+		return nil, err
+	}
+	cleanClient := strings.Trim(strings.TrimSpace(client), "/")
+	var clients []string
+	if cleanClient == "" {
+		var err error
+		clients, err = l.ListClients(ctx)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		if strings.ContainsAny(cleanClient, "/\\\x00") || cleanClient == "." || cleanClient == ".." {
+			return nil, fmt.Errorf("invalid client identifier %q", client)
+		}
+		clients = []string{cleanClient}
+	}
+
+	var results []IncompleteUpload
+	for _, c := range clients {
+		items, err := l.scanClientIncomplete(c)
+		if err != nil {
+			return nil, err
+		}
+		results = append(results, items...)
+	}
+	sortIncompleteUploads(results)
+	return results, nil
+}
+
+func (l *LocalStore) PruneIncompleteUploads(ctx context.Context, client string, minAge time.Duration) ([]IncompleteUpload, error) {
+	uploads, err := l.ListIncompleteUploads(ctx, client)
+	if err != nil {
+		return nil, err
+	}
+	now := time.Now()
+	var reaped []IncompleteUpload
+	var firstErr error
+	for _, u := range uploads {
+		if minAge > 0 && (u.Initiated.IsZero() || now.Sub(u.Initiated) < minAge) {
+			continue
+		}
+		fullPath, rErr := l.resolveObjectPath(u.Key)
+		if rErr != nil {
+			if firstErr == nil {
+				firstErr = rErr
+			}
+			continue
+		}
+		if !isKerrOrphanTempName(filepath.Base(fullPath)) {
+			continue
+		}
+		if rmErr := os.Remove(fullPath); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+			if firstErr == nil {
+				firstErr = fmt.Errorf("remove orphaned temp file %s: %w", fullPath, rmErr)
+			}
+			continue
+		}
+		reaped = append(reaped, u)
+	}
+	return reaped, firstErr
+}
+
 // ============================================================================
 // SSH TARGET STORE (Base /usr/bin/ssh BatchMode=yes)
 // ============================================================================
@@ -800,6 +927,8 @@ type SSHStore struct {
 	basePath string
 	sshKey   string
 }
+
+var _ TargetStore = (*SSHStore)(nil)
 
 func resolveSSHBinary() (string, error) {
 	for _, cand := range []string{"/usr/bin/ssh", "/usr/local/bin/ssh", "/bin/ssh"} {
@@ -1303,4 +1432,121 @@ func (s *SSHStore) ListSnapshots(ctx context.Context, client string, knownMounts
 		return nil, err
 	}
 	return BuildSnapshotRecords(s.slot, s.DisplayURI(client), client, objs, knownMounts), nil
+}
+
+func (s *SSHStore) scanClientIncomplete(ctx context.Context, cleanClient string) ([]IncompleteUpload, error) {
+	clientDir := s.remoteBaseDir() + "/" + cleanClient
+	qd := shellSingleQuote(clientDir)
+
+	script := fmt.Sprintf(
+		"d=%s; [ -d \"$d\" ] || exit 0; "+
+			"if stat -c '%%s %%Y' . >/dev/null 2>&1; then "+
+			"for f in \"$d\"/.tmp.kerr.* \"$d\"/.kerr_probe_* \"$d\"/.kerr_probe.*; do [ -f \"$f\" ] || continue; printf '%%s\\t%%s\\n' \"$(stat -c '%%s %%Y' -- \"$f\")\" \"${f##*/}\"; done; "+
+			"else "+
+			"for f in \"$d\"/.tmp.kerr.* \"$d\"/.kerr_probe_* \"$d\"/.kerr_probe.*; do [ -f \"$f\" ] || continue; printf '%%s\\t%%s\\n' \"$(stat -f '%%z %%m' -- \"$f\")\" \"${f##*/}\"; done; "+
+			"fi",
+		qd,
+	)
+	out, err := s.runScript(ctx, script)
+	if err != nil {
+		return nil, err
+	}
+
+	var results []IncompleteUpload
+	for _, rawLine := range strings.Split(string(out), "\n") {
+		line := strings.TrimRight(rawLine, "\r")
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		tabIdx := strings.IndexByte(line, '\t')
+		if tabIdx <= 0 {
+			continue
+		}
+		metaPart := strings.Fields(line[:tabIdx])
+		name := line[tabIdx+1:]
+		if len(metaPart) < 2 || !isKerrOrphanTempName(name) {
+			continue
+		}
+		sz, sErr := strconv.ParseInt(metaPart[0], 10, 64)
+		if sErr != nil {
+			continue
+		}
+		sec, _ := strconv.ParseInt(metaPart[1], 10, 64)
+		var modTime time.Time
+		if sec > 0 {
+			modTime = time.Unix(sec, 0).Local()
+		}
+		results = append(results, IncompleteUpload{
+			Key:          cleanClient + "/" + name,
+			UploadID:     "ssh-temp",
+			StorageClass: "SSH_TMP",
+			Initiated:    modTime,
+			Parts:        1,
+			Size:         sz,
+		})
+	}
+	return results, nil
+}
+
+func (s *SSHStore) ListIncompleteUploads(ctx context.Context, client string) ([]IncompleteUpload, error) {
+	cleanClient := strings.Trim(strings.TrimSpace(client), "/")
+	var clients []string
+	if cleanClient == "" {
+		var err error
+		clients, err = s.ListClients(ctx)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		if strings.ContainsAny(cleanClient, "/\\\x00\r\n") || cleanClient == "." || cleanClient == ".." {
+			return nil, fmt.Errorf("invalid client identifier %q", client)
+		}
+		clients = []string{cleanClient}
+	}
+
+	var results []IncompleteUpload
+	for _, c := range clients {
+		items, err := s.scanClientIncomplete(ctx, c)
+		if err != nil {
+			return nil, err
+		}
+		results = append(results, items...)
+	}
+	sortIncompleteUploads(results)
+	return results, nil
+}
+
+func (s *SSHStore) PruneIncompleteUploads(ctx context.Context, client string, minAge time.Duration) ([]IncompleteUpload, error) {
+	uploads, err := s.ListIncompleteUploads(ctx, client)
+	if err != nil {
+		return nil, err
+	}
+	now := time.Now()
+	var candidates []IncompleteUpload
+	var quotedPaths []string
+	for _, u := range uploads {
+		if minAge > 0 && (u.Initiated.IsZero() || now.Sub(u.Initiated) < minAge) {
+			continue
+		}
+		_, fullPath, rErr := s.remoteObjectPath(u.Key)
+		if rErr != nil {
+			continue
+		}
+		base := fullPath
+		if idx := strings.LastIndexByte(fullPath, '/'); idx >= 0 {
+			base = fullPath[idx+1:]
+		}
+		if !isKerrOrphanTempName(base) {
+			continue
+		}
+		candidates = append(candidates, u)
+		quotedPaths = append(quotedPaths, shellSingleQuote(fullPath))
+	}
+	if len(candidates) == 0 {
+		return nil, nil
+	}
+	if _, err := s.runScript(ctx, "rm -f -- "+strings.Join(quotedPaths, " ")); err != nil {
+		return nil, err
+	}
+	return candidates, nil
 }

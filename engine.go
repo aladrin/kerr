@@ -40,7 +40,19 @@ const (
 	JobFailed      = "FAILED"
 
 	MaxCatalogBytes = 256 * 1024 * 1024
+
+	DefaultAutoPruneInterval = 24 * time.Hour
+	DefaultAutoPruneMinAge   = 24 * time.Hour
+	DefaultManualPruneMinAge = 1 * time.Hour
 )
+
+// TargetOrphanResult summarizes incomplete multipart uploads or stranded temp files pruned on a target slot.
+type TargetOrphanResult struct {
+	Slot       int
+	Driver     string
+	DisplayURI string
+	Reaped     []IncompleteUpload
+}
 
 // DumpPipeline encapsulates OS- and filesystem-specific dump, TOC, and snapshot cleanup hooks.
 type DumpPipeline struct {
@@ -1878,7 +1890,8 @@ func (e *Engine) StartJobAsync(ctx context.Context, id string) {
 	}()
 }
 
-// PollAndRunPendingJobs checks all QUEUED and THAWING jobs synchronously (used by `-J` cron mode and TUI poll).
+// PollAndRunPendingJobs checks all QUEUED and THAWING jobs synchronously (used by `-J` cron mode and TUI poll),
+// and runs a lock-guarded once-daily sweep for stale incomplete multipart uploads and orphaned temp files.
 func (e *Engine) PollAndRunPendingJobs(ctx context.Context) error {
 	if err := e.LoadJobs(); err != nil {
 		return err
@@ -1908,7 +1921,146 @@ func (e *Engine) PollAndRunPendingJobs(ctx context.Context) error {
 			firstErr = err
 		}
 	}
+
+	if ctx.Err() == nil {
+		e.maybeSweepStaleOrphans(ctx)
+	}
 	return firstErr
+}
+
+// maybeSweepStaleOrphans performs a best-effort 24-hour-throttled sweep of incomplete S3 multipart uploads
+// and stranded target temporary files strictly under `<client>/` when no local backup or restore holds kerr.lock.
+func (e *Engine) maybeSweepStaleOrphans(ctx context.Context) {
+	cfg := e.ConfigSnapshot()
+	targets, err := cfg.ConfiguredTargets()
+	if err != nil || len(targets) == 0 {
+		return
+	}
+	client := cfg.EffectiveClient()
+	if client == "" {
+		return
+	}
+
+	stampPath := cfg.PruneStampFile()
+	if st, sErr := os.Stat(stampPath); sErr == nil && time.Since(st.ModTime()) < DefaultAutoPruneInterval {
+		return
+	}
+
+	if !e.execMu.TryLock() {
+		return
+	}
+	defer e.execMu.Unlock()
+
+	lock, err := AcquireLock(cfg.EffectiveLockFile())
+	if err != nil {
+		return
+	}
+	defer lock.Release()
+
+	anyChecked := false
+	s3Failed := false
+	hasS3 := false
+	nonS3Failed := false
+
+	for i, tc := range targets {
+		if ctx.Err() != nil {
+			return
+		}
+		isS3 := tc.DriverKind() == TargetTypeS3
+		if isS3 {
+			hasS3 = true
+		}
+
+		st, sErr := NewTargetStore(ctx, i+1, tc)
+		if sErr != nil {
+			if isS3 {
+				s3Failed = true
+			} else {
+				nonS3Failed = true
+			}
+			Logf(cfg, "warning: daily orphan sweep skipped target %d (%s): %v", i+1, tc.Type, sErr)
+			continue
+		}
+
+		reaped, pErr := st.PruneIncompleteUploads(ctx, client, DefaultAutoPruneMinAge)
+		for _, u := range reaped {
+			Logf(cfg, "auto-pruned stale incomplete upload on target %d (%s): key=%s id=%s size=%d initiated=%s",
+				st.Slot(), st.DisplayURI(client), u.Key, u.UploadID, u.Size, u.Initiated.Format(time.RFC3339))
+		}
+		if pErr != nil {
+			if isS3 {
+				s3Failed = true
+			} else {
+				nonS3Failed = true
+			}
+			Logf(cfg, "warning: daily orphan sweep error on target %d (%s): %v", st.Slot(), st.DisplayURI(client), pErr)
+			continue
+		}
+
+		anyChecked = true
+		if s3st, ok := st.(*S3Store); ok {
+			if _, staleBucket, oldest, bErr := s3st.BucketIncompleteSummary(ctx, DefaultAutoPruneMinAge); bErr == nil && staleBucket > 0 {
+				Logf(cfg, "notice: s3://%s/ still contains %d stale incomplete multipart upload(s) outside %s/ (oldest=%s); inspect with 'kerr -c ALL -q MULTIPART'",
+					s3st.BucketName(), staleBucket, client, oldest.Format(time.RFC3339))
+			}
+		}
+	}
+
+	if anyChecked && !s3Failed && (hasS3 || !nonS3Failed) {
+		_ = writeAtomic0600(stampPath, []byte(time.Now().Format(time.RFC3339)+"\n"))
+	}
+}
+
+// PruneTargetOrphans acquires the local kerr lock and aborts/removes incomplete S3 multipart uploads
+// and stranded temporary files at least minAge old across the selected target(s).
+// Pass scopeClient == "" (via `-c ALL`) to sweep across all client prefixes on the target.
+func (e *Engine) PruneTargetOrphans(ctx context.Context, targetSlot int, scopeClient string, minAge time.Duration) ([]TargetOrphanResult, error) {
+	cfg := e.ConfigSnapshot()
+	if err := cfg.ValidateTargets(); err != nil {
+		return nil, err
+	}
+	if err := EnsureDirs(cfg); err != nil {
+		return nil, err
+	}
+
+	e.execMu.Lock()
+	defer e.execMu.Unlock()
+
+	lock, err := AcquireLock(cfg.EffectiveLockFile())
+	if err != nil {
+		return nil, err
+	}
+	defer lock.Release()
+
+	stores, err := e.SelectStores(ctx, targetSlot)
+	if err != nil {
+		return nil, err
+	}
+
+	results := make([]TargetOrphanResult, 0, len(stores))
+	var firstErr error
+	for _, st := range stores {
+		uri := st.DisplayURI(scopeClient)
+		reaped, pErr := st.PruneIncompleteUploads(ctx, scopeClient, minAge)
+		for _, u := range reaped {
+			Logf(cfg, "pruned incomplete upload on target %d (%s): key=%s id=%s size=%d initiated=%s",
+				st.Slot(), uri, u.Key, u.UploadID, u.Size, u.Initiated.Format(time.RFC3339))
+		}
+		results = append(results, TargetOrphanResult{
+			Slot:       st.Slot(),
+			Driver:     st.Driver(),
+			DisplayURI: uri,
+			Reaped:     reaped,
+		})
+		if pErr != nil && firstErr == nil {
+			firstErr = fmt.Errorf("target %d (%s): %w", st.Slot(), uri, pErr)
+		}
+	}
+
+	if firstErr == nil && targetSlot == 0 && minAge <= DefaultAutoPruneMinAge {
+		_ = writeAtomic0600(cfg.PruneStampFile(), []byte(time.Now().Format(time.RFC3339)+"\n"))
+	}
+	return results, firstErr
 }
 
 func (e *Engine) updateJob(id string, persist bool, fn func(j *RestoreJob)) RestoreJob {

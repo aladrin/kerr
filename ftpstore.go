@@ -33,6 +33,8 @@ type FTPStore struct {
 	sessionCache       tls.ClientSessionCache
 }
 
+var _ TargetStore = (*FTPStore)(nil)
+
 func NewFTPStore(slot int, t TargetConfig) (*FTPStore, error) {
 	host := strings.TrimSpace(t.Host)
 	user := strings.TrimSpace(t.User)
@@ -889,13 +891,7 @@ func (c *ftpSession) readListingLines(ctx context.Context, cmdLine string) ([]st
 	return lines, sc.Err()
 }
 
-func (f *FTPStore) ListClients(ctx context.Context) ([]string, error) {
-	sess, err := f.dialSession(ctx)
-	if err != nil {
-		return nil, err
-	}
-	defer sess.close()
-
+func (f *FTPStore) listClientsInSession(ctx context.Context, sess *ftpSession) ([]string, error) {
 	base := sess.resolveBaseDir()
 	code, _, err := sess.cmd("CWD " + base)
 	if err != nil {
@@ -937,6 +933,15 @@ func (f *FTPStore) ListClients(ctx context.Context) ([]string, error) {
 	}
 	sort.Strings(clients)
 	return clients, nil
+}
+
+func (f *FTPStore) ListClients(ctx context.Context) ([]string, error) {
+	sess, err := f.dialSession(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer sess.close()
+	return f.listClientsInSession(ctx, sess)
 }
 
 func (f *FTPStore) ListObjects(ctx context.Context, client string, storageClassFilter string) ([]ObjectStatus, error) {
@@ -1015,4 +1020,142 @@ func (f *FTPStore) ListSnapshots(ctx context.Context, client string, knownMounts
 		return nil, err
 	}
 	return BuildSnapshotRecords(f.slot, f.DisplayURI(client), client, objs, knownMounts), nil
+}
+
+func (f *FTPStore) scanClientIncompleteInSession(ctx context.Context, sess *ftpSession, cleanClient string) ([]IncompleteUpload, error) {
+	clientDir := path.Join(sess.resolveBaseDir(), cleanClient)
+	code, _, err := sess.cmd("CWD " + clientDir)
+	if err != nil {
+		return nil, err
+	}
+	if code != 250 {
+		return nil, nil
+	}
+	defer func() { _, _, _ = sess.cmd("CWD " + sess.homeDir) }()
+
+	var entries []ftpDirEntry
+	if lines, mErr := sess.readListingLines(ctx, "MLSD"); mErr == nil {
+		for _, ln := range lines {
+			if ent, ok := parseMLSDLine(ln); ok && !ent.isDir && isKerrOrphanTempName(ent.name) {
+				entries = append(entries, ent)
+			}
+		}
+	} else {
+		lines, nErr := sess.readListingLines(ctx, "NLST -a")
+		if nErr != nil {
+			lines, nErr = sess.readListingLines(ctx, "NLST")
+		}
+		if nErr != nil {
+			return nil, nil
+		}
+		seen := make(map[string]struct{})
+		for _, raw := range lines {
+			name := path.Base(strings.TrimSpace(raw))
+			if !isKerrOrphanTempName(name) {
+				continue
+			}
+			if _, dup := seen[name]; dup {
+				continue
+			}
+			seen[name] = struct{}{}
+			sz, _, _ := sess.querySize(name)
+			entries = append(entries, ftpDirEntry{
+				name:    name,
+				size:    sz,
+				modTime: sess.queryModTime(name),
+			})
+		}
+	}
+
+	scName := f.storageClass() + "_TMP"
+	uidLabel := strings.ToLower(f.Driver()) + "-temp"
+	var out []IncompleteUpload
+	for _, ent := range entries {
+		out = append(out, IncompleteUpload{
+			Key:          cleanClient + "/" + ent.name,
+			UploadID:     uidLabel,
+			StorageClass: scName,
+			Initiated:    ent.modTime,
+			Parts:        1,
+			Size:         ent.size,
+		})
+	}
+	return out, nil
+}
+
+func (f *FTPStore) listIncompleteInSession(ctx context.Context, sess *ftpSession, client string) ([]IncompleteUpload, error) {
+	cleanClient := strings.Trim(strings.TrimSpace(client), "/")
+	var clients []string
+	if cleanClient == "" {
+		var err error
+		clients, err = f.listClientsInSession(ctx, sess)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		if strings.ContainsAny(cleanClient, "/\\\r\n\x00") || cleanClient == "." || cleanClient == ".." {
+			return nil, fmt.Errorf("invalid client identifier %q", client)
+		}
+		clients = []string{cleanClient}
+	}
+
+	var results []IncompleteUpload
+	for _, c := range clients {
+		items, err := f.scanClientIncompleteInSession(ctx, sess, c)
+		if err != nil {
+			return nil, err
+		}
+		results = append(results, items...)
+	}
+	sortIncompleteUploads(results)
+	return results, nil
+}
+
+func (f *FTPStore) ListIncompleteUploads(ctx context.Context, client string) ([]IncompleteUpload, error) {
+	sess, err := f.dialSession(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer sess.close()
+	return f.listIncompleteInSession(ctx, sess, client)
+}
+
+func (f *FTPStore) PruneIncompleteUploads(ctx context.Context, client string, minAge time.Duration) ([]IncompleteUpload, error) {
+	sess, err := f.dialSession(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer sess.close()
+
+	uploads, err := f.listIncompleteInSession(ctx, sess, client)
+	if err != nil {
+		return nil, err
+	}
+	now := time.Now()
+	var reaped []IncompleteUpload
+	var firstErr error
+	for _, u := range uploads {
+		if minAge > 0 && (u.Initiated.IsZero() || now.Sub(u.Initiated) < minAge) {
+			continue
+		}
+		_, fullPath, rErr := sess.resolveObjectPath(u.Key)
+		if rErr != nil || !isKerrOrphanTempName(path.Base(fullPath)) {
+			continue
+		}
+		code, msg, cErr := sess.cmd("DELE " + fullPath)
+		if cErr != nil {
+			if firstErr == nil {
+				firstErr = cErr
+			}
+			continue
+		}
+		if code != 250 && code != 550 {
+			if firstErr == nil {
+				firstErr = fmt.Errorf("%s DELE %s failed (%d %s)", f.Driver(), fullPath, code, msg)
+			}
+			continue
+		}
+		reaped = append(reaped, u)
+	}
+	return reaped, firstErr
 }
