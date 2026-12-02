@@ -1,4 +1,4 @@
-//go:build openbsd || linux
+//go:build openbsd || linux || freebsd
 
 package main
 
@@ -268,7 +268,7 @@ func (t TargetConfig) DisplayURI(client string) string {
 		case rp != "" && c != "":
 			return fmt.Sprintf("%s://%s/%s/%s/", scheme, h, rp, c)
 		case rp != "":
-			return fmt.Sprintf("%s://%s/", scheme, h, rp)
+			return fmt.Sprintf("%s://%s/%s/", scheme, h, rp)
 		case c != "":
 			return fmt.Sprintf("%s://%s/%s/", scheme, h, c)
 		default:
@@ -838,14 +838,14 @@ func (l *FileLock) Release() error {
 	return err
 }
 
-// MountInfo represents a mounted filesystem on OpenBSD or Linux.
+// MountInfo represents a mounted filesystem on OpenBSD, FreeBSD, or Linux.
 type MountInfo struct {
 	MountPoint      string
-	Device          string // e.g. /dev/sd0a, /dev/mapper/vg0-root, or ZFS pool/dataset
+	Device          string // e.g. /dev/sd0a, /dev/vtbd0p2, /dev/mapper/vg0-root, or ZFS pool/dataset
 	CanonicalDevice string // symlink-resolved block device (e.g. /dev/dm-0) or dataset name
-	RawDevice       string // OpenBSD raw character device (e.g. /dev/rsd0a)
-	DUID            string // OpenBSD disklabel DUID or Linux filesystem UUID
-	FSType          string // ffs, ext2, ext3, ext4, xfs, btrfs, zfs, etc.
+	RawDevice       string // BSD raw character device (e.g. /dev/rsd0a)
+	DUID            string // OpenBSD disklabel DUID, FreeBSD fstab/ufsid spec, or Linux filesystem UUID
+	FSType          string // ffs, ufs, ext2, ext3, ext4, xfs, btrfs, zfs, etc.
 	SubvolRoot      string // Linux mountinfo root within filesystem (e.g. /, /@, /@home)
 	Options         string
 	DevID           uint64
@@ -1131,8 +1131,8 @@ func PruneDumpDatesAfter(path string, mnt *MountInfo, keepMaxLevel int, keepRefT
 	return os.WriteFile(path, []byte(content), 0664)
 }
 
-// UpdateDumpDate records a completed dump timestamp for drivers (such as Linux xfsdump, btrfs, and zfs)
-// that do not write /var/lib/dumpdates directly, clearing any superseded higher-level entries for mnt.
+// UpdateDumpDate records a completed dump timestamp for drivers (such as ZFS, Linux Btrfs, and Linux xfsdump)
+// that do not write dumpdates directly, clearing any superseded higher-level entries for mnt.
 func UpdateDumpDate(path string, mnt *MountInfo, level int, ts time.Time) error {
 	if mnt == nil {
 		return nil
@@ -1227,6 +1227,7 @@ func ScanMountChanges(mnt *MountInfo, since time.Time, fullDump bool) (bool, int
 
 		for _, name := range names {
 			if name == ".zfs" ||
+				(name == ".snap" && dir == mnt.MountPoint && (mnt.FSType == "ufs" || mnt.FSType == "ffs")) ||
 				strings.HasPrefix(name, ".kerr_stage_") ||
 				strings.HasPrefix(name, ".kerr_btrfs_snap_") ||
 				strings.HasPrefix(name, "xfsrestorehousekeeping") {
@@ -1245,8 +1246,7 @@ func ScanMountChanges(mnt *MountInfo, since time.Time, fullDump bool) (bool, int
 				continue
 			}
 
-			mtime := time.Unix(int64(st.Mtim.Sec), int64(st.Mtim.Nsec))
-			ctime := time.Unix(int64(st.Ctim.Sec), int64(st.Ctim.Nsec))
+			_, mtime, ctime := statTimes(&st)
 			entryChanged := fullDump || inodeModifiedSince(mtime, ctime, since)
 			if entryChanged {
 				changed = true

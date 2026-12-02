@@ -12,7 +12,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"sort"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -42,6 +41,30 @@ func setTermios(fd int, term *unix.Termios) error {
 
 func isSymlinkOpenErr(err error) bool {
 	return errors.Is(err, unix.ELOOP)
+}
+
+func statTimespecs(st *unix.Stat_t) (atim, mtim, ctim unix.Timespec) {
+	return st.Atim, st.Mtim, st.Ctim
+}
+
+func statTimes(st *unix.Stat_t) (atime, mtime, ctime time.Time) {
+	return time.Unix(int64(st.Atim.Sec), int64(st.Atim.Nsec)),
+		time.Unix(int64(st.Mtim.Sec), int64(st.Mtim.Nsec)),
+		time.Unix(int64(st.Ctim.Sec), int64(st.Ctim.Nsec))
+}
+
+func mknodSpecial(path string, mode uint32, rdev uint64) error {
+	return unix.Mknod(path, mode, int(rdev))
+}
+
+func prepareOverwriteFlags(_, _ string, _ *unix.Stat_t) uint32 {
+	return 0
+}
+
+func restoreCommittedFlags(_ string, _ *unix.Stat_t, _ uint32) {}
+
+func removeStageDirAll(stageDir string) {
+	_ = os.RemoveAll(stageDir)
 }
 
 func resolveSysBin(name string, extraDirs ...string) (string, error) {
@@ -178,17 +201,6 @@ func ResolveSSLRuntime(cfg *Config) (*SSLRuntime, error) {
 		return nil, lastErr
 	}
 	return nil, errors.New("neither OpenSSL nor LibreSSL binary found")
-}
-
-func probeCipherSupport(bin, ldPath, cipherFlag string) bool {
-	cmd := exec.Command(bin, "enc", cipherFlag, "-pbkdf2", "-iter", "1000", "-salt", "-e", "-pass", "pass:kerrprobe")
-	if ldPath != "" {
-		cmd.Env = applyLDLibraryPath(os.Environ(), ldPath)
-	}
-	cmd.Stdin = bytes.NewReader([]byte("probe"))
-	cmd.Stdout = io.Discard
-	cmd.Stderr = io.Discard
-	return cmd.Run() == nil
 }
 
 func unescapeMountField(s string) string {
@@ -623,25 +635,6 @@ func isProcessAliveKerr(pid int) bool {
 	return strings.TrimSpace(string(comm)) == "kerr"
 }
 
-func parseKerrSnapPID(name, prefix string) (int, bool) {
-	if !strings.HasPrefix(name, prefix) {
-		return 0, false
-	}
-	rem := strings.TrimPrefix(name, prefix)
-	sep := strings.IndexByte(rem, '_')
-	if sep <= 0 || sep == len(rem)-1 {
-		return 0, false
-	}
-	pid, err := strconv.Atoi(rem[:sep])
-	if err != nil || pid <= 0 {
-		return 0, false
-	}
-	if _, err := strconv.ParseInt(rem[sep+1:], 10, 64); err != nil {
-		return 0, false
-	}
-	return pid, true
-}
-
 func deleteBtrfsSnapshot(btrfsBin, snapDir string) error {
 	if _, err := os.Lstat(snapDir); err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -676,213 +669,6 @@ func sweepStaleBtrfsSnapshots(cfg *Config, btrfsBin, mountPoint string) {
 		} else {
 			Logf(cfg, "cleaned stale btrfs snapshot %s", full)
 		}
-	}
-}
-
-func destroyZFSSnapshot(zfsBin, snapFull string) error {
-	var lastOut string
-	var lastErr error
-	for attempt := 0; attempt < 3; attempt++ {
-		if attempt > 0 {
-			time.Sleep(time.Duration(attempt*150) * time.Millisecond)
-		}
-		delCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		out, err := exec.CommandContext(delCtx, zfsBin, "destroy", snapFull).CombinedOutput()
-		cancel()
-		if err == nil {
-			return nil
-		}
-		msg := strings.TrimSpace(string(out))
-		if strings.Contains(msg, "does not exist") || strings.Contains(msg, "could not find") {
-			return nil
-		}
-		lastErr = err
-		lastOut = msg
-		if !strings.Contains(strings.ToLower(msg), "busy") {
-			break
-		}
-	}
-	if strings.Contains(strings.ToLower(lastOut), "busy") {
-		defCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		defOut, defErr := exec.CommandContext(defCtx, zfsBin, "destroy", "-d", snapFull).CombinedOutput()
-		cancel()
-		if defErr == nil {
-			return nil
-		}
-		lastErr = defErr
-		lastOut = strings.TrimSpace(string(defOut))
-	}
-	return fmt.Errorf("zfs destroy %s: %w (%s)", snapFull, lastErr, lastOut)
-}
-
-func sweepStaleZFSSnapshots(cfg *Config, zfsBin, dataset string) {
-	listCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-	out, err := exec.CommandContext(listCtx, zfsBin, "list", "-H", "-o", "name", "-t", "snapshot", "-d", "1", dataset).Output()
-	if err != nil {
-		return
-	}
-	prefix := dataset + "@"
-	sc := bufio.NewScanner(bytes.NewReader(out))
-	for sc.Scan() {
-		snapFull := strings.TrimSpace(sc.Text())
-		if !strings.HasPrefix(snapFull, prefix) {
-			continue
-		}
-		shortName := strings.TrimPrefix(snapFull, prefix)
-		pid, ok := parseKerrSnapPID(shortName, "kerr_")
-		if !ok || isProcessAliveKerr(pid) {
-			continue
-		}
-		if dErr := destroyZFSSnapshot(zfsBin, snapFull); dErr != nil {
-			Logf(cfg, "warning: failed to clean stale zfs snapshot %s: %v", snapFull, dErr)
-		} else {
-			Logf(cfg, "cleaned stale zfs snapshot %s", snapFull)
-		}
-	}
-}
-
-func buildSnapshotIncrementalList(snapDir string, since time.Time, dbDir string) (string, error) {
-	var rootStat unix.Stat_t
-	// Traverse trailing "/." so OpenZFS `.zfs/snapshot/<name>` automounts cross into the mounted snapshot st_dev.
-	snapRootDot := strings.TrimRight(snapDir, "/") + "/."
-	if err := unix.Stat(snapRootDot, &rootStat); err != nil {
-		return "", fmt.Errorf("stat snapshot root %s: %w", snapDir, err)
-	}
-	snapDevID := uint64(rootStat.Dev)
-
-	if err := os.MkdirAll(dbDir, 0700); err != nil {
-		return "", fmt.Errorf("mkdir db dir %s: %w", dbDir, err)
-	}
-	tmpFile, err := os.CreateTemp(dbDir, ".snap_inc_*.list")
-	if err != nil {
-		return "", fmt.Errorf("create incremental file list: %w", err)
-	}
-	listPath := tmpFile.Name()
-	ok := false
-	defer func() {
-		if !ok {
-			_ = tmpFile.Close()
-			_ = os.Remove(listPath)
-		}
-	}()
-	if err := tmpFile.Chmod(0600); err != nil {
-		return "", fmt.Errorf("chmod incremental file list: %w", err)
-	}
-
-	bw := bufio.NewWriterSize(tmpFile, 128*1024)
-	writeEntry := func(rel string) error {
-		if _, err := bw.WriteString("./"); err != nil {
-			return err
-		}
-		if _, err := bw.WriteString(rel); err != nil {
-			return err
-		}
-		return bw.WriteByte(0)
-	}
-
-	var walkDir func(absDir, relDir string) error
-	walkDir = func(absDir, relDir string) error {
-		f, err := os.Open(absDir)
-		if err != nil {
-			if os.IsPermission(err) || os.IsNotExist(err) {
-				return nil
-			}
-			return err
-		}
-		names, readErr := f.Readdirnames(-1)
-		_ = f.Close()
-		if readErr != nil {
-			return nil
-		}
-		sort.Strings(names)
-
-		for _, name := range names {
-			if name == ".zfs" ||
-				strings.HasPrefix(name, ".kerr_stage_") ||
-				strings.HasPrefix(name, ".kerr_btrfs_snap_") ||
-				strings.HasPrefix(name, "xfsrestorehousekeeping") {
-				continue
-			}
-			fullPath := filepath.Join(absDir, name)
-			var st unix.Stat_t
-			if err := unix.Lstat(fullPath, &st); err != nil {
-				continue
-			}
-			if uint64(st.Dev) != snapDevID {
-				continue
-			}
-			ftype := uint32(st.Mode) & unix.S_IFMT
-			if ftype == unix.S_IFSOCK {
-				continue
-			}
-
-			relPath := name
-			if relDir != "" {
-				relPath = relDir + "/" + name
-			}
-
-			mtime := time.Unix(int64(st.Mtim.Sec), int64(st.Mtim.Nsec))
-			ctime := time.Unix(int64(st.Ctim.Sec), int64(st.Ctim.Nsec))
-			if inodeModifiedSince(mtime, ctime, since) {
-				if err := writeEntry(relPath); err != nil {
-					return err
-				}
-			}
-
-			if ftype == unix.S_IFDIR {
-				if err := walkDir(fullPath, relPath); err != nil {
-					return err
-				}
-			}
-		}
-		return nil
-	}
-
-	if err := walkDir(snapDir, ""); err != nil {
-		return "", err
-	}
-	if err := bw.Flush(); err != nil {
-		return "", err
-	}
-	if err := tmpFile.Close(); err != nil {
-		return "", err
-	}
-	ok = true
-	return listPath, nil
-}
-
-func buildGNUTarDumpArgs(incListPath string, fullDump bool, level int) []string {
-	if fullDump || level == 0 {
-		return []string{
-			"--format=pax",
-			"--numeric-owner",
-			"--xattrs",
-			"--xattrs-include=*",
-			"--acls",
-			"--sparse",
-			"--one-file-system",
-			"--warning=no-file-ignored",
-			"--exclude=./.zfs",
-			"--exclude=./.kerr_stage_*",
-			"--exclude=./.kerr_btrfs_snap_*",
-			"--exclude=./xfsrestorehousekeeping*",
-			"-cf", "-",
-			".",
-		}
-	}
-	return []string{
-		"--format=pax",
-		"--numeric-owner",
-		"--xattrs",
-		"--xattrs-include=*",
-		"--acls",
-		"--sparse",
-		"--no-recursion",
-		"--warning=no-file-ignored",
-		"--null",
-		"-T", incListPath,
-		"-cf", "-",
 	}
 }
 
@@ -972,12 +758,13 @@ func BuildDumpPipeline(ctx context.Context, cfg *Config, mnt *MountInfo, meta Ar
 			}
 		}
 
-		tarArgs := buildGNUTarDumpArgs(incListPath, fullDump, level)
+		tarArgs := buildTarDumpArgs(TarGNU, incListPath, fullDump, level)
 		dumpCmd := exec.CommandContext(ctx, tarBin, tarArgs...)
 		dumpCmd.Dir = snapDir
 		dumpCmd.SysProcAttr = &unix.SysProcAttr{Setsid: true}
 
-		tocCmd := exec.CommandContext(ctx, tarBin, "--quoting-style=literal", "-tf", "-")
+		tocArgs := buildTarTOCArgs(TarGNU)
+		tocCmd := exec.CommandContext(ctx, tarBin, tocArgs...)
 		tocCmd.SysProcAttr = &unix.SysProcAttr{Setsid: true}
 
 		return &DumpPipeline{
@@ -1000,60 +787,7 @@ func BuildDumpPipeline(ctx context.Context, cfg *Config, mnt *MountInfo, meta Ar
 		if err != nil {
 			return nil, err
 		}
-
-		dataset := strings.TrimSpace(mnt.Device)
-		sweepStaleZFSSnapshots(cfg, zfsBin, dataset)
-
-		snapShort := fmt.Sprintf("kerr_%d_%d", os.Getpid(), time.Now().UnixNano())
-		snapFull := dataset + "@" + snapShort
-		snapOut, err := exec.CommandContext(ctx, zfsBin, "snapshot", snapFull).CombinedOutput()
-		if err != nil {
-			return nil, fmt.Errorf("zfs snapshot %s: %w (%s)", snapFull, err, strings.TrimSpace(string(snapOut)))
-		}
-
-		snapDir := filepath.Join(mnt.MountPoint, ".zfs", "snapshot", snapShort)
-		snapRootDot := strings.TrimRight(snapDir, "/") + "/."
-		if st, sErr := os.Stat(snapRootDot); sErr != nil || !st.IsDir() {
-			_ = destroyZFSSnapshot(zfsBin, snapFull)
-			if sErr != nil {
-				return nil, fmt.Errorf("access zfs snapshot %s at %s (ensure ZFS .zfs automount is available): %w", snapFull, snapDir, sErr)
-			}
-			return nil, fmt.Errorf("zfs snapshot path %s is not a directory", snapDir)
-		}
-
-		var incListPath string
-		cleanupFn := func() error {
-			if incListPath != "" {
-				_ = os.Remove(incListPath)
-			}
-			return destroyZFSSnapshot(zfsBin, snapFull)
-		}
-
-		if !fullDump && level > 0 {
-			incListPath, err = buildSnapshotIncrementalList(snapDir, refTime, dbDir)
-			if err != nil {
-				_ = cleanupFn()
-				return nil, err
-			}
-		}
-
-		tarArgs := buildGNUTarDumpArgs(incListPath, fullDump, level)
-		dumpCmd := exec.CommandContext(ctx, tarBin, tarArgs...)
-		dumpCmd.Dir = snapDir
-		dumpCmd.SysProcAttr = &unix.SysProcAttr{Setsid: true}
-
-		tocCmd := exec.CommandContext(ctx, tarBin, "--quoting-style=literal", "-tf", "-")
-		tocCmd.SysProcAttr = &unix.SysProcAttr{Setsid: true}
-
-		return &DumpPipeline{
-			DriverName:      "linux-zfs-tar",
-			DumpCmd:         dumpCmd,
-			TocCmd:          tocCmd,
-			ParseTOC:        parseTarTOCOutput,
-			CatalogRoot:     snapDir,
-			RecordDumpDates: true,
-			Cleanup:         cleanupFn,
-		}, nil
+		return buildZFSTarDumpPipeline(ctx, cfg, mnt, zfsBin, tarBin, TarGNU, "linux-zfs-tar", level, refTime, fullDump, dbDir)
 	}
 
 	// XFS pipeline via xfsdump / xfsrestore
@@ -1106,50 +840,6 @@ func BuildDumpPipeline(ctx context.Context, cfg *Config, mnt *MountInfo, meta Ar
 		ParseTOC:        parseXfsRestoreTOCOutput,
 		RecordDumpDates: true,
 	}, nil
-}
-
-func parseTarTOCOutput(r io.Reader, catalogRoot string, countAtomic *atomic.Int64) ([]CatalogEntry, error) {
-	var entries []CatalogEntry
-	seen := make(map[string]struct{})
-	br := bufio.NewReaderSize(r, 128*1024)
-
-	for {
-		line, err := br.ReadString('\n')
-		if len(line) > 0 {
-			clean := strings.TrimRight(line, "\r\n")
-			if clean != "" {
-				fallbackType := "leaf"
-				if strings.HasSuffix(clean, "/") {
-					fallbackType = "dir"
-				}
-				rel := strings.TrimPrefix(clean, "./")
-				rel = strings.TrimLeft(rel, "/")
-				rel = strings.TrimRight(rel, "/")
-				if rel != "" && rel != "." &&
-					rel != ".zfs" &&
-					!strings.HasPrefix(rel, ".zfs/") &&
-					!strings.HasPrefix(rel, ".kerr_stage_") &&
-					!strings.HasPrefix(rel, ".kerr_btrfs_snap_") &&
-					!strings.HasPrefix(rel, "xfsrestorehousekeeping") {
-					if _, dup := seen[rel]; !dup {
-						seen[rel] = struct{}{}
-						ent := parseStatToCatalogEntry(catalogRoot, rel, fallbackType, 0)
-						entries = append(entries, ent)
-						if countAtomic != nil {
-							countAtomic.Add(1)
-						}
-					}
-				}
-			}
-		}
-		if err == io.EOF {
-			break
-		}
-		if err != nil {
-			return entries, err
-		}
-	}
-	return entries, nil
 }
 
 func parseXfsRestoreTOCOutput(r io.Reader, mountPoint string, countAtomic *atomic.Int64) ([]CatalogEntry, error) {
@@ -1216,21 +906,6 @@ func parseXfsRestoreTOCOutput(r io.Reader, mountPoint string, countAtomic *atomi
 	return entries, nil
 }
 
-func isTarStream(magicHeader []byte) bool {
-	if len(magicHeader) >= 262 && string(magicHeader[257:262]) == "ustar" {
-		return true
-	}
-	if len(magicHeader) >= 512 {
-		for i := 0; i < 512; i++ {
-			if magicHeader[i] != 0 {
-				return false
-			}
-		}
-		return true
-	}
-	return false
-}
-
 // BuildRestoreCmd auto-detects XFS (`xFSdump0`), btrfs/zfs POSIX `tar` (`ustar`), or BSD/ext2-4 `dump` streams
 // from the decompressed header and constructs the non-interactive extraction command targeting stageDir.
 func BuildRestoreCmd(ctx context.Context, magicHeader []byte, stageDir string, mountPoint string, markedPaths []string, fullSnapshot bool) (*exec.Cmd, error) {
@@ -1275,27 +950,7 @@ func BuildRestoreCmd(ctx context.Context, magicHeader []byte, stageDir string, m
 		if err != nil {
 			return nil, fmt.Errorf("archive is a POSIX tar stream: %w", err)
 		}
-		args := []string{
-			"--numeric-owner",
-			"--xattrs",
-			"--xattrs-include=*",
-			"--acls",
-			"--delay-directory-restore",
-			"--no-wildcards",
-			"--no-unquote",
-			"--same-permissions",
-			"-xf", "-",
-			"-C", stageDir,
-		}
-		if !fullSnapshot && len(markedPaths) > 0 {
-			args = append(args, "--")
-			for _, p := range markedPaths {
-				cleanRel := strings.Trim(strings.TrimPrefix(p, "./"), "/")
-				if cleanRel != "" {
-					args = append(args, "./"+cleanRel)
-				}
-			}
-		}
+		args := buildTarRestoreArgs(TarGNU, stageDir, markedPaths, fullSnapshot)
 		cmd := exec.CommandContext(ctx, tarBin, args...)
 		cmd.Dir = stageDir
 		cmd.SysProcAttr = &unix.SysProcAttr{Setsid: true}
@@ -1324,34 +979,7 @@ func BuildRestoreCmd(ctx context.Context, magicHeader []byte, stageDir string, m
 // IsBenignRestoreExit allows selective chain restores on GNU tar archives where a marked file
 // existed in an earlier level and is absent (`Not found in archive`, exit code 2) in a later incremental level.
 func IsBenignRestoreExit(cmd *exec.Cmd, waitErr error, stderr string, markedPaths []string, fullSnapshot bool) bool {
-	if cmd == nil || waitErr == nil || fullSnapshot || len(markedPaths) == 0 {
-		return false
-	}
-	base := filepath.Base(cmd.Path)
-	if base != "tar" && base != "gtar" {
-		return false
-	}
-	var exitErr *exec.ExitError
-	if !errors.As(waitErr, &exitErr) || exitErr.ExitCode() != 2 {
-		return false
-	}
-
-	sawNotFound := false
-	for _, rawLine := range strings.Split(stderr, "\n") {
-		line := strings.TrimSpace(rawLine)
-		if line == "" {
-			continue
-		}
-		switch {
-		case strings.HasSuffix(line, ": Not found in archive"):
-			sawNotFound = true
-		case strings.Contains(line, "Exiting with failure status due to previous errors"):
-		case strings.Contains(line, "time stamp ") && strings.HasSuffix(line, " in the future"):
-		default:
-			return false
-		}
-	}
-	return sawNotFound
+	return isBenignTarRestoreExit(TarGNU, cmd, waitErr, stderr, markedPaths, fullSnapshot)
 }
 
 // ProbeHostTools reports availability of ext2/3/4, XFS, Btrfs, and OpenZFS runtime tools for `kerr -S`.

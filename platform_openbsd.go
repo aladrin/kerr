@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -26,6 +27,13 @@ const (
 	openbsdDumpBin    = "/sbin/dump"
 	openbsdRestoreBin = "/sbin/restore"
 	openbsdMountBin   = "/sbin/mount"
+
+	// OpenBSD <sys/stat.h> chflags(2) lock bits.
+	openbsdUFImmutable uint32 = 0x00000002
+	openbsdUFAppend    uint32 = 0x00000004
+	openbsdSFImmutable uint32 = 0x00020000
+	openbsdSFAppend    uint32 = 0x00040000
+	bsdLockFlagsMask   uint32 = openbsdUFImmutable | openbsdUFAppend | openbsdSFImmutable | openbsdSFAppend
 )
 
 func getTermios(fd int) (*unix.Termios, error) {
@@ -38,6 +46,109 @@ func setTermios(fd int, term *unix.Termios) error {
 
 func isSymlinkOpenErr(err error) bool {
 	return errors.Is(err, unix.ELOOP) || errors.Is(err, unix.EFTYPE)
+}
+
+func statTimespecs(st *unix.Stat_t) (atim, mtim, ctim unix.Timespec) {
+	return st.Atim, st.Mtim, st.Ctim
+}
+
+func statTimes(st *unix.Stat_t) (atime, mtime, ctime time.Time) {
+	return time.Unix(int64(st.Atim.Sec), int64(st.Atim.Nsec)),
+		time.Unix(int64(st.Mtim.Sec), int64(st.Mtim.Nsec)),
+		time.Unix(int64(st.Ctim.Sec), int64(st.Ctim.Nsec))
+}
+
+func mknodSpecial(path string, mode uint32, rdev uint64) error {
+	return unix.Mknod(path, mode, int(rdev))
+}
+
+func clearPathLockFlags(p string) {
+	var st unix.Stat_t
+	if err := unix.Lstat(p, &st); err != nil {
+		return
+	}
+	if (uint32(st.Mode)&unix.S_IFMT) == unix.S_IFLNK || (st.Flags&bsdLockFlagsMask) == 0 {
+		return
+	}
+	_ = unix.Chflags(p, int(st.Flags&^bsdLockFlagsMask))
+}
+
+func prepareOverwriteFlags(src, dst string, srcSt *unix.Stat_t) uint32 {
+	var savedLockFlags uint32
+	if srcSt != nil {
+		savedLockFlags = srcSt.Flags & bsdLockFlagsMask
+		if savedLockFlags != 0 && (uint32(srcSt.Mode)&unix.S_IFMT) != unix.S_IFLNK {
+			_ = unix.Chflags(src, int(srcSt.Flags&^bsdLockFlagsMask))
+		}
+	}
+	clearPathLockFlags(filepath.Dir(src))
+	clearPathLockFlags(dst)
+	clearPathLockFlags(filepath.Dir(dst))
+	return savedLockFlags
+}
+
+func restoreCommittedFlags(dst string, srcSt *unix.Stat_t, savedLockFlags uint32) {
+	if savedLockFlags == 0 || srcSt == nil {
+		return
+	}
+	if (uint32(srcSt.Mode) & unix.S_IFMT) == unix.S_IFLNK {
+		return
+	}
+	var cur unix.Stat_t
+	if err := unix.Lstat(dst, &cur); err != nil {
+		return
+	}
+	_ = unix.Chflags(dst, int(cur.Flags|savedLockFlags))
+}
+
+func removeStageDirAll(stageDir string) {
+	if os.RemoveAll(stageDir) == nil {
+		return
+	}
+	var walkClear func(p string)
+	walkClear = func(p string) {
+		var st unix.Stat_t
+		if err := unix.Lstat(p, &st); err != nil {
+			return
+		}
+		ftype := uint32(st.Mode) & unix.S_IFMT
+		if ftype == unix.S_IFLNK {
+			return
+		}
+		if (st.Flags & bsdLockFlagsMask) != 0 {
+			_ = unix.Chflags(p, int(st.Flags&^bsdLockFlagsMask))
+		}
+		if ftype == unix.S_IFDIR {
+			_ = os.Chmod(p, 0700)
+			entries, err := os.ReadDir(p)
+			if err != nil {
+				return
+			}
+			for _, de := range entries {
+				walkClear(filepath.Join(p, de.Name()))
+			}
+		}
+	}
+	walkClear(stageDir)
+	_ = os.RemoveAll(stageDir)
+}
+
+func isProcessAliveKerr(pid int) bool {
+	if pid <= 0 {
+		return false
+	}
+	if pid == os.Getpid() {
+		return true
+	}
+	if err := unix.Kill(pid, 0); errors.Is(err, unix.ESRCH) {
+		return false
+	}
+	out, err := exec.Command("/bin/ps", "-p", strconv.Itoa(pid), "-o", "comm=").Output()
+	if err != nil {
+		return false
+	}
+	comm := strings.TrimSpace(string(out))
+	return comm == "kerr" || filepath.Base(comm) == "kerr"
 }
 
 // ResolveSSLRuntime strictly enforces OpenBSD LibreSSL with the -chacha cipher flag.
@@ -214,7 +325,7 @@ func BuildRestoreCmd(ctx context.Context, magicHeader []byte, stageDir string, _
 		return nil, errors.New("archive is a Linux xfsdump stream; restore on a Linux host with xfsrestore")
 	}
 	if len(magicHeader) >= 262 && string(magicHeader[257:262]) == "ustar" {
-		return nil, errors.New("archive is a Linux btrfs/zfs tar stream; restore on a Linux host with GNU tar")
+		return nil, errors.New("archive is a ZFS/Btrfs POSIX tar stream; restore on a FreeBSD or Linux host with tar")
 	}
 	if _, err := os.Stat(openbsdRestoreBin); err != nil {
 		return nil, fmt.Errorf("missing %s: %w", openbsdRestoreBin, err)

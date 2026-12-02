@@ -1,4 +1,4 @@
-//go:build openbsd || linux
+//go:build openbsd || linux || freebsd
 
 package main
 
@@ -50,7 +50,7 @@ func NewS3TargetStore(ctx context.Context, slot int, t TargetConfig) (*S3Store, 
 	}
 
 	var loadOpts []func(*awsconfig.LoadOptions) error
-	loadOpts = append(loadOpts, awsconfig.WithRegion(region))
+	loadOpts = append([]func(*awsconfig.LoadOptions) error(nil), awsconfig.WithRegion(region))
 
 	if prof := strings.TrimSpace(t.AWSProfile); prof != "" {
 		loadOpts = append(loadOpts, awsconfig.WithSharedConfigProfile(prof))
