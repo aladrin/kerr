@@ -295,7 +295,7 @@ func cliFormatDumpProgress(p DumpProgress, tick, cols int) string {
 
 	candidates := [][2]string{
 		{medTag, fmt.Sprintf("%s/%s  enc:%s  %s  %s", rawStr, estStr, encStr, rateStr, tailStr)},
-		{shortTag, fmt.Sprintf("%s/%s  enc:%s  %s  %s", rawStr, estStr, encStr, rateStr, tailStr)},
+		{shortTag, fmt.Sprintf("%s/%s  enc:%s  %s  %s", rawStr, estStr, rateStr, tailStr)},
 		{shortTag, fmt.Sprintf("%s/%s  %s  %s", rawStr, estStr, rateStr, tailStr)},
 		{levelTag, fmt.Sprintf("%s/%s  %s  %s", rawStr, estStr, rateStr, tailStr)},
 		{levelTag, fmt.Sprintf("%s  %s  %s", rawStr, rateStr, tailStr)},
@@ -368,25 +368,26 @@ func cliClearStatusLine(f *os.File) {
 }
 
 func printUsage(w io.Writer, prog string) {
-	fmt.Fprintf(w, "usage: %s [-u | -J | -S | -V] [-f config] [-g 1|2] [-b bucket] [-c client] [-k key] [-O openssl]\n", prog)
+	fmt.Fprintf(w, "usage: %s [-u | -J | -P | -S | -V] [-f config] [-g 1|2] [-b bucket] [-c client] [-k key] [-O openssl]\n", prog)
 	fmt.Fprintf(w, "       %*s [-m mount [-d 0..9 | -r archive [-t Standard|Bulk] [-o dest]]]\n", len(prog), "")
-	fmt.Fprintf(w, "       %*s [-q ALL|STANDARD|DEEP_ARCHIVE|LOCAL|SSH|FTPS|FTP] [-D archive_or_object]\n\n", len(prog), "")
+	fmt.Fprintf(w, "       %*s [-q ALL|STANDARD|DEEP_ARCHIVE|LOCAL|SSH|FTPS|FTP|MULTIPART] [-D archive_or_object]\n\n", len(prog), "")
 	fmt.Fprintf(w, "modes:\n")
 	fmt.Fprintf(w, "  (no action)    launch interactive console UI when attached to a TTY\n")
 	fmt.Fprintf(w, "  -u, --ui       launch interactive console UI\n")
 	fmt.Fprintf(w, "  -d level       dump filesystem at -m (level 0..9) simultaneously to configured targets (max %d)\n", MaxTargets)
 	fmt.Fprintf(w, "                 (OpenBSD: ffs | Linux: ext2/3/4, xfs, btrfs, zfs -> s3, local/nfs/cifs, ssh, ftps/ftp)\n")
 	fmt.Fprintf(w, "  -r archive     restore archive into -m (prefers fastest READY target unless -g 1|2 is set)\n")
-	fmt.Fprintf(w, "  -J             poll and execute pending/thawing restore jobs (cron-friendly)\n")
-	fmt.Fprintf(w, "  -q class       query objects for client across configured target(s)\n")
+	fmt.Fprintf(w, "  -J             poll and execute pending/thawing restore jobs (+ daily orphan sweep)\n")
+	fmt.Fprintf(w, "  -P             abort/remove stale incomplete uploads & temp files (>1h old; -c ALL for all clients)\n")
+	fmt.Fprintf(w, "  -q class       query objects (or MULTIPART incomplete uploads) across configured target(s)\n")
 	fmt.Fprintf(w, "  -D target      delete snapshot base name (all 4 objects) or single object from target(s)\n")
 	fmt.Fprintf(w, "  -S             verify SSL ChaCha20+PBKDF2+HMAC-SHA256, host dump tools, & target access\n")
 	fmt.Fprintf(w, "  -V, --version  print kerr version and target platform, then exit\n\n")
 	fmt.Fprintf(w, "options:\n")
 	fmt.Fprintf(w, "  -f path        configuration file (default %s)\n", DefaultConfigFile)
-	fmt.Fprintf(w, "  -g 1|2         select target slot 1 or 2 for -u, -r, -q, -D, or -S (default: auto / all)\n")
+	fmt.Fprintf(w, "  -g 1|2         select target slot 1 or 2 for -u, -r, -q, -D, -P, or -S (default: auto / all)\n")
 	fmt.Fprintf(w, "  -b bucket      override/set S3 target bucket name\n")
-	fmt.Fprintf(w, "  -c client      client identifier (default short hostname)\n")
+	fmt.Fprintf(w, "  -c client      client identifier (default short hostname; ALL with -q MULTIPART or -P)\n")
 	fmt.Fprintf(w, "  -k path        0400 master keyfile path\n")
 	fmt.Fprintf(w, "  -O path        override openssl/libressl binary path\n")
 	fmt.Fprintf(w, "  -m mount       mounted filesystem path (e.g. /, /var, /home)\n")
@@ -413,6 +414,7 @@ func parseCLI(prog string, args []string) (CLIOptions, bool, bool, bool, error) 
 	fs.BoolVar(&opts.ForceTUI, "u", false, "interactive UI")
 	fs.BoolVar(&opts.ForceTUI, "ui", false, "interactive UI")
 	fs.BoolVar(&opts.RunJobs, "J", false, "poll pending jobs")
+	fs.BoolVar(&opts.PruneOrphans, "P", false, "prune incomplete uploads")
 	fs.BoolVar(&selfTest, "S", false, "self-test")
 
 	fs.StringVar(&opts.ConfigPath, "f", DefaultConfigFile, "config path")
@@ -457,9 +459,9 @@ func parseCLI(prog string, args []string) (CLIOptions, bool, bool, bool, error) 
 func runQuery(ctx context.Context, eng *Engine, targetSlot int, mode string) error {
 	q := strings.ToUpper(strings.TrimSpace(mode))
 	switch q {
-	case "ALL", "STANDARD", "DEEP_ARCHIVE", "LOCAL", "SSH", "FTPS", "FTP":
+	case "ALL", "STANDARD", "DEEP_ARCHIVE", "LOCAL", "SSH", "FTPS", "FTP", "MULTIPART":
 	default:
-		return fmt.Errorf("invalid -q mode %q (expected ALL, STANDARD, DEEP_ARCHIVE, LOCAL, SSH, FTPS, or FTP)", mode)
+		return fmt.Errorf("invalid -q mode %q (expected ALL, STANDARD, DEEP_ARCHIVE, LOCAL, SSH, FTPS, FTP, or MULTIPART)", mode)
 	}
 
 	cfg := eng.ConfigSnapshot()
@@ -468,6 +470,45 @@ func runQuery(ctx context.Context, eng *Engine, targetSlot int, mode string) err
 		return err
 	}
 	client := cfg.EffectiveClient()
+
+	if q == "MULTIPART" {
+		scopeClient := client
+		if strings.EqualFold(scopeClient, "ALL") {
+			scopeClient = ""
+		}
+		for idx, store := range stores {
+			inc, lErr := store.ListIncompleteUploads(ctx, scopeClient)
+			if lErr != nil {
+				return fmt.Errorf("target %d (%s): %w", store.Slot(), store.DisplayURI(scopeClient), lErr)
+			}
+			if len(stores) > 1 {
+				if idx > 0 {
+					fmt.Println()
+				}
+				fmt.Printf("=== Target %d (%s): %s ===\n", store.Slot(), strings.ToUpper(store.Driver()), store.DisplayURI(scopeClient))
+			}
+			if len(inc) == 0 {
+				continue
+			}
+			fmt.Printf("%-13s  %5s  %12s  %-19s  %-48s  %s\n",
+				"STORAGE_CLASS", "PARTS", "SIZE", "INITIATED", "KEY", "UPLOAD_ID")
+			for _, u := range inc {
+				ts := "—"
+				if !u.Initiated.IsZero() {
+					ts = u.Initiated.Format("2006-01-02 15:04:05")
+				}
+				fmt.Printf("%-13s  %5d  %12s  %-19s  %-48s  %s\n",
+					u.StorageClass,
+					u.Parts,
+					FormatBytes(u.Size),
+					ts,
+					u.Key,
+					u.UploadID,
+				)
+			}
+		}
+		return nil
+	}
 
 	for idx, store := range stores {
 		objs, err := store.ListObjects(ctx, client, q)
@@ -525,6 +566,31 @@ func runQuery(ctx context.Context, eng *Engine, targetSlot int, mode string) err
 		}
 	}
 	return nil
+}
+
+func runPrune(ctx context.Context, eng *Engine, targetSlot int) error {
+	cfg := eng.ConfigSnapshot()
+	scopeClient := cfg.EffectiveClient()
+	if strings.EqualFold(scopeClient, "ALL") {
+		scopeClient = ""
+	}
+	results, err := eng.PruneTargetOrphans(ctx, targetSlot, scopeClient, DefaultManualPruneMinAge)
+	for _, res := range results {
+		if len(res.Reaped) == 0 {
+			fmt.Printf("target %d (%s): clean — 0 stale incomplete uploads (>%s)\n",
+				res.Slot, res.DisplayURI, DefaultManualPruneMinAge)
+			continue
+		}
+		for _, u := range res.Reaped {
+			ts := "—"
+			if !u.Initiated.IsZero() {
+				ts = u.Initiated.Format("2006-01-02 15:04:05")
+			}
+			fmt.Printf("pruned on target %d (%s): %s [class=%s parts=%d size=%s initiated=%s id=%s]\n",
+				res.Slot, res.DisplayURI, u.Key, u.StorageClass, u.Parts, FormatBytes(u.Size), ts, u.UploadID)
+		}
+	}
+	return err
 }
 
 func runDelete(ctx context.Context, eng *Engine, targetSlot int, target string) error {
@@ -612,6 +678,22 @@ func runSelfTest(ctx context.Context, eng *Engine, targetSlot int) error {
 			return fmt.Errorf("%s (%s): %w", label, store.DisplayURI(client), err)
 		}
 		fmt.Printf("%-11s: PASS — %s (%s reachable)\n", label, store.DisplayURI(client), strings.ToUpper(store.Driver()))
+
+		if s3st, ok := store.(*S3Store); ok {
+			totalMP, staleMP, oldestMP, mpErr := s3st.BucketIncompleteSummary(ctx, DefaultAutoPruneMinAge)
+			switch {
+			case mpErr != nil:
+				fmt.Printf("%-11s: WARN — multipart check skipped (%v)\n", "multipart", mpErr)
+			case staleMP > 0:
+				fmt.Printf("%-11s: WARN — %d stale incomplete multipart upload(s) in s3://%s/ (oldest %s; run 'kerr -c ALL -q MULTIPART')\n",
+					"multipart", staleMP, s3st.BucketName(), oldestMP.Format("2006-01-02 15:04:05"))
+			case totalMP > 0:
+				fmt.Printf("%-11s: INFO — %d active/recent multipart upload(s) (<%s old) in s3://%s/\n",
+					"multipart", totalMP, DefaultAutoPruneMinAge, s3st.BucketName())
+			default:
+				fmt.Printf("%-11s: PASS — 0 incomplete multipart uploads in s3://%s/\n", "multipart", s3st.BucketName())
+			}
+		}
 	}
 	return nil
 }
@@ -650,6 +732,9 @@ func main() {
 		actionCount++
 	}
 	if opts.RunJobs {
+		actionCount++
+	}
+	if opts.PruneOrphans {
 		actionCount++
 	}
 	if selfTest {
@@ -791,6 +876,12 @@ func main() {
 	case opts.RunJobs:
 		if err := eng.PollAndRunPendingJobs(ctx); err != nil {
 			fmt.Fprintf(os.Stderr, "%s: job poll error: %v\n", prog, err)
+			os.Exit(1)
+		}
+
+	case opts.PruneOrphans:
+		if err := runPrune(ctx, eng, opts.TargetSlot); err != nil {
+			fmt.Fprintf(os.Stderr, "%s: prune error: %v\n", prog, err)
 			os.Exit(1)
 		}
 

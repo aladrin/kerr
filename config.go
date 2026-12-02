@@ -268,7 +268,7 @@ func (t TargetConfig) DisplayURI(client string) string {
 		case rp != "" && c != "":
 			return fmt.Sprintf("%s://%s/%s/%s/", scheme, h, rp, c)
 		case rp != "":
-			return fmt.Sprintf("%s://%s/%s/", scheme, h, rp)
+			return fmt.Sprintf("%s://%s/", scheme, h, rp)
 		case c != "":
 			return fmt.Sprintf("%s://%s/%s/", scheme, h, c)
 		default:
@@ -305,21 +305,22 @@ type Config struct {
 
 // CLIOptions represents command-line flag overrides and execution modes.
 type CLIOptions struct {
-	ConfigPath string
-	TargetSlot int    // -g 1|2 optional target selector (0 = automatic / all configured targets)
-	Bucket     string // -b S3 bucket override
-	Client     string
-	KeyPath    string
-	OpenSSLBin string
-	Tier       string
-	Mount      string
-	DumpLevel  int    // -1 when unset
-	RestoreObj string // -r archive name
-	RestoreDst string // -o optional alternate destination path
-	DeleteObj  string // -D object or snapshot base name
-	QueryMode  string // -q ALL|STANDARD|DEEP_ARCHIVE
-	RunJobs    bool   // -J poll and execute pending restore jobs
-	ForceTUI   bool   // -u force interactive TUI
+	ConfigPath   string
+	TargetSlot   int    // -g 1|2 optional target selector (0 = automatic / all configured targets)
+	Bucket       string // -b S3 bucket override
+	Client       string
+	KeyPath      string
+	OpenSSLBin   string
+	Tier         string
+	Mount        string
+	DumpLevel    int    // -1 when unset
+	RestoreObj   string // -r archive name
+	RestoreDst   string // -o optional alternate destination path
+	DeleteObj    string // -D object or snapshot base name
+	QueryMode    string // -q ALL|STANDARD|DEEP_ARCHIVE|LOCAL|SSH|FTPS|FTP|MULTIPART
+	RunJobs      bool   // -J poll and execute pending restore jobs (+ daily orphan sweep)
+	PruneOrphans bool   // -P abort/remove stale incomplete uploads & temp files
+	ForceTUI     bool   // -u force interactive TUI
 }
 
 // DefaultHostnameShort returns the short local hostname without domain suffix.
@@ -602,6 +603,10 @@ func (c *Config) EffectiveTier(override string) string {
 
 func (c *Config) JobsDir() string {
 	return filepath.Join(c.EffectiveDBDir(), "jobs")
+}
+
+func (c *Config) PruneStampFile() string {
+	return filepath.Join(c.EffectiveDBDir(), ".gc_last")
 }
 
 func (c *Config) CatalogCacheDir(client string) string {
