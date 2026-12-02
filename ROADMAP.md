@@ -20,24 +20,24 @@ Every new operating system or filesystem driver added to Kerr must preserve four
 | Platform (`GOOS`) | Filesystems | Snapshot / Dump Mechanism | Stream Format | Crypto Provider | Target Backends |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **OpenBSD** (`openbsd`) | `ffs` (FFS1 / FFS2) | Base `/sbin/dump` + `/sbin/restore` | BSD `dump` | Base LibreSSL (`-chacha`) | `s3`, `local` (Disk/NFS), `ssh`, `ftps`/`ftp` |
+| **FreeBSD** (`freebsd`) | `ufs` (UFS1 / UFS2) | Base `/sbin/dump` (`-L` snapshot) + `/sbin/restore` | BSD `dump` | Base OpenSSL (`-chacha20`) or LibreSSL (`-chacha`) | `s3`, `local` (Disk/NFS), `ssh`, `ftps`/`ftp` |
+| **FreeBSD** (`freebsd`) | `zfs` (dataset root) | Base `/sbin/zfs snapshot` (`<mnt>/.zfs/snapshot/...`) | POSIX `pax` (base `bsdtar`) | Base OpenSSL (`-chacha20`) or LibreSSL (`-chacha`) | `s3`, `local` (Disk/NFS), `ssh`, `ftps`/`ftp` |
 | **Linux** (`linux`) | `ext2`, `ext3`, `ext4` | `dump(8)` + `restore(8)` | Linux `dump` | OpenSSL (`-chacha20`) or `/opt/kerr` LibreSSL (`-chacha`) | `s3`, `local` (Disk/NFS/CIFS), `ssh`, `ftps`/`ftp` |
-| **Linux** (`linux`) | `xfs` | `xfsdump(8)` + `xfsrestore(8)` | `xFSdUmP\0` | OpenSSL or LibreSSL | `s3`, `local`, `ssh`, `ftps`/`ftp` |
+| **Linux** (`linux`) | `xfs` | `xfsdump(8)` + `xfsrestore(8)` | `xFSdump0` | OpenSSL or LibreSSL | `s3`, `local`, `ssh`, `ftps`/`ftp` |
 | **Linux** (`linux`) | `btrfs` (subvol root) | `btrfs subvolume snapshot -r` | POSIX `pax` (GNU `tar`) | OpenSSL or LibreSSL | `s3`, `local`, `ssh`, `ftps`/`ftp` |
 | **Linux** (`linux`) | `zfs` (dataset root) | `zfs snapshot` (`<mnt>/.zfs/snapshot/...`) | POSIX `pax` (GNU `tar`) | OpenSSL or LibreSSL | `s3`, `local`, `ssh`, `ftps`/`ftp` |
 
 ---
 
-## 3. Shared Cross-Platform Plumbing (Prerequisites for BSD & macOS)
+## 3. Shared Cross-Platform Plumbing (Implemented in `tar_snapshot.go` & `platform_<os>.go`)
 
-The `btrfs`/`zfs` snapshot-plus-`pax` architecture (`ScanMountChanges` -> NUL-delimited incremental file list -> `tar` stream + frozen `CatalogRoot` stat parser) generalizes to BSD/illumos ZFS, CephFS, GPFS, HAMMER2, and APFS once two small abstractions are factored out:
+The `btrfs`/`zfs` snapshot-plus-`pax` architecture (`ScanMountChanges` -> NUL-delimited incremental file list -> `tar` stream + frozen `CatalogRoot` stat parser) generalizes to BSD/illumos ZFS, CephFS, GPFS, HAMMER2, and APFS via two shared abstractions:
 
-1. **Two-Dialect `tar` Command Builder (`TarGNU` vs. `TarBSD`):**
+1. **Two-Dialect `tar` Command Builder (`TarGNU` vs. `TarBSD` — Implemented):**
   - **`TarGNU` (Linux / illumos `gtar`):** Uses `--format=pax --numeric-owner --xattrs --xattrs-include=* --acls --sparse --no-recursion --null -T <list>` and `--quoting-style=literal -tf -`; treats exit code `2` (`Not found in archive`) as benign during selective multi-level chain restores.
-  - **`TarBSD` (FreeBSD / NetBSD / DragonFly BSD / macOS `libarchive` `bsdtar`):** Uses `--format pax --numeric-owner --acls --xattrs --fflags --null -n -T <list> -cf -` (substituting `--mac-metadata` on `darwin`) and `--numeric-owner --same-owner -p --acls --xattrs --fflags -S -xf - -C <stageDir>`; treats `bsdtar` exit code `1` (`Not found in archive`) as benign during selective chain restores.
-2. **`Stat_t` Timestamp Accessor (`statTimes`):**
-  - `linux`, `openbsd`, and `freebsd` expose `Stat_t.Atim`, `Stat_t.Mtim`, and `Stat_t.Ctim`.
-  - `netbsd` and `darwin` expose `Stat_t.Atimespec`, `Stat_t.Mtimespec`, and `Stat_t.Ctimespec`.
-  - A 3-line helper per `platform_<os>.go` unifies `config.go` and `engine.go` across all Unix targets.
+  - **`TarBSD` (FreeBSD / NetBSD / DragonFly BSD / macOS `libarchive` `bsdtar`):** Uses `--format pax --numeric-owner --acls --xattrs --fflags --null -n -T <list> -cf -` (substituting `--mac-metadata` on `darwin`) and `--numeric-owner --same-owner -p --acls --xattrs --fflags -S -xf - -C <stageDir>`; escapes selective glob metacharacters and treats `bsdtar` exit code `1` (`Not found in archive`) as benign during selective chain restores.
+2. **`Stat_t` Timestamp & BSD `chflags` Accessors (`statTimes`, `statTimespecs`, `prepareOverwriteFlags` — Implemented):**
+  - `linux`, `openbsd`, and `freebsd` expose `Stat_t.Atim`, `Stat_t.Mtim`, and `Stat_t.Ctim` via `statTimes` / `statTimespecs` (ready for `Atimespec`/`Mtimespec`/`Ctimespec` on `netbsd` and `darwin`), plus BSD `chflags`-aware staging and cleanup hooks for `UF_IMMUTABLE`/`SF_IMMUTABLE` files.
 
 ---
 
@@ -46,10 +46,10 @@ The `btrfs`/`zfs` snapshot-plus-`pax` architecture (`ScanMountChanges` -> NUL-de
 | Priority | OS (`GOOS`) | Filesystem | Snapshot Hook | Stream & Metadata Driver | Extra Host Packages | Effort |
 | :---: | :--- | :--- | :--- | :--- | :--- | :---: |
 | **Done** | **Linux** (`linux`) | **OpenZFS** (`zfs`) | `zfs snapshot ds@kerr_...` (`<mnt>/.zfs/snapshot/...`) | `TarGNU` (`pax`, xattrs, POSIX ACLs, sparse) | `zfsutils-linux`, `tar` | Shipped |
+| **Done** | **FreeBSD 14/15** (`freebsd`) | **OpenZFS** (`zfs`) & **UFS2** (`ufs`) | `zfs snapshot` (`.zfs/snapshot`) / `dump -L` (`mksnap_ffs`) | Base `bsdtar` (`TarBSD`) & base `/sbin/dump` | **Zero (100% Base OS)** | Shipped |
 | **P1** | **Linux** (`linux`) | **CephFS** (`ceph`, `ceph-fuse`) | `mkdir("<mnt>/.snap/...")` + `ceph.dir.rctime` xattr prune | `TarGNU` (`--xattrs-exclude=ceph.dir.*`) | **Zero** (kernel/FUSE + base `tar`) | Very Low |
 | **P1** | **Linux** (`linux`) | **Boot / Live** (`vfat`, `/boot`, `f2fs`) | Optional LVM `lvcreate -s` or opt-in live read | `TarGNU` (`--one-file-system`) | Base `tar` (+ `lvm2` if LVM) | Very Low |
 | **P1** | **Linux** (`linux`) | **Bcachefs** (`bcachefs` DKMS) | `bcachefs subvolume snapshot` | `TarGNU` (`pax`, xattrs, ACLs) | `bcachefs-tools` + DKMS (6.18+) | Low |
-| **P2** | **FreeBSD 14/15** (`freebsd`) | **OpenZFS** (`zfs`) & **UFS2** (`ufs`) | `zfs snapshot` (`.zfs/snapshot`) / `dump -L` (`mksnap_ffs`) | Base `bsdtar` (`TarBSD`) & base `/sbin/dump` | **Zero (100% Base OS)** | Low |
 | **P3** | **NetBSD 10/11** (`netbsd`) | **FFSv2** (`ffs`) & **ZFS** (`zfs`) | `dump -X` (`fss(4)` snapshot) / `.zfs/snapshot` | Base `dump`/`restore` & base `bsdtar` | **Zero (100% Base OS)** | Low–Med |
 | **P3** | **DragonFly BSD** (`dragonfly`) | **HAMMER2** (`hammer2`) | `hammer2 snapshot` + read-only PFS mount | Base `bsdtar` (`TarBSD`, `--fflags`) | **Zero (100% Base OS)** | Medium |
 | **P3** | **illumos / OmniOS** (`illumos`) | **ZFS** (`zfs`) | `zfs snapshot` (`.zfs/snapshot/...`) | `gtar` (`TarGNU`) or `bsdtar` (`TarBSD`) | `gtar` / OpenSSL 3 | Medium |
@@ -80,14 +80,14 @@ The `btrfs`/`zfs` snapshot-plus-`pax` architecture (`ScanMountChanges` -> NUL-de
 
 ---
 
-### Phase 2: FreeBSD (`GOOS=freebsd` — OpenZFS + UFS2)
+### Phase 2: FreeBSD (`GOOS=freebsd` — OpenZFS + UFS2) — Completed
 **Goal:** Deliver a 100% base-system, zero-package BSD port matching OpenBSD's operational simplicity.
 
-- **Base OS Capabilities (FreeBSD 14.x & 15.x):**
-  - Base `/usr/bin/openssl` (OpenSSL 3.0 / 3.5 LTS supporting `-chacha20 -pbkdf2 -iter 100000 -pass fd:3`), base `/usr/bin/ssh`, `/etc/dumpdates`, `TIOCGETA`/`TIOCSETA` raw terminal ioctls, and identical `unix.Stat_t` timestamp field names (`Atim`/`Mtim`/`Ctim`).
-- **Filesystem Drivers (`platform_freebsd.go`):**
-  - **OpenZFS (`zfs`):** Shares the exact `.zfs/snapshot` lifecycle from Phase 1 paired with base `/usr/bin/bsdtar` (`TarBSD` dialect preserving NFSv4/POSIX ACLs via `--acls`, extended attributes via `--extattr`/`--xattrs`, and BSD file flags via `--fflags`).
-  - **UFS2 (`ufs`):** Uses base `/sbin/dump -L` (which automatically creates a live `.snap` UFS2 snapshot via `mksnap_ffs(8)` when dumping mounted filesystems) and `/sbin/restore`.
+- [x] **Base OS Capabilities (FreeBSD 14.x & 15.x) — Completed:**
+  - Base `/usr/bin/openssl` (OpenSSL 3.x supporting `-chacha20 -pbkdf2 -iter 100000 -pass fd:3`, plus optional LibreSSL `-chacha` override), base `/usr/bin/ssh`, `/etc/dumpdates`, `unix.Getfsstat` kernel mount table discovery, `EMLINK` `O_NOFOLLOW` symlink keyfile protection, `TIOCGETA`/`TIOCSETA` raw terminal ioctls, and `statTimes` timestamp accessors.
+- [x] **Filesystem Drivers (`platform_freebsd.go` + `tar_snapshot.go`) — Completed:**
+  - **OpenZFS (`zfs`):** Shares `.zfs/snapshot` lifecycle with base `/usr/bin/bsdtar` (`TarBSD` `pax` dialect preserving NFSv4/POSIX.1e ACLs via `--acls`, user extended attributes via `--xattrs`, sparse holes via `-S`, and BSD file flags via `--fflags` with `chflags`-safe staged commit/cleanup), while rejecting `nullfs` bind mounts and `@` snapshot mounts.
+  - **UFS2 (`ufs`):** Uses base `/sbin/dump` (enabling `-L` live `mksnap_ffs(8)` snapshots on non-SU+J read-write mounts and automatically falling back on `MNT_SUJ` journaled soft-updates mounts) and `/sbin/restore`, while excluding root `.snap` from incremental change scans.
 
 ---
 

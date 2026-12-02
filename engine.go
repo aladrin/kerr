@@ -1,4 +1,4 @@
-//go:build openbsd || linux
+//go:build openbsd || linux || freebsd
 
 package main
 
@@ -644,7 +644,7 @@ func sortStoresByPriority(stores []TargetStore, preferredSlot int) []TargetStore
 	return ordered
 }
 
-// ResolveSSL resolves and validates the active OS SSL runtime (LibreSSL on OpenBSD; LibreSSL or OpenSSL on Linux).
+// ResolveSSL resolves and validates the active OS SSL runtime (LibreSSL on OpenBSD; OpenSSL or LibreSSL on FreeBSD/Linux).
 func (e *Engine) ResolveSSL() (*SSLRuntime, error) {
 	return ResolveSSLRuntime(e.ConfigSnapshot())
 }
@@ -719,6 +719,7 @@ func parseStatToCatalogEntry(mntPath, relPath, fallbackType string, fallbackIno 
 		}
 	}
 
+	_, mtime, _ := statTimes(&st)
 	return CatalogEntry{
 		Inode:      uint64(st.Ino),
 		Type:       fType,
@@ -726,13 +727,13 @@ func parseStatToCatalogEntry(mntPath, relPath, fallbackType string, fallbackIno 
 		UID:        uint32(st.Uid),
 		GID:        uint32(st.Gid),
 		Size:       int64(st.Size),
-		Mtime:      int64(st.Mtim.Sec),
+		Mtime:      mtime.Unix(),
 		LinkTarget: linkTarget,
 		Path:       relPath,
 	}
 }
 
-// parseRestoreTVLine parses both OpenBSD `/sbin/restore -t -v` (`"dir     673920\t./account"`)
+// parseRestoreTVLine parses BSD `/sbin/restore -t -v` (`"dir     673920\t./account"`)
 // and Linux e2fsprogs `restore -t -v` (`"dir \t    673920\t./account"`) lines without clobbering
 // spaces or tabs embedded inside filenames.
 func parseRestoreTVLine(clean string) (recType string, ino uint64, rawPath string) {
@@ -791,6 +792,8 @@ func parseRestoreTVOutput(r io.Reader, mountPoint string, countAtomic *atomic.In
 				if rel != "" && rel != "." &&
 					rel != ".zfs" &&
 					!strings.HasPrefix(rel, ".zfs/") &&
+					rel != ".snap" &&
+					!strings.HasPrefix(rel, ".snap/") &&
 					!strings.HasPrefix(rel, ".kerr_stage_") &&
 					!strings.HasPrefix(rel, ".kerr_btrfs_snap_") {
 					if _, dup := seen[rel]; !dup {
@@ -1110,7 +1113,7 @@ func resolveCommonTargetBaseline(
 	}
 }
 
-// alignDumpSecondBoundary advances past the next whole-second wall-clock tick (+20ms Linux coarse-clock guard)
+// alignDumpSecondBoundary advances past the next whole-second wall-clock tick (+20ms coarse-clock guard)
 // before taking a snapshot or launching dump(8), ensuring pre-existing sub-second mtimes are strictly < dumpStartTime
 // while post-snapshot writes in the new second are >= dumpStartTime.
 func alignDumpSecondBoundary(ctx context.Context) (time.Time, error) {
@@ -2102,7 +2105,8 @@ func applyStatMetadata(dst string, st *unix.Stat_t) {
 	if (rawMode & unix.S_IFMT) != unix.S_IFLNK {
 		_ = os.Chmod(dst, os.FileMode(rawMode&07777))
 	}
-	ts := []unix.Timespec{st.Atim, st.Mtim}
+	atim, mtim, _ := statTimespecs(st)
+	ts := []unix.Timespec{atim, mtim}
 	_ = unix.UtimesNanoAt(unix.AT_FDCWD, dst, ts, unix.AT_SYMLINK_NOFOLLOW)
 }
 
@@ -2134,7 +2138,7 @@ func copySingleFileCrossFS(src, dst string, st *unix.Stat_t) error {
 
 	case unix.S_IFCHR, unix.S_IFBLK:
 		_ = os.Remove(dst)
-		if err := unix.Mknod(dst, rawMode, int(st.Rdev)); err != nil {
+		if err := mknodSpecial(dst, rawMode, uint64(st.Rdev)); err != nil {
 			return err
 		}
 		applyStatMetadata(dst, st)
@@ -2194,6 +2198,7 @@ func commitNode(src, dst string, count *int) error {
 		if err := os.MkdirAll(filepath.Dir(dst), 0755); err != nil {
 			return err
 		}
+		savedFlags := prepareOverwriteFlags(src, dst, &st)
 		if dstInfo, err := os.Lstat(dst); err == nil && dstInfo.IsDir() {
 			if rmErr := os.Remove(dst); rmErr != nil {
 				return fmt.Errorf("cannot overwrite non-empty directory %s with non-directory: %w", dst, rmErr)
@@ -2209,12 +2214,14 @@ func commitNode(src, dst string, count *int) error {
 				return fmt.Errorf("commit %s -> %s: %w", src, dst, err)
 			}
 		}
+		restoreCommittedFlags(dst, &st, savedFlags)
 		if count != nil {
 			*count++
 		}
 		return nil
 	}
 
+	savedFlags := prepareOverwriteFlags(src, dst, &st)
 	if dstInfo, err := os.Lstat(dst); err == nil && !dstInfo.IsDir() {
 		if rmErr := os.Remove(dst); rmErr != nil {
 			return fmt.Errorf("replace file %s with directory: %w", dst, rmErr)
@@ -2232,6 +2239,7 @@ func commitNode(src, dst string, count *int) error {
 		name := de.Name()
 		if name == "restoresymtable" ||
 			name == ".zfs" ||
+			name == ".snap" ||
 			strings.HasPrefix(name, "xfsrestorehousekeeping") ||
 			strings.HasPrefix(name, ".kerr_btrfs_snap_") {
 			continue
@@ -2241,6 +2249,7 @@ func commitNode(src, dst string, count *int) error {
 		}
 	}
 	applyStatMetadata(dst, &st)
+	restoreCommittedFlags(dst, &st, savedFlags)
 	return nil
 }
 
@@ -2454,7 +2463,7 @@ func (e *Engine) stepJob(ctx context.Context, id string, onProgress func(Restore
 	}
 
 	stageDir := filepath.Join(jobSnap.MountPoint, ".kerr_stage_"+jobSnap.ID)
-	_ = os.RemoveAll(stageDir)
+	removeStageDirAll(stageDir)
 	if err := os.MkdirAll(stageDir, 0700); err != nil {
 		snap := e.updateJob(id, true, func(j *RestoreJob) {
 			j.Status = JobFailed
@@ -2466,7 +2475,7 @@ func (e *Engine) stepJob(ctx context.Context, id string, onProgress func(Restore
 		return err
 	}
 	defer func() {
-		_ = os.RemoveAll(stageDir)
+		removeStageDirAll(stageDir)
 	}()
 
 	srcBody, contentLen, err := store.OpenStream(ctx, jobSnap.Archive.DataKey)
@@ -2518,7 +2527,7 @@ func (e *Engine) stepJob(ctx context.Context, id string, onProgress func(Restore
 	}
 	defer zstdDec.Close()
 
-	// Peek 512-byte decompressed header (without consuming bytes) so Linux auto-selects restore, xfsrestore, or GNU tar.
+	// Peek 512-byte decompressed header (without consuming bytes) so FreeBSD/Linux auto-selects restore, xfsrestore, or tar.
 	peekReader := bufio.NewReaderSize(zstdDec, 64*1024)
 	magicHeader, peekErr := peekReader.Peek(512)
 	if len(magicHeader) == 0 && peekErr != nil && peekErr != io.EOF {

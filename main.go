@@ -1,4 +1,4 @@
-//go:build openbsd || linux
+//go:build openbsd || linux || freebsd
 
 package main
 
@@ -184,6 +184,7 @@ func cliParseStreamingPhase(phase string) (medTag, shortTag, levelTag string, ok
 	}
 	driver = strings.TrimPrefix(driver, "linux-")
 	driver = strings.TrimPrefix(driver, "openbsd-")
+	driver = strings.TrimPrefix(driver, "freebsd-")
 
 	levelTag = lvl
 	if targets != "" {
@@ -295,7 +296,7 @@ func cliFormatDumpProgress(p DumpProgress, tick, cols int) string {
 
 	candidates := [][2]string{
 		{medTag, fmt.Sprintf("%s/%s  enc:%s  %s  %s", rawStr, estStr, encStr, rateStr, tailStr)},
-		{shortTag, fmt.Sprintf("%s/%s  enc:%s  %s  %s", rawStr, estStr, rateStr, tailStr)},
+		{shortTag, fmt.Sprintf("%s/%s  enc:%s  %s  %s", rawStr, estStr, encStr, rateStr, tailStr)},
 		{shortTag, fmt.Sprintf("%s/%s  %s  %s", rawStr, estStr, rateStr, tailStr)},
 		{levelTag, fmt.Sprintf("%s/%s  %s  %s", rawStr, estStr, rateStr, tailStr)},
 		{levelTag, fmt.Sprintf("%s  %s  %s", rawStr, rateStr, tailStr)},
@@ -375,7 +376,7 @@ func printUsage(w io.Writer, prog string) {
 	fmt.Fprintf(w, "  (no action)    launch interactive console UI when attached to a TTY\n")
 	fmt.Fprintf(w, "  -u, --ui       launch interactive console UI\n")
 	fmt.Fprintf(w, "  -d level       dump filesystem at -m (level 0..9) simultaneously to configured targets (max %d)\n", MaxTargets)
-	fmt.Fprintf(w, "                 (OpenBSD: ffs | Linux: ext2/3/4, xfs, btrfs, zfs -> s3, local/nfs/cifs, ssh, ftps/ftp)\n")
+	fmt.Fprintf(w, "                 (OpenBSD: ffs | FreeBSD: ufs, zfs | Linux: ext2/3/4, xfs, btrfs, zfs -> s3, local/nfs/cifs, ssh, ftps/ftp)\n")
 	fmt.Fprintf(w, "  -r archive     restore archive into -m (prefers fastest READY target unless -g 1|2 is set)\n")
 	fmt.Fprintf(w, "  -J             poll and execute pending/thawing restore jobs (+ daily orphan sweep)\n")
 	fmt.Fprintf(w, "  -P             abort/remove stale incomplete uploads & temp files (>1h old; -c ALL for all clients)\n")

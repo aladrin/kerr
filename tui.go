@@ -1,4 +1,4 @@
-//go:build openbsd || linux
+//go:build openbsd || linux || freebsd
 
 package main
 
@@ -374,7 +374,7 @@ func compactSSLSummary(summary string) string {
 	return strings.Join(strings.Fields(s), " ")
 }
 
-// RunTUI launches the 4-view Kerr terminal console on OpenBSD or Linux.
+// RunTUI launches the 4-view Kerr terminal console on OpenBSD, FreeBSD, or Linux.
 func RunTUI(ctx context.Context, eng *Engine, initialSlot int) error {
 	tty, origTerm, err := openRawTTY()
 	if err != nil {
@@ -2106,7 +2106,7 @@ func clampANSILine(line string, maxCols int) string {
 // --- ABOUT KERR MODAL OVERLAY ---
 
 func (s *tuiState) buildAboutModal(maxCols int) ([]string, int) {
-	boxWidth := min(68, max(26, maxCols-4))
+	boxWidth := min(74, max(26, maxCols-4))
 	innerWidth := boxWidth - 2
 
 	topBorder := func(title string) string {
@@ -2155,7 +2155,7 @@ func (s *tuiState) buildAboutModal(maxCols int) ([]string, int) {
 		kvRow("Crypto", "ChaCha20 + PBKDF2-100k + KERR-V2 HMAC-SHA256", RESET),
 		kvRow("SSL", s.sslSummary, LIME),
 		kvRow("Key ID", s.keyFP, RESET),
-		kvRow("Drivers", "OpenBSD ffs │ Linux ext2/3/4, xfs, btrfs, zfs", RESET),
+		kvRow("Drivers", "OpenBSD ffs │ FreeBSD ufs,zfs │ Linux ext2-4,xfs,btrfs,zfs", RESET),
 		kvRow("Targets", "s3, local/nfs/cifs, ssh, ftps/ftp (max 2)", CYAN),
 		kvRow("Source", RepoURL, BLUE+BOLD),
 		divider,

@@ -1,4 +1,4 @@
-//go:build openbsd || linux
+//go:build openbsd || linux || freebsd
 
 package main
 
@@ -35,7 +35,7 @@ var (
 	ErrStreamIncomplete = errors.New("cryptographic stream did not complete cleanly")
 )
 
-// SSLRuntime describes the validated SSL CLI provider (OpenBSD LibreSSL, Linux LibreSSL, or Linux OpenSSL).
+// SSLRuntime describes the validated SSL CLI provider (OpenBSD LibreSSL, FreeBSD/Linux OpenSSL, or LibreSSL).
 type SSLRuntime struct {
 	Binary        string
 	Version       string
@@ -50,6 +50,17 @@ func (rt *SSLRuntime) Summary() string {
 		return "SSL:UNRESOLVED"
 	}
 	return fmt.Sprintf("%s [%s]", rt.Version, rt.CipherFlag)
+}
+
+func probeCipherSupport(bin, ldPath, cipherFlag string) bool {
+	cmd := exec.Command(bin, "enc", cipherFlag, "-pbkdf2", "-iter", "1000", "-salt", "-e", "-pass", "pass:kerrprobe")
+	if ldPath != "" {
+		cmd.Env = applyLDLibraryPath(os.Environ(), ldPath)
+	}
+	cmd.Stdin = bytes.NewReader([]byte("probe"))
+	cmd.Stdout = io.Discard
+	cmd.Stderr = io.Discard
+	return cmd.Run() == nil
 }
 
 // KeyMaterial holds domain-separated encryption and authentication secrets loaded from a 0400 keyfile.
