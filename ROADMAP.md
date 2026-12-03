@@ -1,6 +1,6 @@
 # Kerr OS & Filesystem Expansion Roadmap
 
-This document records the architectural analysis, compatibility matrix, and prioritized implementation sequence for extending **Kerr** across Unix/BSD/illumos operating systems, enterprise/HPC distributed filesystems, macOS, and Windows (via WSL2 and native `GOOS=windows`).
+This document records the architectural analysis, compatibility matrix, and prioritized implementation sequence for extending **Kerr** across Unix/BSD/illumos operating systems, enterprise/HPC distributed filesystems, macOS, Windows (via WSL2 and native `GOOS=windows`), and Plan 9 / 9front (`GOOS=plan9`).
 
 ---
 
@@ -9,8 +9,8 @@ This document records the architectural analysis, compatibility matrix, and prio
 Every operating system or filesystem driver in Kerr preserves four core guarantees:
 
 1. **Zero-CGO Static Binary (`CGO_ENABLED=0`):** Cross-compilable from a single Go source tree without linking external C shared libraries.
-2. **End-to-End Authenticated Streaming (`O(1)` Local Staging on Dump):** Single-pass `DumpCmd -> zstd -> ChaCha20 (PBKDF2-100k via fd:3) -> KERR-V2 HMAC-SHA256` fanned out concurrently to 1–2 targets (`s3`, `local`/NFS/CIFS, `ssh`, `ftps`/`ftp`), with self-healing multi-target baseline convergence (`L_inc -> L0 -> promote new L0`).
-3. **Zero Third-Party Packages Where Base OS Provides Primitives:** On OpenBSD, FreeBSD, NetBSD, DragonFly BSD, and macOS, Kerr operates strictly using base-system utilities (`openssl`, `ssh`, `dump`/`restore`, `zfs`, `hammer2`, `bsdtar`, `tmutil`).
+2. **End-to-End Authenticated Streaming (`O(1)` Local Staging on Dump):** Single-pass `DumpCmd -> zstd -> ChaCha20 (PBKDF2-100k via fd:3 or wire-compatible pure-Go) -> KERR-V2 HMAC-SHA256` fanned out concurrently to 1–2 targets (`s3`, `local`/NFS/CIFS/9P, `ssh`, `ftps`/`ftp`), with self-healing multi-target baseline convergence (`L_inc -> L0 -> promote new L0`).
+3. **Zero Third-Party Packages Where Base OS Provides Primitives:** On OpenBSD, FreeBSD, NetBSD, DragonFly BSD, macOS, and 9front, Kerr operates strictly using base-system utilities or standard-library Go primitives (`openssl`, `ssh`, `dump`/`restore`, `zfs`, `hammer2`, `bsdtar`, `tmutil`, `/srv/gefs.cmd`).
 4. **Emergency Bare-Metal Recoverability:** Every archive remains verifiable and extractable using standard OS CLI tools (`openssl`, `zstd`, and `restore`, `xfsrestore`, `bsdtar`, or `tar`) without requiring the `kerr` binary.
 
 ---
@@ -36,7 +36,7 @@ Every operating system or filesystem driver in Kerr preserves four core guarante
 
 ## 3. Shared Cross-Platform Plumbing (Implemented in `tar_snapshot.go` & `platform_<os>.go`)
 
-The snapshot-plus-`pax` architecture (`ScanMountChanges` -> NUL-delimited incremental file list -> `tar` stream + frozen `CatalogRoot` stat parser) powers Btrfs, OpenZFS, and HAMMER2 today and generalizes to CephFS, GPFS, and APFS via two shared abstractions:
+The snapshot-plus-`pax` architecture (`ScanMountChanges` -> NUL-delimited incremental file list -> `tar` stream + frozen `CatalogRoot` stat parser) powers Btrfs, OpenZFS, and HAMMER2 today and generalizes to CephFS, GPFS, APFS, and GEFS via shared abstractions:
 
 1. **Two-Dialect `tar` Command Builder (`TarGNU` vs. `TarBSD` — Implemented):**
   - **`TarGNU` (Linux / illumos `gtar`):** Uses `--format=pax --numeric-owner --xattrs --xattrs-include=* --acls --sparse --no-recursion --null -T <list>` and `--quoting-style=literal -tf -`; treats exit code `2` (`Not found in archive`) as benign during selective multi-level chain restores.
@@ -64,6 +64,8 @@ The snapshot-plus-`pax` architecture (`ScanMountChanges` -> NUL-delimited increm
 | **P6** | **Linux HPC** (`linux`) | **Lustre** (`lustre`) | Opt-in live subtree only (snapshots require MGS access) | `TarGNU` + pre-extract `lfs setstripe` pass | `lustre-client` (`lfs`) | High |
 | **P7A** | **Windows via WSL2** (`linux`) | **WSL2 `ext4` / Host `ntfs`, `refs`** | Native WSL2 VHD / Host VSS + `subst` + `mount -t drvfs -o ro` | Linux `dump` (VHD) / `TarGNU` (`drvfs` data vols) | WSL2 + base Linux `openssl`/`tar` | Low–Med |
 | **P7B** | **Windows Native** (`windows`) | **NTFS / ReFS** (Data vols only) | WMI `Win32_ShadowCopy` + `GLOBALROOT` symlink | `System32\tar.exe` + pure-Go ChaCha20+PBKDF2 | **Zero** (lacks NTFS SACL/DACL/ADS) | High |
+| **Watch** | **OpenBSD** (`openbsd`) | **GEFS** (`gefs` kernel port) | Native GEFS snapshot + read-only mount | Base `/bin/pax` or Go `archive/tar` (`PAX`) + LibreSSL | **Zero (once merged in base)** | Low |
+| **P8** | **Plan 9 / 9front** (`plan9`) | **GEFS** (`gefs`) | `/srv/gefs.cmd` (`snap`/`delsnap`) + `%snap` mount | Go `archive/tar` (`PAX`) + pure-Go ChaCha20+PBKDF2 | **Zero (100% Base 9front)** | High |
 
 ---
 
@@ -159,7 +161,7 @@ Running Kerr's standard Linux binary inside **WSL2** avoids rewriting `fd:3` pip
   - Because WSL2 `mount -t drvfs` (`plan9` / `virtiofs`) cannot mount raw `\\?\GLOBALROOT\Device\HarddiskVolumeShadowCopyN` paths directly—and direct `GLOBALROOT` symlinks fail `readlink` across 9P—Kerr on WSL2 can invoke `powershell.exe` from an **elevated** WSL2 session to create a `ClientAccessible` VSS shadow copy, map it to an ephemeral drive letter (`diskshadow expose` on Windows Server, or `mklink /D` + `subst` on Windows 10/11), mount `mount -t drvfs -o ro <letter>: /var/db/kerr/snaps/...`, and stream via GNU `tar` (`VirtioFS` recommended in `.wslconfig` for faster metadata scans).
   - **Scope Boundary:** Intended strictly for **Windows user/application data volumes** (`D:\Data`, project/database dumps). `drvfs` synthesizes POSIX permissions rather than preserving native NTFS SACLs/DACLs, Alternate Data Streams (ADS), or reparse points, and cannot perform bare-metal `C:\Windows` OS recovery.
 
-#### Phase 7B: Native Windows Binary (`GOOS=windows` — Lowest Priority / Deferred)
+#### Phase 7B: Native Windows Binary (`GOOS=windows` — Deferred)
 Only pursue a standalone native `kerr.exe` if deployment environments forbid WSL2 entirely. A native port requires five invasive subsystem replacements while still inheriting `bsdtar`'s NTFS system-state limitations:
 
 1. **In-Process OpenSSL-Compatible Crypto (`crypto.go`):** Windows `os/exec` rejects `ExtraFiles` (`fd:3`), and Windows ships no base `openssl.exe`. Requires an internal pure-Go `"Salted__"` + `PBKDF2-HMAC-SHA256` (100k iter) + `golang.org/x/crypto/chacha20` stream implementation wire-compatible with `openssl enc -chacha20` for emergency Linux recovery.
@@ -167,3 +169,26 @@ Only pursue a standalone native `kerr.exe` if deployment environments forbid WSL
 3. **VSS Snapshot Orchestration (`platform_windows.go`):** Create/delete WMI `Win32_ShadowCopy` snapshots (`ClientAccessible`), surface via temporary `GLOBALROOT` directory junctions, and stream with `C:\Windows\System32\tar.exe` (`--format pax`).
 4. **Windows Console / ConPTY TUI (`tui_windows.go`):** Replace `/dev/tty` `termios` and `SIGWINCH` with `CONIN$`/`CONOUT$`, `SetConsoleMode` (`ENABLE_VIRTUAL_TERMINAL_PROCESSING`), and console buffer resize events.
 5. **Mandatory File-Lock Handling (`engine.go`):** Handle `ERROR_SHARING_VIOLATION` during `commitNode` when overwriting open files on live NTFS volumes, and document that native Windows backups cover **data volumes only** (no NTFS SACLs/DACLs, ADS, EFS, or bootable `C:\Windows` system state).
+
+---
+
+### Phase 8: Plan 9 / 9front (`GOOS=plan9` — `gefs`) & OpenBSD `gefs`
+
+GEFS (Good Enough File System, Ori Bernstein's copy-on-write Bε-tree filesystem with lightweight deadlist snapshots) presents two distinct integration tracks:
+
+#### Track A: OpenBSD Kernel Port (`GOOS=openbsd` — Watch Item, Low Effort)
+- **Status:** An experimental preview of GEFS for the OpenBSD kernel (`sys/gefs`) was posted to `openbsd-tech` in late 2026 and is not yet merged into base OpenBSD.
+- **Integration Path:** Once `gefs` stabilizes in base OpenBSD, `platform_openbsd.go` can add `gefs` snapshot support with minimal effort—reusing OpenBSD's existing `flock(2)`, `0400` keyfiles, `TIOCGETA`/`TIOCSETA` TUI, and base LibreSSL (`-chacha`), paired with OpenBSD base `/bin/pax` or Go's in-process `archive/tar` (`FormatPAX`) so OpenBSD retains its strict **zero third-party packages** guarantee.
+
+#### Track B: Native 9front Port (`GOOS=plan9` — `gefs(4)` / `gefs(8)`, High Effort)
+Go cross-compiles static `plan9/amd64` binaries natively (`CGO_ENABLED=0`), and 9front's `gefs` snapshot semantics map cleanly onto Kerr's zero-staging architecture, provided four non-POSIX platform differences are bridged:
+
+1. **Snapshot & Permissive Namespace Mount (`platform_plan9.go`):**
+  - Issue `snap -m <base> kerr_<pid>_<ns>` to `/srv/gefs.cmd` to take an instantaneous CoW Bε-tree snapshot, mount `/srv/gefs` into Kerr's private per-process namespace via `syscall.Mount` using the `%kerr_<pid>_<ns>` permissive attach specifier (granting `adm`-group backup reads and `wstat` attribute commits across all user trees without permission failures), and issue `delsnap kerr_<pid>_<ns>` on cleanup.
+2. **POSIX Syscall Decoupling (Shared with Phase 7B):**
+  - Abstract `golang.org/x/sys/unix` calls across shared files behind thin `sys_unix.go` / `sys_plan9.go` adapters: use Plan 9 `DMEXCL` exclusive-open lockfiles in place of `flock(2)`, inspect `syscall.Dir` (`golang.org/x/sys/plan9`) for mtime/qid incremental scans (`ScanMountChanges`), and omit POSIX symlink/`O_NOFOLLOW`/`Setsid` assumptions.
+3. **In-Process OpenSSL-Compatible Crypto & `PAX` Tar Streaming:**
+  - Because 9front ships `libsec`/`factotum(4)` rather than OpenSSL/LibreSSL and base `/bin/tar` lacks `--format pax` and `--null -T`, Kerr on `plan9` will stream `/n/kerr_snap` through Go's standard library `archive/tar` (`FormatPAX`, recording Plan 9 UTF-8 `uid`/`gid`/`muid` owner strings and `DMAPPEND`/`DMEXCL`/`DMTMP` mode bits in `PAX` headers) directly into Phase 7B's pure-Go `"Salted__"` + `PBKDF2-HMAC-SHA256` (100k iter) + `golang.org/x/crypto/chacha20` cipher—requiring **zero external packages on 9front** while remaining 100% extractable on any BSD or Linux rescue host via `openssl enc -chacha20`, `zstd -d`, and `tar -xf -`.
+4. **Target Backends & Console Scope:**
+  - Pure-Go `s3` (using `/sys/lib/tls/ca.pem`), `local` (covering both local disks and remote 9P file servers mounted in the namespace), and `ftps`/`ftp` work natively. `SSHStore` adapts to 9front `/bin/ssh` + `factotum(4)` (`-u user`) when `GOOS=plan9`.
+  - Headless CLI modes (`-d`, `-r`, `-q`, `-J`, `-P`, `-S`) run directly in `rc` under `rio`, while interactive ANSI TUI (`-u`) runs inside 9front's `vt(1)` VT100 emulator via `/dev/consctl` (`rawon`).
