@@ -1,4 +1,4 @@
-//go:build openbsd || linux || freebsd
+//go:build openbsd || linux || freebsd || netbsd || dragonfly || illumos
 
 package main
 

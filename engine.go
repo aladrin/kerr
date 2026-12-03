@@ -1,4 +1,4 @@
-//go:build openbsd || linux || freebsd
+//go:build openbsd || linux || freebsd || netbsd || dragonfly || illumos
 
 package main
 
@@ -644,7 +644,7 @@ func sortStoresByPriority(stores []TargetStore, preferredSlot int) []TargetStore
 	return ordered
 }
 
-// ResolveSSL resolves and validates the active OS SSL runtime (LibreSSL on OpenBSD; OpenSSL or LibreSSL on FreeBSD/Linux).
+// ResolveSSL resolves and validates the active OS SSL runtime (LibreSSL or OpenSSL).
 func (e *Engine) ResolveSSL() (*SSLRuntime, error) {
 	return ResolveSSLRuntime(e.ConfigSnapshot())
 }
@@ -794,6 +794,9 @@ func parseRestoreTVOutput(r io.Reader, mountPoint string, countAtomic *atomic.In
 					!strings.HasPrefix(rel, ".zfs/") &&
 					rel != ".snap" &&
 					!strings.HasPrefix(rel, ".snap/") &&
+					rel != ".kerr_snaps" &&
+					!strings.HasPrefix(rel, ".kerr_snaps/") &&
+					!strings.Contains(rel, "/.kerr_snaps/") &&
 					!strings.HasPrefix(rel, ".kerr_stage_") &&
 					!strings.HasPrefix(rel, ".kerr_btrfs_snap_") {
 					if _, dup := seen[rel]; !dup {
@@ -2240,6 +2243,7 @@ func commitNode(src, dst string, count *int) error {
 		if name == "restoresymtable" ||
 			name == ".zfs" ||
 			name == ".snap" ||
+			name == ".kerr_snaps" ||
 			strings.HasPrefix(name, "xfsrestorehousekeeping") ||
 			strings.HasPrefix(name, ".kerr_btrfs_snap_") {
 			continue
@@ -2515,7 +2519,7 @@ func (e *Engine) stepJob(ctx context.Context, id string, onProgress func(Restore
 	}
 	defer decStream.Close()
 
-	zstdDec, err := zstd.NewReader(decStream)
+	zstdDec, err := zstd.NewReader(decStream, zstd.WithDecoderConcurrency(1))
 	if err != nil {
 		snap = e.updateJob(id, true, func(j *RestoreJob) {
 			j.Status = JobFailed
@@ -2525,9 +2529,15 @@ func (e *Engine) stepJob(ctx context.Context, id string, onProgress func(Restore
 		notify(snap)
 		return err
 	}
-	defer zstdDec.Close()
+	var closeZstdOnce sync.Once
+	closeZstd := func() {
+		closeZstdOnce.Do(func() {
+			zstdDec.Close()
+		})
+	}
+	defer closeZstd()
 
-	// Peek 512-byte decompressed header (without consuming bytes) so FreeBSD/Linux auto-selects restore, xfsrestore, or tar.
+	// Peek 512-byte decompressed header (without consuming bytes) so each OS auto-selects restore, xfsrestore, or tar.
 	peekReader := bufio.NewReaderSize(zstdDec, 64*1024)
 	magicHeader, peekErr := peekReader.Peek(512)
 	if len(magicHeader) == 0 && peekErr != nil && peekErr != io.EOF {
@@ -2615,6 +2625,7 @@ func (e *Engine) stepJob(ctx context.Context, id string, onProgress func(Restore
 
 	restoreWaitErr := restoreCmd.Wait()
 	copyErr := <-copyErrCh
+	closeZstd()
 
 	if restoreWaitErr != nil && !IsBenignRestoreExit(restoreCmd, restoreWaitErr, restoreStderr.String(), jobSnap.MarkedPaths, jobSnap.FullSnapshot) {
 		close(stopProg)

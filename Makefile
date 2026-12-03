@@ -17,15 +17,21 @@ build:
 	chmod 0755 "$(BINARY)"
 
 check:
-	@echo "[1/5] Checking formatting (gofmt -l .)..."
+	@echo "[1/8] Checking formatting (gofmt -l .)..."
 	@if "$(GOFMT)" -l . | grep -q .; then echo "Unformatted Go files (run 'make fmt'):" >&2; "$(GOFMT)" -l . >&2; exit 1; fi
-	@echo "[2/5] Running go vet (linux/amd64)..."
+	@echo "[2/8] Running go vet (linux/amd64)..."
 	GOOS=linux GOARCH=amd64 GOFLAGS="$(GOFLAGS)" CGO_ENABLED=0 "$(GO)" vet ./...
-	@echo "[3/5] Running go vet (openbsd/amd64)..."
+	@echo "[3/8] Running go vet (openbsd/amd64)..."
 	GOOS=openbsd GOARCH=amd64 GOFLAGS="$(GOFLAGS)" CGO_ENABLED=0 "$(GO)" vet ./...
-	@echo "[4/5] Running go vet (freebsd/amd64)..."
+	@echo "[4/8] Running go vet (freebsd/amd64)..."
 	GOOS=freebsd GOARCH=amd64 GOFLAGS="$(GOFLAGS)" CGO_ENABLED=0 "$(GO)" vet ./...
-	@echo "[5/5] Running go test..."
+	@echo "[5/8] Running go vet (netbsd/amd64)..."
+	GOOS=netbsd GOARCH=amd64 GOFLAGS="$(GOFLAGS)" CGO_ENABLED=0 "$(GO)" vet ./...
+	@echo "[6/8] Running go vet (dragonfly/amd64)..."
+	GOOS=dragonfly GOARCH=amd64 GOFLAGS="$(GOFLAGS)" CGO_ENABLED=0 "$(GO)" vet ./...
+	@echo "[7/8] Running go vet (illumos/amd64)..."
+	GOOS=illumos GOARCH=amd64 GOFLAGS="$(GOFLAGS)" CGO_ENABLED=0 "$(GO)" vet ./...
+	@echo "[8/8] Running go test..."
 	GOFLAGS="$(GOFLAGS)" CGO_ENABLED=0 "$(GO)" test ./...
 
 fmt:
@@ -49,11 +55,11 @@ clean:
 	rm -f "$(BINARY)"
 
 help:
-	@echo "Usage: make [target] [GOOS=openbsd|freebsd|linux] [GOARCH=amd64|arm64|mips64] [PREFIX=/usr/local] [DESTDIR=...]"
+	@echo "Usage: make [target] [GOOS=openbsd|freebsd|netbsd|dragonfly|illumos|linux] [GOARCH=amd64|arm64|mips64] [PREFIX=/usr/local] [DESTDIR=...]"
 	@echo ""
 	@echo "Targets:"
 	@echo "  all, build  Compile static kerr binary (default)"
-	@echo "  check       Verify gofmt, cross-OS go vet (linux, openbsd, & freebsd), and go test"
+	@echo "  check       Verify gofmt, 6-OS go vet (linux, openbsd, freebsd, netbsd, dragonfly, illumos), and go test"
 	@echo "  fmt         Format Go sources in place with gofmt"
 	@echo "  tidy        Synchronize go.mod and go.sum via go mod tidy"
 	@echo "  hooks       Configure Git core.hooksPath = .githooks"

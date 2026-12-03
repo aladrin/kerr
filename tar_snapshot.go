@@ -1,4 +1,4 @@
-//go:build openbsd || linux || freebsd
+//go:build openbsd || linux || freebsd || netbsd || dragonfly || illumos
 
 package main
 
@@ -21,7 +21,7 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// TarDialect selects between GNU tar (Linux / illumos gtar) and libarchive bsdtar (FreeBSD / BSD / macOS).
+// TarDialect selects between GNU tar (Linux / illumos gtar) and libarchive bsdtar (FreeBSD / NetBSD / DragonFly / illumos).
 type TarDialect int
 
 const (
@@ -111,6 +111,244 @@ func sweepStaleZFSSnapshots(cfg *Config, zfsBin, dataset string) {
 	}
 }
 
+func sweepStaleSnapMountDirs(snapsBase string) {
+	entries, err := os.ReadDir(snapsBase)
+	if err != nil {
+		return
+	}
+	for _, de := range entries {
+		if !de.IsDir() {
+			continue
+		}
+		pid, ok := parseKerrSnapPID(de.Name(), "kerr_")
+		if !ok || isProcessAliveKerr(pid) {
+			continue
+		}
+		_ = os.Remove(filepath.Join(snapsBase, de.Name()))
+	}
+}
+
+func unmountEphemeralSnapDir(umountBin, snapDir string) error {
+	if umountBin == "" || snapDir == "" {
+		return nil
+	}
+	var lastErr error
+	var lastMsg string
+	for attempt := 0; attempt < 3; attempt++ {
+		if attempt > 0 {
+			time.Sleep(time.Duration(attempt*150) * time.Millisecond)
+		}
+		uCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		out, err := exec.CommandContext(uCtx, umountBin, snapDir).CombinedOutput()
+		cancel()
+		if err == nil {
+			return nil
+		}
+		msg := strings.TrimSpace(string(out))
+		low := strings.ToLower(msg)
+		if strings.Contains(low, "not currently mounted") ||
+			strings.Contains(low, "not mounted") ||
+			strings.Contains(low, "invalid argument") ||
+			strings.Contains(low, "no such file") {
+			return nil
+		}
+		lastErr = err
+		lastMsg = msg
+	}
+	fCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	fOut, fErr := exec.CommandContext(fCtx, umountBin, "-f", snapDir).CombinedOutput()
+	cancel()
+	if fErr == nil {
+		return nil
+	}
+	fMsg := strings.TrimSpace(string(fOut))
+	low := strings.ToLower(fMsg)
+	if strings.Contains(low, "not currently mounted") ||
+		strings.Contains(low, "not mounted") ||
+		strings.Contains(low, "invalid argument") {
+		return nil
+	}
+	if lastMsg != "" {
+		return fmt.Errorf("umount %s: %w (%s)", snapDir, lastErr, lastMsg)
+	}
+	return fmt.Errorf("umount -f %s: %w (%s)", snapDir, fErr, fMsg)
+}
+
+func destroyNetBSDZFSCloneAndSnap(zfsBin, umountBin, cloneDS, snapDir, snapFull string) error {
+	var cloneErr error
+	if cloneDS != "" {
+		for attempt := 0; attempt < 3; attempt++ {
+			if attempt > 0 {
+				time.Sleep(time.Duration(attempt*150) * time.Millisecond)
+			}
+			delCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			out, err := exec.CommandContext(delCtx, zfsBin, "destroy", "-f", cloneDS).CombinedOutput()
+			cancel()
+			if err == nil {
+				cloneErr = nil
+				break
+			}
+			msg := strings.TrimSpace(string(out))
+			if strings.Contains(msg, "does not exist") || strings.Contains(msg, "could not find") {
+				cloneErr = nil
+				break
+			}
+			cloneErr = fmt.Errorf("zfs destroy -f %s: %w (%s)", cloneDS, err, msg)
+			_ = unmountEphemeralSnapDir(umountBin, snapDir)
+		}
+	}
+	if snapDir != "" {
+		_ = os.Remove(snapDir)
+	}
+	snapErr := destroyZFSSnapshot(zfsBin, snapFull)
+	if cloneErr != nil {
+		return cloneErr
+	}
+	return snapErr
+}
+
+func sweepStaleNetBSDZFSClonesAndSnapshots(cfg *Config, zfsBin, umountBin, dataset, dbDir string) {
+	pool := dataset
+	if idx := strings.IndexByte(dataset, '/'); idx > 0 {
+		pool = dataset[:idx]
+	}
+	snapsBase := filepath.Join(dbDir, ".kerr_snaps")
+
+	listCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	out, err := exec.CommandContext(listCtx, zfsBin, "list", "-H", "-o", "name", "-t", "filesystem", "-d", "1", pool).Output()
+	cancel()
+	if err == nil {
+		clonePrefix := pool + "/kerr_clone_"
+		sc := bufio.NewScanner(bytes.NewReader(out))
+		for sc.Scan() {
+			dsName := strings.TrimSpace(sc.Text())
+			if !strings.HasPrefix(dsName, clonePrefix) {
+				continue
+			}
+			shortName := strings.TrimPrefix(dsName, clonePrefix)
+			pid, ok := parseKerrSnapPID(shortName, "kerr_")
+			if !ok || isProcessAliveKerr(pid) {
+				continue
+			}
+			snapDir := filepath.Join(snapsBase, shortName)
+			delCtx, dCancel := context.WithTimeout(context.Background(), 20*time.Second)
+			dOut, dErr := exec.CommandContext(delCtx, zfsBin, "destroy", "-f", dsName).CombinedOutput()
+			dCancel()
+			if dErr != nil {
+				_ = unmountEphemeralSnapDir(umountBin, snapDir)
+				delCtx2, dCancel2 := context.WithTimeout(context.Background(), 20*time.Second)
+				dOut, dErr = exec.CommandContext(delCtx2, zfsBin, "destroy", "-f", dsName).CombinedOutput()
+				dCancel2()
+			}
+			_ = os.Remove(snapDir)
+			if dErr != nil {
+				Logf(cfg, "warning: failed to clean stale zfs clone %s: %v (%s)", dsName, dErr, strings.TrimSpace(string(dOut)))
+			} else {
+				Logf(cfg, "cleaned stale zfs clone %s", dsName)
+			}
+		}
+	}
+
+	sweepStaleZFSSnapshots(cfg, zfsBin, dataset)
+	sweepStaleSnapMountDirs(snapsBase)
+}
+
+func hammer2SnapshotMountSpecs(deviceSpec, snapShort string) []string {
+	spec := strings.TrimSpace(deviceSpec)
+	baseSpec := spec
+	if at := strings.IndexByte(spec, '@'); at >= 0 {
+		baseSpec = spec[:at]
+	}
+	var cands []string
+	if baseSpec != "" {
+		if !strings.HasPrefix(baseSpec, "/") {
+			devPath := "/dev/" + baseSpec
+			if _, err := os.Stat(devPath); err == nil {
+				cands = append(cands, devPath+"@"+snapShort)
+			}
+		}
+		cands = append(cands, baseSpec+"@"+snapShort)
+	}
+	cands = append(cands, "@"+snapShort)
+
+	seen := make(map[string]bool, len(cands))
+	out := make([]string, 0, len(cands))
+	for _, c := range cands {
+		if !seen[c] {
+			seen[c] = true
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+func destroyHAMMER2Snapshot(hammer2Bin, umountBin, mountPoint, snapShort, snapDir string) error {
+	uErr := unmountEphemeralSnapDir(umountBin, snapDir)
+	if snapDir != "" {
+		_ = os.Remove(snapDir)
+	}
+	delCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	out, err := exec.CommandContext(delCtx, hammer2Bin, "-s", mountPoint, "pfs-delete", snapShort).CombinedOutput()
+	cancel()
+	if err != nil {
+		msg := strings.TrimSpace(string(out))
+		low := strings.ToLower(msg)
+		if !strings.Contains(low, "not found") && !strings.Contains(low, "no such") {
+			return fmt.Errorf("hammer2 pfs-delete %s: %w (%s)", snapShort, err, msg)
+		}
+	}
+	return uErr
+}
+
+func sweepStaleHAMMER2Snapshots(cfg *Config, hammer2Bin, umountBin, mountPoint, dbDir string) {
+	snapsBase := filepath.Clean(filepath.Join(dbDir, ".kerr_snaps"))
+	if mounts, err := ListMounts(); err == nil {
+		prefix := snapsBase + "/"
+		for _, m := range mounts {
+			if !strings.HasPrefix(m.MountPoint, prefix) {
+				continue
+			}
+			shortName := filepath.Base(m.MountPoint)
+			pid, ok := parseKerrSnapPID(shortName, "kerr_")
+			if !ok || isProcessAliveKerr(pid) {
+				continue
+			}
+			if uErr := unmountEphemeralSnapDir(umountBin, m.MountPoint); uErr == nil {
+				_ = os.Remove(m.MountPoint)
+				Logf(cfg, "unmounted stale hammer2 snapshot mount %s", m.MountPoint)
+			}
+		}
+	}
+
+	listCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	out, err := exec.CommandContext(listCtx, hammer2Bin, "-s", mountPoint, "pfs-list").Output()
+	cancel()
+	if err == nil {
+		sc := bufio.NewScanner(bytes.NewReader(out))
+		for sc.Scan() {
+			fields := strings.Fields(sc.Text())
+			if len(fields) < 3 || fields[0] != "SNAPSHOT" {
+				continue
+			}
+			label := fields[len(fields)-1]
+			pid, ok := parseKerrSnapPID(label, "kerr_")
+			if !ok || isProcessAliveKerr(pid) {
+				continue
+			}
+			delCtx, dCancel := context.WithTimeout(context.Background(), 20*time.Second)
+			dOut, dErr := exec.CommandContext(delCtx, hammer2Bin, "-s", mountPoint, "pfs-delete", label).CombinedOutput()
+			dCancel()
+			if dErr != nil {
+				Logf(cfg, "warning: failed to delete stale hammer2 snapshot %s: %v (%s)", label, dErr, strings.TrimSpace(string(dOut)))
+			} else {
+				Logf(cfg, "cleaned stale hammer2 snapshot %s", label)
+			}
+		}
+	}
+
+	sweepStaleSnapMountDirs(snapsBase)
+}
+
 func buildSnapshotIncrementalList(snapDir string, since time.Time, dbDir string) (string, error) {
 	var rootStat unix.Stat_t
 	// Traverse trailing "/." so OpenZFS `.zfs/snapshot/<name>` automounts cross into the mounted snapshot st_dev.
@@ -174,6 +412,7 @@ func buildSnapshotIncrementalList(snapDir string, since time.Time, dbDir string)
 		for _, name := range names {
 			if name == ".zfs" ||
 				name == ".snap" ||
+				name == ".kerr_snaps" ||
 				strings.HasPrefix(name, ".kerr_stage_") ||
 				strings.HasPrefix(name, ".kerr_btrfs_snap_") ||
 				strings.HasPrefix(name, "xfsrestorehousekeeping") {
@@ -248,6 +487,7 @@ func buildTarDumpArgs(dialect TarDialect, incListPath string, fullDump bool, lev
 				"--one-file-system",
 				"--exclude", "./.zfs",
 				"--exclude", "./.snap",
+				"--exclude", ".kerr_snaps",
 				"--exclude", "./.kerr_stage_*",
 				"--exclude", "./.kerr_btrfs_snap_*",
 				"--exclude", "./xfsrestorehousekeeping*",
@@ -280,6 +520,7 @@ func buildTarDumpArgs(dialect TarDialect, incListPath string, fullDump bool, lev
 			"--warning=no-file-ignored",
 			"--exclude=./.zfs",
 			"--exclude=./.snap",
+			"--exclude=.kerr_snaps",
 			"--exclude=./.kerr_stage_*",
 			"--exclude=./.kerr_btrfs_snap_*",
 			"--exclude=./xfsrestorehousekeeping*",
@@ -427,6 +668,182 @@ func buildZFSTarDumpPipeline(
 	}, nil
 }
 
+// buildNetBSDZFSCloneTarDumpPipeline snapshots a NetBSD ZFS dataset and mounts an ephemeral
+// `readonly=on` clone under `<dbDir>/.kerr_snaps/`, avoiding NetBSD `zfs_ctldir` `.zfs/snapshot` unmount bugs.
+func buildNetBSDZFSCloneTarDumpPipeline(
+	ctx context.Context,
+	cfg *Config,
+	mnt *MountInfo,
+	zfsBin string,
+	umountBin string,
+	tarBin string,
+	driverName string,
+	level int,
+	refTime time.Time,
+	fullDump bool,
+	dbDir string,
+) (*DumpPipeline, error) {
+	dataset := strings.TrimSpace(mnt.Device)
+	pool := dataset
+	if idx := strings.IndexByte(dataset, '/'); idx > 0 {
+		pool = dataset[:idx]
+	}
+
+	sweepStaleNetBSDZFSClonesAndSnapshots(cfg, zfsBin, umountBin, dataset, dbDir)
+
+	snapsBase := filepath.Join(dbDir, ".kerr_snaps")
+	if err := os.MkdirAll(snapsBase, 0700); err != nil {
+		return nil, fmt.Errorf("mkdir %s: %w", snapsBase, err)
+	}
+
+	snapShort := fmt.Sprintf("kerr_%d_%d", os.Getpid(), time.Now().UnixNano())
+	snapFull := dataset + "@" + snapShort
+	cloneDS := pool + "/kerr_clone_" + snapShort
+	snapDir := filepath.Join(snapsBase, snapShort)
+
+	snapOut, err := exec.CommandContext(ctx, zfsBin, "snapshot", snapFull).CombinedOutput()
+	if err != nil {
+		return nil, fmt.Errorf("zfs snapshot %s: %w (%s)", snapFull, err, strings.TrimSpace(string(snapOut)))
+	}
+
+	cloneOut, cErr := exec.CommandContext(ctx, zfsBin, "clone", "-o", "readonly=on", "-o", "mountpoint="+snapDir, snapFull, cloneDS).CombinedOutput()
+	if cErr != nil {
+		_ = destroyZFSSnapshot(zfsBin, snapFull)
+		return nil, fmt.Errorf("zfs clone %s -> %s: %w (%s)", snapFull, cloneDS, cErr, strings.TrimSpace(string(cloneOut)))
+	}
+
+	if st, sErr := os.Stat(snapDir); sErr != nil || !st.IsDir() {
+		_ = destroyNetBSDZFSCloneAndSnap(zfsBin, umountBin, cloneDS, snapDir, snapFull)
+		if sErr != nil {
+			return nil, fmt.Errorf("stat zfs clone mount %s: %w", snapDir, sErr)
+		}
+		return nil, fmt.Errorf("zfs clone mount %s is not a directory", snapDir)
+	}
+
+	var incListPath string
+	cleanupFn := func() error {
+		if incListPath != "" {
+			_ = os.Remove(incListPath)
+		}
+		return destroyNetBSDZFSCloneAndSnap(zfsBin, umountBin, cloneDS, snapDir, snapFull)
+	}
+
+	if !fullDump && level > 0 {
+		incListPath, err = buildSnapshotIncrementalList(snapDir, refTime, dbDir)
+		if err != nil {
+			_ = cleanupFn()
+			return nil, err
+		}
+	}
+
+	tarArgs := buildTarDumpArgs(TarBSD, incListPath, fullDump, level)
+	dumpCmd := exec.CommandContext(ctx, tarBin, tarArgs...)
+	dumpCmd.Dir = snapDir
+	dumpCmd.SysProcAttr = &unix.SysProcAttr{Setsid: true}
+
+	tocArgs := buildTarTOCArgs(TarBSD)
+	tocCmd := exec.CommandContext(ctx, tarBin, tocArgs...)
+	tocCmd.SysProcAttr = &unix.SysProcAttr{Setsid: true}
+
+	return &DumpPipeline{
+		DriverName:      driverName,
+		DumpCmd:         dumpCmd,
+		TocCmd:          tocCmd,
+		ParseTOC:        parseTarTOCOutput,
+		CatalogRoot:     snapDir,
+		RecordDumpDates: true,
+		Cleanup:         cleanupFn,
+	}, nil
+}
+
+// buildHAMMER2TarDumpPipeline creates an atomic DragonFly BSD `hammer2 snapshot`, mounts the snapshot PFS
+// read-only under `<dbDir>/.kerr_snaps/`, streams via base `bsdtar`, and unmounts + deletes the PFS on cleanup.
+func buildHAMMER2TarDumpPipeline(
+	ctx context.Context,
+	cfg *Config,
+	mnt *MountInfo,
+	hammer2Bin string,
+	mountH2Bin string,
+	umountBin string,
+	tarBin string,
+	driverName string,
+	level int,
+	refTime time.Time,
+	fullDump bool,
+	dbDir string,
+) (*DumpPipeline, error) {
+	sweepStaleHAMMER2Snapshots(cfg, hammer2Bin, umountBin, mnt.MountPoint, dbDir)
+
+	snapsBase := filepath.Join(dbDir, ".kerr_snaps")
+	if err := os.MkdirAll(snapsBase, 0700); err != nil {
+		return nil, fmt.Errorf("mkdir %s: %w", snapsBase, err)
+	}
+
+	snapShort := fmt.Sprintf("kerr_%d_%d", os.Getpid(), time.Now().UnixNano())
+	snapOut, err := exec.CommandContext(ctx, hammer2Bin, "snapshot", mnt.MountPoint, snapShort).CombinedOutput()
+	if err != nil {
+		return nil, fmt.Errorf("hammer2 snapshot %s %s: %w (%s)", mnt.MountPoint, snapShort, err, strings.TrimSpace(string(snapOut)))
+	}
+
+	snapDir := filepath.Join(snapsBase, snapShort)
+	if err := os.MkdirAll(snapDir, 0700); err != nil {
+		_ = destroyHAMMER2Snapshot(hammer2Bin, umountBin, mnt.MountPoint, snapShort, snapDir)
+		return nil, fmt.Errorf("mkdir %s: %w", snapDir, err)
+	}
+
+	mounted := false
+	var lastMountErr error
+	var lastMountOut string
+	for _, spec := range hammer2SnapshotMountSpecs(mnt.Device, snapShort) {
+		mOut, mErr := exec.CommandContext(ctx, mountH2Bin, "-o", "ro", spec, snapDir).CombinedOutput()
+		if mErr == nil {
+			mounted = true
+			break
+		}
+		lastMountErr = mErr
+		lastMountOut = strings.TrimSpace(string(mOut))
+	}
+	if !mounted {
+		_ = destroyHAMMER2Snapshot(hammer2Bin, umountBin, mnt.MountPoint, snapShort, snapDir)
+		return nil, fmt.Errorf("mount_hammer2 -o ro %s -> %s: %w (%s)", snapShort, snapDir, lastMountErr, lastMountOut)
+	}
+
+	var incListPath string
+	cleanupFn := func() error {
+		if incListPath != "" {
+			_ = os.Remove(incListPath)
+		}
+		return destroyHAMMER2Snapshot(hammer2Bin, umountBin, mnt.MountPoint, snapShort, snapDir)
+	}
+
+	if !fullDump && level > 0 {
+		incListPath, err = buildSnapshotIncrementalList(snapDir, refTime, dbDir)
+		if err != nil {
+			_ = cleanupFn()
+			return nil, err
+		}
+	}
+
+	tarArgs := buildTarDumpArgs(TarBSD, incListPath, fullDump, level)
+	dumpCmd := exec.CommandContext(ctx, tarBin, tarArgs...)
+	dumpCmd.Dir = snapDir
+	dumpCmd.SysProcAttr = &unix.SysProcAttr{Setsid: true}
+
+	tocArgs := buildTarTOCArgs(TarBSD)
+	tocCmd := exec.CommandContext(ctx, tarBin, tocArgs...)
+	tocCmd.SysProcAttr = &unix.SysProcAttr{Setsid: true}
+
+	return &DumpPipeline{
+		DriverName:      driverName,
+		DumpCmd:         dumpCmd,
+		TocCmd:          tocCmd,
+		ParseTOC:        parseTarTOCOutput,
+		CatalogRoot:     snapDir,
+		RecordDumpDates: true,
+		Cleanup:         cleanupFn,
+	}, nil
+}
+
 func parseTarTOCOutput(r io.Reader, catalogRoot string, countAtomic *atomic.Int64) ([]CatalogEntry, error) {
 	var entries []CatalogEntry
 	seen := make(map[string]struct{})
@@ -449,6 +866,9 @@ func parseTarTOCOutput(r io.Reader, catalogRoot string, countAtomic *atomic.Int6
 					!strings.HasPrefix(rel, ".zfs/") &&
 					rel != ".snap" &&
 					!strings.HasPrefix(rel, ".snap/") &&
+					rel != ".kerr_snaps" &&
+					!strings.HasPrefix(rel, ".kerr_snaps/") &&
+					!strings.Contains(rel, "/.kerr_snaps/") &&
 					!strings.HasPrefix(rel, ".kerr_stage_") &&
 					!strings.HasPrefix(rel, ".kerr_btrfs_snap_") &&
 					!strings.HasPrefix(rel, "xfsrestorehousekeeping") {
