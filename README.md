@@ -15,12 +15,15 @@
 ### Planned Platforms & Filesystems
 
 - **OpenBSD (`openbsd`):** `gefs` (once upstream kernel port stabilizes)
-- **Linux (`linux`):** `ceph` / `ceph-fuse` (CephFS), `/boot` & EFI live/LVM mounts (`vfat`, `f2fs`), `bcachefs`, `gpfs` (IBM Storage Scale), `lustre` (opt-in live subtree)
+- **Oracle Solaris (`solaris`):** `zfs`
+- **IBM AIX (`aix`):** `jfs2`
+- **Linux (`linux`):** `ceph` / `ceph-fuse` (CephFS), `/boot` & EFI live/LVM2 thin-pool (`dm-thin`) mounts (`vfat`, `f2fs`), `bcachefs`, `nilfs2`, `gpfs` (IBM Storage Scale), `wekafs` (WEKA), `lustre` & `beegfs` (opt-in live subtrees)
+- **Enterprise NAS (`nfs` / `nfs4` across Linux, BSD, illumos, & Solaris):** Read-only `.snapshot` / `.snapshots` point-in-time trees (NetApp ONTAP, Amazon FSx, VAST Data, Dell PowerScale)
 - **macOS (`darwin`):** `apfs` (Data & user volumes)
 - **Windows:** WSL2 (`ext4` / `btrfs` + host `ntfs` / `refs` via VSS) and native Windows (`ntfs`, `refs` data volumes)
 - **Plan 9 / 9front (`plan9`):** `gefs`
 
-See [ROADMAP.md](ROADMAP.md) for more details.
+See [ROADMAP.md](ROADMAP.md) for more details (including explicit non-goals such as QNX and z/OS).
 
 ---
 
@@ -406,7 +409,7 @@ sudo /usr/local/sbin/kerr -S   # or: doas /usr/local/sbin/kerr -S
 Example output with dual targets (`SSH` + `S3`):
 
 ```text
-version    : 0.2.12 (freebsd/amd64)
+version    : 0.2.13 (freebsd/amd64)
 platform   : FreeBSD (dumpdates=/etc/dumpdates)
 crypto     : PASS — OpenSSL 3.0.12 24 Oct 2023 (/usr/bin/openssl, -chacha20 + PBKDF2-100k + HMAC-SHA256)
 keyfile    : /etc/kerr.d/myhost.key [verified, id=4d91bc07a213]
