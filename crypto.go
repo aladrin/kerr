@@ -1,4 +1,4 @@
-//go:build openbsd || linux || freebsd
+//go:build openbsd || linux || freebsd || netbsd || dragonfly || illumos
 
 package main
 
@@ -35,7 +35,7 @@ var (
 	ErrStreamIncomplete = errors.New("cryptographic stream did not complete cleanly")
 )
 
-// SSLRuntime describes the validated SSL CLI provider (OpenBSD LibreSSL, FreeBSD/Linux OpenSSL, or LibreSSL).
+// SSLRuntime describes the validated SSL CLI provider (LibreSSL -chacha or OpenSSL -chacha20).
 type SSLRuntime struct {
 	Binary        string
 	Version       string
@@ -267,6 +267,7 @@ type EncryptStream struct {
 	provider    string
 	objectKey   string
 	cipherBytes atomic.Int64
+	eof         atomic.Bool
 
 	finishOnce sync.Once
 	completed  bool
@@ -346,6 +347,12 @@ func NewEncryptStream(ctx context.Context, rt *SSLRuntime, km *KeyMaterial, obje
 }
 
 func (e *EncryptStream) Read(p []byte) (int, error) {
+	if e.eof.Load() {
+		if e.finishErr != nil {
+			return 0, e.finishErr
+		}
+		return 0, io.EOF
+	}
 	n, err := e.stdout.Read(p)
 	if n > 0 {
 		_, _ = e.mac.Write(p[:n])
@@ -366,6 +373,7 @@ func (e *EncryptStream) Read(p []byte) (int, error) {
 
 func (e *EncryptStream) finalize(abort bool) error {
 	e.finishOnce.Do(func() {
+		defer e.eof.Store(true)
 		_ = e.stdout.Close()
 		if abort && e.cmd.Process != nil {
 			_ = e.cmd.Process.Kill()
@@ -412,18 +420,34 @@ func (e *EncryptStream) Close() error {
 }
 
 type macTrackingReader struct {
+	mu  sync.Mutex
 	r   io.Reader
 	mac hash.Hash
 	n   atomic.Int64
+	eof bool
 }
 
 func (m *macTrackingReader) Read(p []byte) (int, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.eof {
+		return 0, io.EOF
+	}
 	n, err := m.r.Read(p)
 	if n > 0 {
 		_, _ = m.mac.Write(p[:n])
 		m.n.Add(int64(n))
 	}
+	if err == io.EOF {
+		m.eof = true
+	}
 	return n, err
+}
+
+func (m *macTrackingReader) Sum() []byte {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.mac.Sum(nil)
 }
 
 // DecryptStream verifies domain-bound HMAC-SHA256 over ciphertext while streaming plaintext from OpenSSL/LibreSSL.
@@ -435,6 +459,7 @@ type DecryptStream struct {
 	expectedMAC []byte
 	provider    string
 	objectKey   string
+	eof         atomic.Bool
 
 	finishOnce sync.Once
 	verified   bool
@@ -521,6 +546,15 @@ func NewDecryptStream(ctx context.Context, rt *SSLRuntime, km *KeyMaterial, obje
 }
 
 func (d *DecryptStream) Read(p []byte) (int, error) {
+	if d.eof.Load() {
+		if d.aborted {
+			return 0, ErrStreamIncomplete
+		}
+		if d.finishErr != nil {
+			return 0, d.finishErr
+		}
+		return 0, io.EOF
+	}
 	n, err := d.stdout.Read(p)
 	if err == io.EOF {
 		if fErr := d.completeAndVerify(false); fErr != nil {
@@ -537,6 +571,7 @@ func (d *DecryptStream) Read(p []byte) (int, error) {
 
 func (d *DecryptStream) completeAndVerify(allowEarlyPipeClose bool) error {
 	d.finishOnce.Do(func() {
+		defer d.eof.Store(true)
 		_ = d.stdout.Close()
 		waitErr := d.cmd.Wait()
 		if waitErr != nil && !allowEarlyPipeClose {
@@ -549,7 +584,7 @@ func (d *DecryptStream) completeAndVerify(allowEarlyPipeClose bool) error {
 			d.finishErr = fmt.Errorf("drain ciphertext for HMAC check (%s): %w", d.objectKey, err)
 			return
 		}
-		actual := d.macReader.mac.Sum(nil)
+		actual := d.macReader.Sum()
 		if !hmac.Equal(actual, d.expectedMAC) {
 			d.finishErr = fmt.Errorf("%w (%s)", ErrHMACMismatch, d.objectKey)
 			return
@@ -575,6 +610,7 @@ func (d *DecryptStream) CiphertextBytesRead() int64 {
 // Close aborts an in-flight decryption without draining remaining network ciphertext if not yet verified.
 func (d *DecryptStream) Close() error {
 	d.finishOnce.Do(func() {
+		defer d.eof.Store(true)
 		d.aborted = true
 		_ = d.stdout.Close()
 		if d.cmd.Process != nil {

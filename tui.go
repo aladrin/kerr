@@ -1,4 +1,4 @@
-//go:build openbsd || linux || freebsd
+//go:build openbsd || linux || freebsd || netbsd || dragonfly || illumos
 
 package main
 
@@ -374,7 +374,7 @@ func compactSSLSummary(summary string) string {
 	return strings.Join(strings.Fields(s), " ")
 }
 
-// RunTUI launches the 4-view Kerr terminal console on OpenBSD, FreeBSD, or Linux.
+// RunTUI launches the 4-view Kerr terminal console on OpenBSD, FreeBSD, NetBSD, DragonFly, illumos, or Linux.
 func RunTUI(ctx context.Context, eng *Engine, initialSlot int) error {
 	tty, origTerm, err := openRawTTY()
 	if err != nil {
@@ -2155,7 +2155,10 @@ func (s *tuiState) buildAboutModal(maxCols int) ([]string, int) {
 		kvRow("Crypto", "ChaCha20 + PBKDF2-100k + KERR-V2 HMAC-SHA256", RESET),
 		kvRow("SSL", s.sslSummary, LIME),
 		kvRow("Key ID", s.keyFP, RESET),
-		kvRow("Drivers", "OpenBSD ffs │ FreeBSD ufs,zfs │ Linux ext2-4,xfs,btrfs,zfs", RESET),
+		kvRow("BSD", "OpenBSD ffs │ FreeBSD ufs,zfs │ NetBSD ffs,zfs", RESET),
+		kvRow("DragonFly", "hammer2 (pfs-snap + bsdtar), ufs (dump/restore)", RESET),
+		kvRow("illumos", "zfs (.zfs/snapshot + bsdtar/gtar)", RESET),
+		kvRow("Linux", "ext2, ext3, ext4, xfs, btrfs, zfs", RESET),
 		kvRow("Targets", "s3, local/nfs/cifs, ssh, ftps/ftp (max 2)", CYAN),
 		kvRow("Source", RepoURL, BLUE+BOLD),
 		divider,

@@ -1,4 +1,4 @@
-//go:build openbsd || linux || freebsd
+//go:build openbsd || linux || freebsd || netbsd || dragonfly || illumos
 
 package main
 
@@ -838,14 +838,14 @@ func (l *FileLock) Release() error {
 	return err
 }
 
-// MountInfo represents a mounted filesystem on OpenBSD, FreeBSD, or Linux.
+// MountInfo represents a mounted filesystem on OpenBSD, FreeBSD, NetBSD, DragonFly, illumos, or Linux.
 type MountInfo struct {
 	MountPoint      string
-	Device          string // e.g. /dev/sd0a, /dev/vtbd0p2, /dev/mapper/vg0-root, or ZFS pool/dataset
-	CanonicalDevice string // symlink-resolved block device (e.g. /dev/dm-0) or dataset name
-	RawDevice       string // BSD raw character device (e.g. /dev/rsd0a)
-	DUID            string // OpenBSD disklabel DUID, FreeBSD fstab/ufsid spec, or Linux filesystem UUID
-	FSType          string // ffs, ufs, ext2, ext3, ext4, xfs, btrfs, zfs, etc.
+	Device          string // e.g. /dev/sd0a, /dev/vtbd0p2, /dev/vbd0@DATA, /dev/mapper/vg0-root, or ZFS pool/dataset
+	CanonicalDevice string // symlink-resolved block device or dataset/PFS name
+	RawDevice       string // BSD raw character device (e.g. /dev/rsd0a, /dev/rdk2)
+	DUID            string // OpenBSD disklabel DUID, FreeBSD/NetBSD/DragonFly fstab spec, or Linux filesystem UUID
+	FSType          string // ffs, ufs, hammer2, ext2, ext3, ext4, xfs, btrfs, zfs, etc.
 	SubvolRoot      string // Linux mountinfo root within filesystem (e.g. /, /@, /@home)
 	Options         string
 	DevID           uint64
@@ -1131,7 +1131,7 @@ func PruneDumpDatesAfter(path string, mnt *MountInfo, keepMaxLevel int, keepRefT
 	return os.WriteFile(path, []byte(content), 0664)
 }
 
-// UpdateDumpDate records a completed dump timestamp for drivers (such as ZFS, Linux Btrfs, and Linux xfsdump)
+// UpdateDumpDate records a completed dump timestamp for drivers (such as ZFS, HAMMER2, Btrfs, and Linux xfsdump)
 // that do not write dumpdates directly, clearing any superseded higher-level entries for mnt.
 func UpdateDumpDate(path string, mnt *MountInfo, level int, ts time.Time) error {
 	if mnt == nil {
@@ -1227,6 +1227,7 @@ func ScanMountChanges(mnt *MountInfo, since time.Time, fullDump bool) (bool, int
 
 		for _, name := range names {
 			if name == ".zfs" ||
+				name == ".kerr_snaps" ||
 				(name == ".snap" && dir == mnt.MountPoint && (mnt.FSType == "ufs" || mnt.FSType == "ffs")) ||
 				strings.HasPrefix(name, ".kerr_stage_") ||
 				strings.HasPrefix(name, ".kerr_btrfs_snap_") ||

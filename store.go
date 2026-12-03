@@ -1,4 +1,4 @@
-//go:build openbsd || linux || freebsd
+//go:build openbsd || linux || freebsd || netbsd || dragonfly || illumos
 
 package main
 
@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -1017,6 +1018,8 @@ func (s *SSHStore) DisplayURI(client string) string {
 	return fmt.Sprintf("ssh://%s/%s/", hostPart, strings.TrimLeft(bp, "/"))
 }
 
+const sshRemotePathInit = `PATH="${PATH:+$PATH:}/usr/bin:/bin:/sbin:/usr/sbin:/usr/gnu/bin:/opt/ooce/bin:/opt/local/bin:/usr/pkg/bin:/usr/local/bin"; export PATH; `
+
 func (s *SSHStore) buildCmd(ctx context.Context, posixScript string) *exec.Cmd {
 	args := []string{
 		"-o", "BatchMode=yes",
@@ -1030,7 +1033,7 @@ func (s *SSHStore) buildCmd(ctx context.Context, posixScript string) *exec.Cmd {
 	if s.sshKey != "" {
 		args = append(args, "-i", s.sshKey)
 	}
-	remoteCmd := "/bin/sh -c " + shellSingleQuote(posixScript)
+	remoteCmd := "/bin/sh -c " + shellSingleQuote(sshRemotePathInit+posixScript)
 	args = append(args, "--", s.targetDestination(), remoteCmd)
 	cmd := exec.CommandContext(ctx, s.sshBin, args...)
 	cmd.SysProcAttr = &unix.SysProcAttr{Setsid: true}
@@ -1188,11 +1191,22 @@ type sshStreamReader struct {
 	cmd        *exec.Cmd
 	stdout     io.ReadCloser
 	stderr     *bytes.Buffer
+	eof        atomic.Bool
+	aborted    bool
 	finishOnce sync.Once
 	finishErr  error
 }
 
 func (r *sshStreamReader) Read(p []byte) (int, error) {
+	if r.eof.Load() {
+		if r.aborted {
+			return 0, os.ErrClosed
+		}
+		if r.finishErr != nil {
+			return 0, r.finishErr
+		}
+		return 0, io.EOF
+	}
 	n, err := r.stdout.Read(p)
 	if err == io.EOF {
 		if wErr := r.finish(false); wErr != nil {
@@ -1209,6 +1223,8 @@ func (r *sshStreamReader) Read(p []byte) (int, error) {
 
 func (r *sshStreamReader) finish(abort bool) error {
 	r.finishOnce.Do(func() {
+		defer r.eof.Store(true)
+		r.aborted = abort
 		_ = r.stdout.Close()
 		if abort && r.cmd.Process != nil {
 			_ = r.cmd.Process.Kill()

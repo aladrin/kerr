@@ -1,20 +1,36 @@
 ![kerr](screenshot.png)
-# Kerr (OpenBSD, FreeBSD, & Linux)
+# Kerr
 
-**Kerr** is a single-binary, zero-CGO command-line utility and interactive terminal/ncurses UI designed for incremental backups and selective restores on **OpenBSD**, **FreeBSD**, and **Linux** systems. It compresses, encrypts, and authenticates native OS filesystem dumps in a single pass—streaming simultaneously to **up to 2 targets** across Amazon S3 `DEEP_ARCHIVE`, local disks / OS-mounted NFS & CIFS shares, remote SSH hosts, and Explicit FTPS servers.
+**Kerr** is a single-binary, zero-CGO command-line utility and interactive terminal UI for incremental backups and selective restores across BSD, illumos, and Linux systems. It compresses, encrypts, and authenticates native OS filesystem dumps and atomic snapshots in a single pass—streaming simultaneously to **up to 2 targets** across Amazon S3 `DEEP_ARCHIVE`, local disks / OS-mounted NFS & CIFS shares, remote SSH hosts, and Explicit FTPS servers.
+
+### Supported Platforms & Filesystems
+
+- **OpenBSD (`openbsd`):** `ffs` (FFS1 / FFS2)
+- **FreeBSD (`freebsd`):** `ufs` (UFS1 / UFS2), `zfs` (OpenZFS)
+- **NetBSD (`netbsd`):** `ffs` (FFSv1 / FFSv2), `zfs` (ZFS)
+- **DragonFly BSD (`dragonfly`):** `hammer2`, `ufs` (UFS1)
+- **illumos (`illumos` — OpenIndiana, OmniOS, SmartOS):** `zfs` (OpenZFS)
+- **Linux (`linux`):** `ext2`, `ext3`, `ext4`, `xfs`, `btrfs`, `zfs` (OpenZFS)
+
+### Planned Platforms & Filesystems
+
+- **Linux (`linux`):** `ceph` / `ceph-fuse` (CephFS), `/boot` & EFI live/LVM mounts (`vfat`, `f2fs`), `bcachefs`, `gpfs` (IBM Storage Scale), `lustre` (opt-in live subtree)
+- **macOS (`darwin`):** `apfs` (Data & user volumes)
+- **Windows:** WSL2 (`ext4` / `btrfs` + host `ntfs` / `refs` via VSS) and native Windows (`ntfs`, `refs` data volumes)
+
+See [ROADMAP.md](ROADMAP.md) for more details.
+
+---
 
 ### Key Architecture & Features
 
-- **Security First:** Applies end-to-end encryption using pure-Go `zstd`, `ChaCha20` (via `PBKDF2-HMAC-SHA256` with 100,000 iterations), and domain-bound `HMAC-SHA256` authentication records (`KERR-V2`). Everything is encrypted and authenticated before leaving the host.
+- **Security First:** Applies end-to-end encryption using pure-Go `zstd`, `ChaCha20` (via `PBKDF2-HMAC-SHA256` with 100,000 iterations over `fd:3`), and domain-bound `HMAC-SHA256` authentication records (`KERR-V2`). Everything is encrypted and authenticated before leaving the host, and full-archive `HMAC-SHA256` is verified in staging before any restored file touches live paths.
 - **Simultaneous Dual-Target Fan-Out (Max 2 Targets):** Compresses and encrypts the dump stream **once**, fanning ciphertext out concurrently across up to **2 configured targets** (`s3`, `local` / NFS / CIFS, `ssh`, `ftps`/`ftp`) with strict atomic rollback so partial uploads never commit.
 - **Self-Healing Multi-Target Baseline Sync:** Before any incremental dump runs, Kerr audits snapshot chains across all configured targets and silently aligns on the newest shared incremental, falls back to the newest shared `L0` full, or promotes the run to a fresh `L0` full—so adding a second target mid-month converges automatically with zero manual intervention.
 - **Automatic Stale Multipart & Temp-File Sweeping:** `kerr -J` automatically runs a lock-guarded once-daily sweep that aborts stranded S3 multipart uploads and removes orphaned `.tmp.kerr.*` files older than 24 hours under `<client>/`, while `kerr -S`, `kerr -q MULTIPART`, and `kerr -P` expose full bucket-wide and on-demand visibility and cleanup.
 - **Fast Restores + Deep Cloud Archival:** Pair a fast on-site/LAN target (`local`, NFS/CIFS, `ssh`, or `ftps`) with off-site S3 Glacier `DEEP_ARCHIVE`. Restores automatically pull from the fastest `READY` target with zero thaw wait while keeping encrypted off-site disaster copies in Glacier.
-- **Native Tool Integration:** Relies on time-tested OS native dump and snapshot drivers rather than reinventing filesystem traversal:
-  - **OpenBSD:** Backs up `ffs` partitions via base `/sbin/dump` and `/sbin/restore` (zero extra packages).
-  - **FreeBSD:** Backs up `ufs` (UFS1 / UFS2) partitions via base `/sbin/dump` (`-L` live snapshots) and `/sbin/restore`, and OpenZFS (`zfs`) datasets via atomic base `/sbin/zfs snapshot` (`.zfs/snapshot`) + base `/usr/bin/bsdtar` (`pax`, NFSv4/POSIX.1e ACLs, `extattr` xattrs, BSD `chflags`, sparse files—zero extra packages).
-  - **Linux:** Backs up `ext2`/`ext3`/`ext4` partitions via standard `dump`/`restore`, `xfs` partitions via `xfsdump`/`xfsrestore`, `btrfs` subvolumes via atomic read-only `btrfs subvolume snapshot -r` + GNU `tar` (`pax`), and OpenZFS (`zfs`) datasets via atomic `zfs snapshot` (`.zfs/snapshot`) + GNU `tar` (`pax`).
-- **Zero Dependencies:** Compiles as a completely static binary (`CGO_ENABLED=0`), requiring no external shared libraries or CGO to operate and enabling clean cross-compilation across OpenBSD, FreeBSD, and Linux.
+- **Native OS Snapshot & Dump Integration:** Uses native kernel snapshots and battle-tested OS dump/archive streams (`dump`/`restore`, `xfsdump`/`xfsrestore`, `zfs snapshot`, `hammer2 snapshot`, `btrfs subvolume snapshot`, and `pax` via `bsdtar`/GNU `tar`) rather than reinventing filesystem metadata traversal.
+- **Zero Dependencies:** Compiles as a completely static binary (`CGO_ENABLED=0`), requiring zero CGO or external C libraries and cross-compiling cleanly across all 6 supported operating systems from a single checkout.
 
 ### Terminal Interface Layout
 
@@ -26,7 +42,7 @@ The interactive terminal UI is organized into four main views (plus an **About K
 
 ### Emergency Recovery
 
-Because Kerr wraps standard OS streams and ciphers, you do not need the `kerr` binary to salvage data during a bare-metal disaster—archives from any target can be manually authenticated, decrypted, and extracted using generic `openssl`, `zstd`, and `restore`/`xfsrestore`/`tar` commands (see Section 9).
+Because Kerr wraps standard OS streams and ciphers, you do not need the `kerr` binary to salvage data during a bare-metal disaster—archives from any target can be manually authenticated, decrypted, and extracted using generic `openssl`, `zstd`, and `restore`/`xfsrestore`/`bsdtar`/`tar` commands (see Section 9).
 
 ---
 
@@ -47,6 +63,40 @@ Kerr requires **zero third-party packages or ports at runtime** on FreeBSD (14.x
 - **SSL / Crypto Engine:** FreeBSD base **OpenSSL 3.x** (`/usr/bin/openssl`, `-chacha20`) or optional LibreSSL (`/opt/kerr/bin/openssl`, `-chacha`)
 - **SSH Target Client:** FreeBSD base **OpenSSH** (`/usr/bin/ssh`)
 - **Dump State:** `/etc/dumpdates`
+
+### NetBSD
+Kerr requires **zero third-party packages at runtime** on NetBSD (9.x / 10.x+)—only standard base utilities:
+- **Supported Filesystems:**
+  - `ffs` (FFSv1 / FFSv2, including `NAME=` DK wedges) via base `/sbin/dump` (automatically enabling `-X` kernel `fss(4)` live filesystem snapshots when `/dev/fss*` is present) and `/sbin/restore`
+  - `zfs` (ZFS) dataset roots via atomic base `/sbin/zfs snapshot` paired with an ephemeral `readonly=on` clone mounted under `/var/db/kerr/.kerr_snaps/` and base `/bin/tar` (`bsdtar` `--format pax` with `--acls`, `--xattrs`, `--fflags`, and `-S` sparse extraction, avoiding NetBSD `zfs_ctldir` `.zfs/snapshot` unmount bugs)
+- **SSL / Crypto Engine:** NetBSD base **OpenSSL** (`/usr/bin/openssl`, `-chacha20`) or optional LibreSSL/pkgsrc override (`/opt/kerr/bin/openssl`, `/usr/pkg/bin/openssl`)
+- **SSH Target Client:** NetBSD base **OpenSSH** (`/usr/bin/ssh`)
+- **Dump State:** `/etc/dumpdates` (hardcoded by NetBSD `/sbin/dump` on `ffs`)
+
+### DragonFly BSD
+Kerr requires **zero third-party packages at runtime** on DragonFly BSD (6.4+)—only standard base utilities:
+- **Supported Filesystems:**
+  - `hammer2` PFS mounts via atomic base `/sbin/hammer2 snapshot`, ephemeral read-only PFS mount (`/sbin/mount_hammer2 -o ro` under `/var/db/kerr/.kerr_snaps/`), and base `/usr/bin/bsdtar` (`--format pax` preserving `uchg`/`schg`/`nounlink` BSD `chflags`, xattrs, ACLs, and sparse holes, with automatic `pfs-delete` teardown and crash-sweep cleanup)
+  - `ufs` (UFS1) partitions via base `/sbin/dump` (`-B` single-stream) and `/sbin/restore`
+- **SSL / Crypto Engine:** DragonFly BSD base **LibreSSL** (`/usr/bin/openssl`, `-chacha` — wire-compatible with OpenBSD) or optional OpenSSL override (`/opt/kerr/bin/openssl`, `/usr/local/bin/openssl`)
+- **SSH Target Client:** DragonFly BSD base **OpenSSH** (`/usr/bin/ssh`)
+- **Dump State:** `/etc/dumpdates`
+
+### illumos (OpenIndiana, OmniOS, SmartOS)
+Kerr parses `/etc/mnttab` natively in pure Go (preserving ZFS dataset names with spaces and rejecting `lofs` loopback mounts):
+- **Supported Filesystems:**
+  - `zfs` (OpenZFS) dataset roots via atomic `/sbin/zfs snapshot` (`<mount>/.zfs/snapshot/...`) and `libarchive` `bsdtar` (preferred; natively preserves ZFS NFSv4 ACLs, extended attributes, and `SEEK_HOLE` sparse files on illumos) or GNU `gtar` (`TarGNU` fallback)
+- **SSL / Crypto Engine:** Automatically discovers **OpenSSL 3.x / 1.1+** or **LibreSSL** across `/opt/kerr/bin/openssl`, `/usr/openssl/3/bin/openssl` (OpenIndiana), `/opt/ooce/bin/openssl` (OmniOS), `/opt/local/bin/openssl` (SmartOS), and `/usr/bin/openssl`, automatically skipping legacy Solaris/illumos OpenSSL 1.0.2 binaries that lack `ChaCha20` + `PBKDF2`
+- **SSH Target Client:** System **OpenSSH** (`/usr/bin/ssh`)
+- **Dump State:** `/etc/dumpdates`
+
+```sh
+# OpenIndiana Hipster (ensure libarchive bsdtar is present alongside base OpenSSL 3 & ZFS)
+pfexec pkg install archiver/libarchive
+
+# OmniOS (base OpenSSL 3 + ZFS included; install bsdtar from extra.omnios or GNU tar)
+pfexec pkg install gnu-tar
+```
 
 ### Linux
 Kerr automatically detects filesystem types from `/proc/self/mountinfo` and selects the matching dump/restore driver and SSL provider:
@@ -77,7 +127,7 @@ sudo apk add openssl openssh-client dump xfsdump btrfs-progs tar
 ```
 
 > **Note on OpenSSL vs. LibreSSL Stream Interoperability:**  
-> OpenSSL (`enc -chacha20`, base on FreeBSD and standard on Linux) and LibreSSL (`enc -chacha`, base on OpenBSD) use different internal IV/counter layouts in `openssl enc`. Each host decrypts archives created with its own SSL provider (`OpenSSL` or `LibreSSL`). If you intend to browse or decrypt backups interchangeably with OpenBSD hosts using a shared SSL format, install LibreSSL into `/opt/kerr` on your Linux or FreeBSD hosts (see Section 4); Kerr automatically prefers `/opt/kerr/bin/openssl` when present.
+> OpenSSL (`enc -chacha20`, default on FreeBSD, NetBSD, illumos, and Linux) and LibreSSL (`enc -chacha`, base on OpenBSD and DragonFly BSD) use different internal IV/counter layouts in `openssl enc`. Each host decrypts archives created with its own SSL provider (`OpenSSL` or `LibreSSL`). If you intend to browse or decrypt backups interchangeably with OpenBSD/DragonFly hosts using a shared SSL format, install LibreSSL into `/opt/kerr` (see Section 4); Kerr automatically prefers `/opt/kerr/bin/openssl` when present.
 
 ---
 
@@ -85,18 +135,21 @@ sudo apk add openssl openssh-client dump xfsdump btrfs-progs tar
 
 ### Build Requirements
 - **Go 1.25 or newer** (or Go 1.22+ with `GOTOOLCHAIN=auto`)
-- **POSIX `make`** (OpenBSD/FreeBSD base `/usr/bin/make` or GNU `make`)
+- **POSIX `make`** (BSD `/usr/bin/make` or GNU `make`)
 - **Git**
 
 ```sh
 # OpenBSD
 doas pkg_add go git
 
-# FreeBSD
+# FreeBSD / DragonFly BSD
 sudo pkg install -y go git
+
+# NetBSD
+sudo pkgin -y install go git
 ```
 
-### Native Build (OpenBSD, FreeBSD, or Linux)
+### Native Build
 
 The committed POSIX `Makefile` embeds the semantic version from `VERSION` via `//go:embed`, configures `core.hooksPath = .githooks` when building inside a Git checkout (so `.githooks/pre-commit` auto-increments the patch version on every commit unless `VERSION` was manually bumped), and compiles a reproducible static `CGO_ENABLED=0` binary without mutating `go.mod` or `go.sum`:
 
@@ -112,19 +165,29 @@ Use `make tidy` explicitly when updating Go module dependencies.
 
 ### Cross-Compilation Matrix
 
-Because Kerr uses `CGO_ENABLED=0`, pure-Go `zstd` and FTPS, and `golang.org/x/sys/unix` ioctls, you can cross-compile release binaries across OpenBSD, FreeBSD, and Linux from any workstation:
+Because Kerr uses `CGO_ENABLED=0`, pure-Go `zstd` and FTPS, and `golang.org/x/sys/unix` ioctls, you can cross-compile release binaries across all 6 operating systems from any workstation:
 
 ```sh
-# Build for OpenBSD (amd64, arm64, mips64)
+# OpenBSD (amd64, arm64, mips64)
 make GOOS=openbsd GOARCH=amd64
 make GOOS=openbsd GOARCH=arm64
 make GOOS=openbsd GOARCH=mips64
 
-# Build for FreeBSD (amd64, arm64)
+# FreeBSD (amd64, arm64)
 make GOOS=freebsd GOARCH=amd64
 make GOOS=freebsd GOARCH=arm64
 
-# Build for Linux (amd64, arm64)
+# NetBSD (amd64, arm64)
+make GOOS=netbsd GOARCH=amd64
+make GOOS=netbsd GOARCH=arm64
+
+# DragonFly BSD (amd64)
+make GOOS=dragonfly GOARCH=amd64
+
+# illumos (amd64)
+make GOOS=illumos GOARCH=amd64
+
+# Linux (amd64, arm64)
 make GOOS=linux GOARCH=amd64
 make GOOS=linux GOARCH=arm64
 ```
@@ -138,23 +201,15 @@ make GOOS=linux GOARCH=arm64
 ```sh
 make
 doas make install
-doas install -d -o root -g wheel -m 0700 /etc/kerr.d /var/db/kerr /var/db/kerr/jobs
+doas mkdir -p -m 0700 /etc/kerr.d /var/db/kerr /var/db/kerr/jobs
 ```
 
-### FreeBSD Installation
+### FreeBSD, NetBSD, DragonFly BSD, illumos, & Linux Installation
 
 ```sh
 make
 sudo make install
-sudo install -d -o root -g wheel -m 0700 /etc/kerr.d /var/db/kerr /var/db/kerr/jobs
-```
-
-### Linux Installation
-
-```sh
-make
-sudo make install
-sudo install -d -o root -g root -m 0700 /etc/kerr.d /var/db/kerr /var/db/kerr/jobs
+sudo mkdir -p -m 0700 /etc/kerr.d /var/db/kerr /var/db/kerr/jobs
 ```
 
 Package maintainers can override `PREFIX` (default `/usr/local`), `SBINDIR` (default `$(PREFIX)/sbin`), and `DESTDIR` (for example, `make DESTDIR=/tmp/pkg PREFIX=/usr install`).
@@ -168,18 +223,19 @@ Package maintainers can override `PREFIX` (default `/usr/local`), `SBINDIR` (def
 | `/etc/kerr.d/{client}.key` | `0400` | 128-hex-char master keyfile (256-bit encryption secret + 256-bit MAC key) |
 | `/var/db/kerr/{client}/` | `0700` | Local `zstd` cache of HMAC-verified snapshot catalogs |
 | `/var/db/kerr/jobs/` | `0700` | Persistent JSON state for queued and thawing restore jobs |
+| `/var/db/kerr/.kerr_snaps/` | `0700` | Ephemeral read-only snapshot/clone mountpoints (NetBSD ZFS & DragonFly HAMMER2) |
 | `/var/db/kerr/.gc_last` | `0600` | Timestamp stampfile throttling automatic `-J` orphan sweeps to once per 24h |
 | `/var/run/kerr.lock` | `0600` | Kernel `flock(2)` lockfile preventing concurrent local dump/restore/prune runs |
 | `/var/log/kerr` | `0600` | Operational and cryptographic verification audit log |
-| `/etc/dumpdates` | `0664` | OpenBSD (`ffs`) & FreeBSD (`ufs`, `zfs`) incremental level timestamps |
+| `/etc/dumpdates` | `0664` | OpenBSD, FreeBSD, NetBSD, DragonFly BSD, & illumos incremental level timestamps |
 | `/var/lib/dumpdates` | `0664` | Linux `dump(8)`, `xfsdump(8)`, `btrfs`, & `zfs` incremental level timestamps |
 | `/var/lib/xfsdump/inventory` | `0755` | Linux `xfsdump(8)` session/media inventory |
 
 ---
 
-## 4. Optional: Building LibreSSL into `/opt/kerr` on Linux or FreeBSD
+## 4. Optional: Building LibreSSL into `/opt/kerr`
 
-On FreeBSD and Linux, Kerr works immediately with `/usr/bin/openssl` (OpenSSL 3.x / 1.1.1). If you prefer LibreSSL—for example, to maintain 100% cipher compatibility with OpenBSD hosts—compile LibreSSL into `/opt/kerr`:
+On FreeBSD, NetBSD, illumos, and Linux, Kerr works immediately with system OpenSSL (`-chacha20`). If you prefer LibreSSL—for example, to maintain 100% cipher stream compatibility with OpenBSD and DragonFly BSD hosts—compile LibreSSL into `/opt/kerr`:
 
 ```sh
 LIBRESSL_VER="4.4.0"
@@ -192,14 +248,14 @@ make -j4
 sudo make install
 ```
 
-Kerr on FreeBSD and Linux automatically probes `/opt/kerr/bin/openssl` and injects `LD_LIBRARY_PATH=/opt/kerr/lib` exclusively into the `openssl` subprocess environment. You can also override `openssl_bin` and `ld_library_path` explicitly in `/etc/kerr.d/config.json` or TUI View 4.
+Kerr automatically probes `/opt/kerr/bin/openssl` and injects `LD_LIBRARY_PATH=/opt/kerr/lib` exclusively into the `openssl` subprocess environment. You can also override `openssl_bin` and `ld_library_path` explicitly in `/etc/kerr.d/config.json` or TUI View 4.
 
 ---
 
 ## 5. Backup Target Drivers & Multi-Target Baseline Sync
 
 Every snapshot writes four identical files under `{client}/` on each configured target:
-- `{timestamp}_{client}{mount}_{level}.zst.dat` — Compressed, encrypted `dump` / `xfsdump` / `btrfs` & `zfs` (`tar`) stream
+- `{timestamp}_{client}{mount}_{level}.zst.dat` — Compressed, encrypted `dump` / `xfsdump` / `pax` (`bsdtar` or GNU `tar`) stream
 - `{timestamp}_{client}{mount}_{level}.hmac` — Domain-bound `HMAC-SHA256` authentication record for the archive
 - `{timestamp}_{client}{mount}_{level}_list.zst.dat` — Compressed, encrypted JSONL file/inode catalog
 - `{timestamp}_{client}{mount}_{level}_list.hmac` — Domain-bound `HMAC-SHA256` authentication record for the catalog
@@ -253,7 +309,7 @@ For an incremental archive to restore cleanly on any target independently, every
 
 2. **`local` (Local Disk, USB, or OS-Mounted NFS / CIFS):**
   - Writes atomically via same-directory `.tmp` + `fsync` + `rename(2)` under `<path>/<client>/`.
-  - Set `"require_mount": true` when pointing `<path>` at an **NFS**, **CIFS/SMB**, or removable disk mountpoint so Kerr verifies `/proc/self/mountinfo` (Linux), `getfsstat(2)` (FreeBSD), or `/sbin/mount -v` (OpenBSD) and aborts immediately if the share is unmounted instead of filling `/`.
+  - Set `"require_mount": true` when pointing `<path>` at an **NFS**, **CIFS/SMB**, or removable disk mountpoint so Kerr verifies the live OS mount table (`/proc/self/mountinfo` on Linux, `/etc/mnttab` on illumos, `getfsstat(2)` on FreeBSD & DragonFly BSD, `/sbin/mount` on OpenBSD & NetBSD) and aborts immediately if the share is unmounted instead of filling `/`.
 
 3. **`ssh` (Remote SSH Host):**
   - Streams over system `/usr/bin/ssh` (`-o BatchMode=yes`, optional `user`, `port`, and `ssh_key`) into a `0600` `.tmp` file on the remote POSIX host, verifies exact byte count, and commits atomically via `mv -f`.
@@ -268,13 +324,13 @@ For an incremental archive to restore cleanly on any target independently, every
 
 ### Option A: Interactive Terminal UI Setup (Recommended)
 
-Launch Kerr as `root` (`doas` on OpenBSD, `sudo` on FreeBSD or Linux):
+Launch Kerr as `root` (`doas` on OpenBSD, `sudo` or `pfexec` on BSD/illumos/Linux):
 
 ```sh
 # OpenBSD
 doas /usr/local/sbin/kerr
 
-# FreeBSD / Linux
+# FreeBSD / NetBSD / DragonFly BSD / illumos / Linux
 sudo /usr/local/sbin/kerr
 ```
 
@@ -348,7 +404,7 @@ sudo /usr/local/sbin/kerr -S   # or: doas /usr/local/sbin/kerr -S
 Example output with dual targets (`SSH` + `S3`):
 
 ```text
-version    : 0.2.11 (freebsd/amd64)
+version    : 0.2.12 (freebsd/amd64)
 platform   : FreeBSD (dumpdates=/etc/dumpdates)
 crypto     : PASS — OpenSSL 3.0.12 24 Oct 2023 (/usr/bin/openssl, -chacha20 + PBKDF2-100k + HMAC-SHA256)
 keyfile    : /etc/kerr.d/myhost.key [verified, id=4d91bc07a213]
@@ -370,13 +426,22 @@ multipart  : PASS — 0 incomplete multipart uploads in s3://your-kerr-backup-bu
 Inspect supported filesystems on your host before scheduling backups:
 
 ```sh
-# OpenBSD (FFS partitions)
+# OpenBSD (FFS)
 mount -t ffs
 
-# FreeBSD (UFS2 partitions and OpenZFS datasets)
+# FreeBSD (UFS & OpenZFS)
 mount -t ufs,zfs
 
-# Linux (ext2/ext3/ext4, XFS, Btrfs subvolumes, and OpenZFS datasets)
+# NetBSD (FFSv1/FFSv2 & ZFS)
+mount -t ffs,zfs
+
+# DragonFly BSD (HAMMER2 & UFS1)
+mount -t hammer2,ufs
+
+# illumos (OpenZFS datasets)
+zfs list -o name,mountpoint,mounted
+
+# Linux (ext2/ext3/ext4, XFS, Btrfs subvolumes, & OpenZFS datasets)
 findmnt -t ext2,ext3,ext4,xfs,btrfs,zfs
 ```
 
@@ -424,7 +489,7 @@ Add tiered backup schedules and periodic restore job polling to `root`'s crontab
   - `Enter`: Expand/collapse directories (or jump to the highlighted item inside the tree when a `/` filter is active).
   - `Space` / `u`: Toggle `[✓]` restore marks on individual files or entire directory subtrees (`u` clears all marks).
   - `m` / `o`: Switch between **OVERWRITE** and **NEW_PATH** restore modes (`o` sets the alternate filename, target directory, or suffix such as `.restored`).
-  - `x` / `X`: Queue and start a staged, HMAC-verified restore (`restore`, `xfsrestore`, or `tar`) for the active snapshot (`x`) or the full chronological `L0 -> Ln` dump chain (`X`).
+  - `x` / `X`: Queue and start a staged, HMAC-verified restore (`restore`, `xfsrestore`, or `tar` / `bsdtar`) for the active snapshot (`x`) or the full chronological `L0 -> Ln` dump chain (`X`).
 - **View 3 — Jobs & Glacier Monitor**:
   - `r`: Poll target status and run ready jobs immediately.
   - `R` / `d`: Retry a failed job (`R`) or remove a finished job record (`d`).
@@ -465,7 +530,7 @@ kerr -D 2026-11-14_02:30:00_myhost_srv_xfsdata_0
 
 ## 9. Emergency Bare-Metal Recovery (Without `kerr` Binary)
 
-Every archive on S3, local disk / NFS / CIFS, SSH, or FTPS can be manually authenticated and extracted using standard OS utilities (`openssl`, `zstd`, and `restore`, `xfsrestore`, or `tar` / `bsdtar`).
+Every archive on S3, local disk / NFS / CIFS, SSH, or FTPS can be manually authenticated and extracted using standard OS utilities (`openssl`, `zstd`, and `restore`, `xfsrestore`, `bsdtar`, or `tar`).
 
 ### Step 1: Stage & Verify Domain-Bound `HMAC-SHA256` Before Touching Disk
 
@@ -484,34 +549,53 @@ MAC_HEX=$(tail -c 65 "$KEYFILE" | tr -d '\r\n')
 
 Confirm the resulting hex digest matches `/tmp/${ARCHIVE%.zst.dat}.hmac` **before** extracting.
 
-### Step 2A: Decrypt & Extract on OpenBSD (`ffs` + LibreSSL)
+### Step 2A: Decrypt & Extract on OpenBSD or DragonFly BSD (Base LibreSSL `-chacha`)
 
 ```sh
-mkdir -p /mnt/recovery && cd /mnt/recovery
+mkdir -p /mnt/recovery
+
+# For OpenBSD ffs or DragonFly ufs dump archives:
+cd /mnt/recovery
 head -c 64 "$KEYFILE" | \
   /usr/bin/openssl enc -chacha -pbkdf2 -iter 100000 -d -pass stdin -in "/tmp/${ARCHIVE}" | \
   zstd -d | /sbin/restore -rf -
+
+# For DragonFly HAMMER2 bsdtar pax archives:
+head -c 64 "$KEYFILE" | \
+  /usr/bin/openssl enc -chacha -pbkdf2 -iter 100000 -d -pass stdin -in "/tmp/${ARCHIVE}" | \
+  /usr/bin/zstd -d | /usr/bin/bsdtar --numeric-owner --same-owner -p --acls --xattrs --fflags -S -xf - -C /mnt/recovery
 ```
 
-### Step 2B: Decrypt & Extract on FreeBSD (`ufs` or `zfs` + Base OpenSSL)
+### Step 2B: Decrypt & Extract on FreeBSD or NetBSD (Base OpenSSL `-chacha20`)
 
 ```sh
 CIPHER="-chacha20"   # use "-chacha" if encrypted with LibreSSL
 mkdir -p /mnt/recovery
 
-# For UFS2 dump archives (use -rf - on a freshly newfs'd partition, or -xyf - into an existing directory):
+# For FreeBSD ufs or NetBSD ffs dump archives (use -rf - on a fresh partition, or -xyf - into an existing directory):
 cd /mnt/recovery
 head -c 64 "$KEYFILE" | \
   /usr/bin/openssl enc "$CIPHER" -pbkdf2 -iter 100000 -d -pass stdin -in "/tmp/${ARCHIVE}" | \
-  /usr/bin/zstd -dc | /sbin/restore -rf -
+  zstd -dc | /sbin/restore -rf -
 
-# For OpenZFS (zfs) bsdtar pax archives:
+# For FreeBSD or NetBSD ZFS bsdtar (/usr/bin/bsdtar or /bin/tar) pax archives:
 head -c 64 "$KEYFILE" | \
   /usr/bin/openssl enc "$CIPHER" -pbkdf2 -iter 100000 -d -pass stdin -in "/tmp/${ARCHIVE}" | \
-  /usr/bin/zstd -dc | /usr/bin/bsdtar --numeric-owner --same-owner -p --acls --xattrs --fflags -S -xf - -C /mnt/recovery
+  zstd -dc | tar --numeric-owner --same-owner -p --acls --xattrs --fflags -S -xf - -C /mnt/recovery
 ```
 
-### Step 2C: Decrypt & Extract on Linux (`ext2/3/4`, `xfs`, `btrfs`, or `zfs`)
+### Step 2C: Decrypt & Extract on illumos (`zfs` + OpenSSL 3 `-chacha20`)
+
+```sh
+OPENSSL_BIN="/usr/openssl/3/bin/openssl"   # or /usr/bin/openssl on OmniOS
+mkdir -p /mnt/recovery
+
+head -c 64 "$KEYFILE" | \
+  "$OPENSSL_BIN" enc -chacha20 -pbkdf2 -iter 100000 -d -pass stdin -in "/tmp/${ARCHIVE}" | \
+  zstd -d | /bin/bsdtar --numeric-owner --same-owner -p --acls --xattrs -S -xf - -C /mnt/recovery
+```
+
+### Step 2D: Decrypt & Extract on Linux (`ext2/3/4`, `xfs`, `btrfs`, or `zfs`)
 
 Set `CIPHER="-chacha20"` when decrypting with OpenSSL, or `CIPHER="-chacha"` when decrypting with LibreSSL:
 

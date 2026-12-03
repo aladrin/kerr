@@ -1,17 +1,17 @@
 # Kerr OS & Filesystem Expansion Roadmap
 
-This document records the architectural analysis, compatibility matrix, and prioritized implementation sequence for extending **Kerr** across additional Unix/BSD operating systems, enterprise/HPC distributed filesystems, macOS, and Windows (via WSL2 and native `GOOS=windows`).
+This document records the architectural analysis, compatibility matrix, and prioritized implementation sequence for extending **Kerr** across Unix/BSD/illumos operating systems, enterprise/HPC distributed filesystems, macOS, and Windows (via WSL2 and native `GOOS=windows`).
 
 ---
 
 ## 1. Architectural Invariants
 
-Every new operating system or filesystem driver added to Kerr must preserve four core guarantees:
+Every operating system or filesystem driver in Kerr preserves four core guarantees:
 
 1. **Zero-CGO Static Binary (`CGO_ENABLED=0`):** Cross-compilable from a single Go source tree without linking external C shared libraries.
 2. **End-to-End Authenticated Streaming (`O(1)` Local Staging on Dump):** Single-pass `DumpCmd -> zstd -> ChaCha20 (PBKDF2-100k via fd:3) -> KERR-V2 HMAC-SHA256` fanned out concurrently to 1–2 targets (`s3`, `local`/NFS/CIFS, `ssh`, `ftps`/`ftp`), with self-healing multi-target baseline convergence (`L_inc -> L0 -> promote new L0`).
-3. **Zero Third-Party Packages Where Base OS Provides Primitives:** On BSDs and macOS, Kerr should operate strictly using base-system utilities (`openssl`, `ssh`, `dump`/`restore`, `zfs`, `bsdtar`, `tmutil`).
-4. **Emergency Bare-Metal Recoverability:** Every archive must remain verifiable and extractable using standard OS CLI tools (`openssl`, `zstd`, and `restore`, `xfsrestore`, or `tar`) without requiring the `kerr` binary.
+3. **Zero Third-Party Packages Where Base OS Provides Primitives:** On OpenBSD, FreeBSD, NetBSD, DragonFly BSD, and macOS, Kerr operates strictly using base-system utilities (`openssl`, `ssh`, `dump`/`restore`, `zfs`, `hammer2`, `bsdtar`, `tmutil`).
+4. **Emergency Bare-Metal Recoverability:** Every archive remains verifiable and extractable using standard OS CLI tools (`openssl`, `zstd`, and `restore`, `xfsrestore`, `bsdtar`, or `tar`) without requiring the `kerr` binary.
 
 ---
 
@@ -22,6 +22,11 @@ Every new operating system or filesystem driver added to Kerr must preserve four
 | **OpenBSD** (`openbsd`) | `ffs` (FFS1 / FFS2) | Base `/sbin/dump` + `/sbin/restore` | BSD `dump` | Base LibreSSL (`-chacha`) | `s3`, `local` (Disk/NFS), `ssh`, `ftps`/`ftp` |
 | **FreeBSD** (`freebsd`) | `ufs` (UFS1 / UFS2) | Base `/sbin/dump` (`-L` snapshot) + `/sbin/restore` | BSD `dump` | Base OpenSSL (`-chacha20`) or LibreSSL (`-chacha`) | `s3`, `local` (Disk/NFS), `ssh`, `ftps`/`ftp` |
 | **FreeBSD** (`freebsd`) | `zfs` (dataset root) | Base `/sbin/zfs snapshot` (`<mnt>/.zfs/snapshot/...`) | POSIX `pax` (base `bsdtar`) | Base OpenSSL (`-chacha20`) or LibreSSL (`-chacha`) | `s3`, `local` (Disk/NFS), `ssh`, `ftps`/`ftp` |
+| **NetBSD** (`netbsd`) | `ffs` (FFSv1 / FFSv2) | Base `/sbin/dump` (`-X` `fss(4)` snapshot) + `/sbin/restore` | BSD `dump` | Base OpenSSL (`-chacha20`) or LibreSSL (`-chacha`) | `s3`, `local` (Disk/NFS), `ssh`, `ftps`/`ftp` |
+| **NetBSD** (`netbsd`) | `zfs` (dataset root) | Base `/sbin/zfs snapshot` + `readonly=on` ephemeral clone | POSIX `pax` (base `/bin/tar` `bsdtar`) | Base OpenSSL (`-chacha20`) or LibreSSL (`-chacha`) | `s3`, `local` (Disk/NFS), `ssh`, `ftps`/`ftp` |
+| **DragonFly BSD** (`dragonfly`) | `hammer2` (PFS mount) | Base `/sbin/hammer2 snapshot` + `/sbin/mount_hammer2 -o ro` | POSIX `pax` (base `bsdtar`) | Base LibreSSL (`-chacha`) or OpenSSL (`-chacha20`) | `s3`, `local` (Disk/NFS), `ssh`, `ftps`/`ftp` |
+| **DragonFly BSD** (`dragonfly`) | `ufs` (UFS1) | Base `/sbin/dump` (`-B`) + `/sbin/restore` | BSD `dump` | Base LibreSSL (`-chacha`) or OpenSSL (`-chacha20`) | `s3`, `local` (Disk/NFS), `ssh`, `ftps`/`ftp` |
+| **illumos** (`illumos`) | `zfs` (dataset root) | `/sbin/zfs snapshot` (`<mnt>/.zfs/snapshot/...`) | POSIX `pax` (`bsdtar` NFSv4 ACLs or `gtar`) | OpenSSL 3.x / 1.1+ (`-chacha20`) or LibreSSL (`-chacha`) | `s3`, `local` (Disk/NFS/SMB), `ssh`, `ftps`/`ftp` |
 | **Linux** (`linux`) | `ext2`, `ext3`, `ext4` | `dump(8)` + `restore(8)` | Linux `dump` | OpenSSL (`-chacha20`) or `/opt/kerr` LibreSSL (`-chacha`) | `s3`, `local` (Disk/NFS/CIFS), `ssh`, `ftps`/`ftp` |
 | **Linux** (`linux`) | `xfs` | `xfsdump(8)` + `xfsrestore(8)` | `xFSdump0` | OpenSSL or LibreSSL | `s3`, `local`, `ssh`, `ftps`/`ftp` |
 | **Linux** (`linux`) | `btrfs` (subvol root) | `btrfs subvolume snapshot -r` | POSIX `pax` (GNU `tar`) | OpenSSL or LibreSSL | `s3`, `local`, `ssh`, `ftps`/`ftp` |
@@ -31,13 +36,13 @@ Every new operating system or filesystem driver added to Kerr must preserve four
 
 ## 3. Shared Cross-Platform Plumbing (Implemented in `tar_snapshot.go` & `platform_<os>.go`)
 
-The `btrfs`/`zfs` snapshot-plus-`pax` architecture (`ScanMountChanges` -> NUL-delimited incremental file list -> `tar` stream + frozen `CatalogRoot` stat parser) generalizes to BSD/illumos ZFS, CephFS, GPFS, HAMMER2, and APFS via two shared abstractions:
+The snapshot-plus-`pax` architecture (`ScanMountChanges` -> NUL-delimited incremental file list -> `tar` stream + frozen `CatalogRoot` stat parser) powers Btrfs, OpenZFS, and HAMMER2 today and generalizes to CephFS, GPFS, and APFS via two shared abstractions:
 
 1. **Two-Dialect `tar` Command Builder (`TarGNU` vs. `TarBSD` — Implemented):**
   - **`TarGNU` (Linux / illumos `gtar`):** Uses `--format=pax --numeric-owner --xattrs --xattrs-include=* --acls --sparse --no-recursion --null -T <list>` and `--quoting-style=literal -tf -`; treats exit code `2` (`Not found in archive`) as benign during selective multi-level chain restores.
-  - **`TarBSD` (FreeBSD / NetBSD / DragonFly BSD / macOS `libarchive` `bsdtar`):** Uses `--format pax --numeric-owner --acls --xattrs --fflags --null -n -T <list> -cf -` (substituting `--mac-metadata` on `darwin`) and `--numeric-owner --same-owner -p --acls --xattrs --fflags -S -xf - -C <stageDir>`; escapes selective glob metacharacters and treats `bsdtar` exit code `1` (`Not found in archive`) as benign during selective chain restores.
+  - **`TarBSD` (FreeBSD / NetBSD / DragonFly BSD / illumos `libarchive` `bsdtar`):** Uses `--format pax --numeric-owner --acls --xattrs --fflags --null -n -T <list> -cf -` (substituting `--mac-metadata` on `darwin`) and `--numeric-owner --same-owner -p --acls --xattrs --fflags -S -xf - -C <stageDir>`; escapes selective glob metacharacters and treats `bsdtar` exit code `1` (`Not found in archive`) as benign during selective chain restores.
 2. **`Stat_t` Timestamp & BSD `chflags` Accessors (`statTimes`, `statTimespecs`, `prepareOverwriteFlags` — Implemented):**
-  - `linux`, `openbsd`, and `freebsd` expose `Stat_t.Atim`, `Stat_t.Mtim`, and `Stat_t.Ctim` via `statTimes` / `statTimespecs` (ready for `Atimespec`/`Mtimespec`/`Ctimespec` on `netbsd` and `darwin`), plus BSD `chflags`-aware staging and cleanup hooks for `UF_IMMUTABLE`/`SF_IMMUTABLE` files.
+  - `openbsd`, `freebsd`, `netbsd`, `dragonfly`, `illumos`, and `linux` expose `Stat_t` nanosecond timestamps via `statTimes` / `statTimespecs` (ready for `darwin`), plus BSD `chflags`-aware staging and cleanup hooks for `UF_IMMUTABLE`/`SF_IMMUTABLE` (`uchg`/`schg`) files across all four BSD kernels.
 
 ---
 
@@ -45,14 +50,15 @@ The `btrfs`/`zfs` snapshot-plus-`pax` architecture (`ScanMountChanges` -> NUL-de
 
 | Priority | OS (`GOOS`) | Filesystem | Snapshot Hook | Stream & Metadata Driver | Extra Host Packages | Effort |
 | :---: | :--- | :--- | :--- | :--- | :--- | :---: |
-| **Done** | **Linux** (`linux`) | **OpenZFS** (`zfs`) | `zfs snapshot ds@kerr_...` (`<mnt>/.zfs/snapshot/...`) | `TarGNU` (`pax`, xattrs, POSIX ACLs, sparse) | `zfsutils-linux`, `tar` | Shipped |
+| **Done** | **OpenBSD** (`openbsd`) | **FFS1 / FFS2** (`ffs`) | Base `/sbin/dump` | Base `/sbin/dump` + `/sbin/restore` | **Zero (100% Base OS)** | Shipped |
 | **Done** | **FreeBSD 14/15** (`freebsd`) | **OpenZFS** (`zfs`) & **UFS2** (`ufs`) | `zfs snapshot` (`.zfs/snapshot`) / `dump -L` (`mksnap_ffs`) | Base `bsdtar` (`TarBSD`) & base `/sbin/dump` | **Zero (100% Base OS)** | Shipped |
+| **Done** | **NetBSD 9/10/11** (`netbsd`) | **FFSv1/v2** (`ffs`) & **ZFS** (`zfs`) | `dump -X` (`fss(4)` snapshot) / `zfs snapshot` + RO clone | Base `dump`/`restore` & base `/bin/tar` (`TarBSD`) | **Zero (100% Base OS)** | Shipped |
+| **Done** | **DragonFly BSD** (`dragonfly`) | **HAMMER2** (`hammer2`) & **UFS1** (`ufs`) | `hammer2 snapshot` + RO PFS mount / `dump -B` | Base `bsdtar` (`TarBSD`, `--fflags`) & base `/sbin/dump` | **Zero (100% Base OS)** | Shipped |
+| **Done** | **illumos** (`illumos`) | **OpenZFS** (`zfs`) | `zfs snapshot` (`.zfs/snapshot/...`) | `bsdtar` (`TarBSD`, NFSv4 ACLs) or `gtar` (`TarGNU`) | `bsdtar` or `gtar` + OpenSSL 3 | Shipped |
+| **Done** | **Linux** (`linux`) | **ext2–4**, **XFS**, **Btrfs**, **OpenZFS** | `dump`, `xfsdump`, `btrfs snapshot -r`, `zfs snapshot` | `dump`, `xfsdump`, & GNU `tar` (`TarGNU`) | `dump`/`xfsdump`/`btrfs-progs`/`zfsutils-linux` | Shipped |
 | **P1** | **Linux** (`linux`) | **CephFS** (`ceph`, `ceph-fuse`) | `mkdir("<mnt>/.snap/...")` + `ceph.dir.rctime` xattr prune | `TarGNU` (`--xattrs-exclude=ceph.dir.*`) | **Zero** (kernel/FUSE + base `tar`) | Very Low |
 | **P1** | **Linux** (`linux`) | **Boot / Live** (`vfat`, `/boot`, `f2fs`) | Optional LVM `lvcreate -s` or opt-in live read | `TarGNU` (`--one-file-system`) | Base `tar` (+ `lvm2` if LVM) | Very Low |
 | **P1** | **Linux** (`linux`) | **Bcachefs** (`bcachefs` DKMS) | `bcachefs subvolume snapshot` | `TarGNU` (`pax`, xattrs, ACLs) | `bcachefs-tools` + DKMS (6.18+) | Low |
-| **P3** | **NetBSD 10/11** (`netbsd`) | **FFSv2** (`ffs`) & **ZFS** (`zfs`) | `dump -X` (`fss(4)` snapshot) / `.zfs/snapshot` | Base `dump`/`restore` & base `bsdtar` | **Zero (100% Base OS)** | Low–Med |
-| **P3** | **DragonFly BSD** (`dragonfly`) | **HAMMER2** (`hammer2`) | `hammer2 snapshot` + read-only PFS mount | Base `bsdtar` (`TarBSD`, `--fflags`) | **Zero (100% Base OS)** | Medium |
-| **P3** | **illumos / OmniOS** (`illumos`) | **ZFS** (`zfs`) | `zfs snapshot` (`.zfs/snapshot/...`) | `gtar` (`TarGNU`) or `bsdtar` (`TarBSD`) | `gtar` / OpenSSL 3 | Medium |
 | **P4** | **Linux HPC** (`linux`) | **GPFS / Storage Scale** (`gpfs`) | `mmcrsnapshot` (`.snapshots`) + `mmapplypolicy` scan | `TarGNU` + HSM offline stub skip | GPFS client (`mmfs`) | Low–Med |
 | **P5** | **macOS** (`darwin`) | **APFS** (`apfs` Data/User vols) | `tmutil localsnapshot` + `mount_apfs -o nobrowse,ro -s` | Base `bsdtar` (`--format pax --mac-metadata`) | **Zero** (requires TCC Full Disk Access) | Med–High |
 | **P6** | **Linux HPC** (`linux`) | **Lustre** (`lustre`) | Opt-in live subtree only (snapshots require MGS access) | `TarGNU` + pre-extract `lfs setstripe` pass | `lustre-client` (`lfs`) | High |
@@ -91,17 +97,20 @@ The `btrfs`/`zfs` snapshot-plus-`pax` architecture (`ScanMountChanges` -> NUL-de
 
 ---
 
-### Phase 3: NetBSD, DragonFly BSD, & illumos
+### Phase 3: NetBSD, DragonFly BSD, & illumos — Completed
 **Goal:** Extend the `TarBSD` and `statTimes` abstractions across the remaining BSD and Solaris-derived platforms.
 
-- **NetBSD 10/11 (`GOOS=netbsd`):**
-  - Base OpenSSL 3.x, base `bsdtar`, and `Stat_t` mapped via `Atimespec`/`Mtimespec`/`Ctimespec`.
-  - **FFSv2 (`ffs`):** Base `/sbin/dump -X` leverages NetBSD's kernel `fss(4)` file system snapshot device for live mounted dumps, paired with `/sbin/restore`.
-  - **ZFS (`zfs`):** `.zfs/snapshot` + base `bsdtar`.
-- **DragonFly BSD (`GOOS=dragonfly`):**
-  - **HAMMER2 (`hammer2`):** Atomic `hammer2 snapshot` mounted read-only onto `/var/db/kerr/snaps/...` and streamed via base `bsdtar` (`--fflags`).
-- **illumos / OmniOS / SmartOS (`GOOS=illumos`):**
-  - **ZFS (`zfs`):** `.zfs/snapshot` + `gtar` (`TarGNU`) or `bsdtar` (`TarBSD`), using `/dev/tty` `termios` and Solaris/illumos `/etc/mnttab` parsing.
+- [x] **NetBSD (`GOOS=netbsd` — `ffs` & `zfs`) — Completed:**
+  - Base `/usr/bin/openssl` (`-chacha20`) + optional LibreSSL/pkgsrc override, `EFTYPE` `O_NOFOLLOW` symlink keyfile guard, `/sbin/mount` + `/etc/fstab` `NAME=` wedge resolution, and `null`/`tmpfs` mount rejection.
+  - **FFSv1 / FFSv2 (`ffs`):** Base `/sbin/dump -X` (`fss(4)` kernel filesystem snapshot when `/dev/fss*` is present) + `/sbin/restore` using `/etc/dumpdates`.
+  - **ZFS (`zfs`):** Base `/sbin/zfs snapshot` + ephemeral `readonly=on` clone mounted under `/var/db/kerr/.kerr_snaps/` + base `/bin/tar` (`bsdtar` `TarBSD`), avoiding NetBSD `zfs_ctldir` `.zfs/snapshot` unmount bugs so pools unmount/destroy cleanly, with dead-PID clone/snapshot sweep on startup.
+- [x] **DragonFly BSD (`GOOS=dragonfly` — `hammer2` & `ufs`) — Completed:**
+  - Base LibreSSL (`/usr/bin/openssl`, `-chacha`), `unix.Getfsstat` mount table discovery, `EMLINK` `O_NOFOLLOW` symlink keyfile guard, and `null` + read-only snapshot PFS mount guards.
+  - **HAMMER2 (`hammer2`):** Atomic `/sbin/hammer2 snapshot` + `/sbin/mount_hammer2 -o ro` under `/var/db/kerr/.kerr_snaps/` + base `/usr/bin/bsdtar` (`--fflags` preserving `uchg`/`schg`/`nounlink`), with automatic `pfs-delete` teardown and dead-PID sweep.
+  - **UFS1 (`ufs`):** Base `/sbin/dump -B` + `/sbin/restore`.
+- [x] **illumos (`GOOS=illumos` — OpenIndiana, OmniOS, SmartOS `zfs`) — Completed:**
+  - Pure-Go `/etc/mnttab` parser preserving space-containing ZFS dataset names, `lofs`/`tmpfs` guards, `TCGETS`/`TCSETS` raw terminal ioctls, and automatic OpenSSL 3.x / 1.1+ discovery (`/usr/openssl/3/bin/openssl`, `/opt/ooce/bin/openssl`, `/opt/local/bin/openssl`, `/opt/kerr/bin/openssl`) skipping legacy OpenSSL 1.0.2.
+  - **OpenZFS (`zfs`):** Atomic `/sbin/zfs snapshot` (`.zfs/snapshot/...`) + `bsdtar` (`TarBSD`, preserving ZFS NFSv4 ACLs, xattrs, and sparse holes) with automatic fallback to GNU `gtar` (`TarGNU`).
 
 ---
 
@@ -119,7 +128,7 @@ The `btrfs`/`zfs` snapshot-plus-`pax` architecture (`ScanMountChanges` -> NUL-de
 **Goal:** Support macOS workstation and server data backups with zero Homebrew dependencies and OpenBSD LibreSSL stream compatibility.
 
 - **Crypto & Terminal Compatibility:**
-  - Base `/usr/bin/openssl` on macOS is **LibreSSL**, supporting `-chacha -pbkdf2 -iter 100000 -pass fd:3` out of the box (producing archives wire-compatible with OpenBSD) while also allowing optional Homebrew OpenSSL (`-chacha20`) overrides.
+  - Base `/usr/bin/openssl` on macOS is **LibreSSL**, supporting `-chacha -pbkdf2 -iter 100000 -pass fd:3` out of the box (producing archives wire-compatible with OpenBSD and DragonFly BSD) while also allowing optional Homebrew OpenSSL (`-chacha20`) overrides.
   - `/dev/tty`, `TIOCGETA`/`TIOCSETA`, `flock(2)`, and `0400` keyfiles work natively.
 - **APFS Volume Group & Snapshot Architecture (`platform_darwin.go`):**
   - **Sealed System Root Exclusion:** Reject `/` (the cryptographically signed, read-only macOS System volume) and target `/System/Volumes/Data`, `/Users`, or external `/Volumes/*` APFS mounts directly to avoid firmlink cycles.

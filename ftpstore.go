@@ -1,4 +1,4 @@
-//go:build openbsd || linux || freebsd
+//go:build openbsd || linux || freebsd || netbsd || dragonfly || illumos
 
 package main
 
@@ -650,14 +650,22 @@ func (f *FTPStore) PutMetadataBytes(ctx context.Context, key string, data []byte
 type ftpStreamReader struct {
 	sess       *ftpSession
 	dataConn   net.Conn
+	eof        bool
 	finishOnce sync.Once
 	finishErr  error
 }
 
 func (r *ftpStreamReader) Read(p []byte) (int, error) {
+	if r.eof {
+		if r.finishErr != nil {
+			return 0, r.finishErr
+		}
+		return 0, io.EOF
+	}
 	_ = r.dataConn.SetReadDeadline(time.Now().Add(60 * time.Second))
 	n, err := r.dataConn.Read(p)
 	if err == io.EOF {
+		r.eof = true
 		if fErr := r.finish(false); fErr != nil {
 			return n, fErr
 		}
