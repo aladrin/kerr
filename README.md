@@ -14,9 +14,11 @@
 
 ### Planned Platforms & Filesystems
 
+- **OpenBSD (`openbsd`):** `gefs` (once upstream kernel port stabilizes)
 - **Linux (`linux`):** `ceph` / `ceph-fuse` (CephFS), `/boot` & EFI live/LVM mounts (`vfat`, `f2fs`), `bcachefs`, `gpfs` (IBM Storage Scale), `lustre` (opt-in live subtree)
 - **macOS (`darwin`):** `apfs` (Data & user volumes)
 - **Windows:** WSL2 (`ext4` / `btrfs` + host `ntfs` / `refs` via VSS) and native Windows (`ntfs`, `refs` data volumes)
+- **Plan 9 / 9front (`plan9`):** `gefs`
 
 See [ROADMAP.md](ROADMAP.md) for more details.
 
