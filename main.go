@@ -1,4 +1,4 @@
-//go:build openbsd || linux || freebsd || netbsd || dragonfly || illumos
+//go:build openbsd || linux || freebsd || netbsd || dragonfly || illumos || plan9
 
 package main
 
@@ -15,25 +15,13 @@ import (
 	"strings"
 	"sync"
 	"time"
-
-	"golang.org/x/sys/unix"
 )
 
 var cliSpinnerFrames = [4]byte{'|', '/', '-', '\\'}
 
-func isTerminal(f *os.File) bool {
-	if f == nil {
-		return false
-	}
-	_, err := getTermios(int(f.Fd()))
-	return err == nil
-}
-
 func cliTermCols(f *os.File) int {
-	if f != nil {
-		if ws, err := unix.IoctlGetWinsize(int(f.Fd()), unix.TIOCGWINSZ); err == nil && ws.Col > 0 {
-			return int(ws.Col)
-		}
+	if c := queryFDCols(f); c > 0 {
+		return c
 	}
 	if envCols := strings.TrimSpace(os.Getenv("COLUMNS")); envCols != "" {
 		if n, err := strconv.Atoi(envCols); err == nil && n > 0 {
@@ -188,6 +176,7 @@ func cliParseStreamingPhase(phase string) (medTag, shortTag, levelTag string, ok
 	driver = strings.TrimPrefix(driver, "netbsd-")
 	driver = strings.TrimPrefix(driver, "dragonfly-")
 	driver = strings.TrimPrefix(driver, "illumos-")
+	driver = strings.TrimPrefix(driver, "plan9-")
 
 	levelTag = lvl
 	if targets != "" {
@@ -376,16 +365,16 @@ func printUsage(w io.Writer, prog string) {
 	fmt.Fprintf(w, "       %*s [-m mount [-d 0..9 | -r archive [-t Standard|Bulk] [-o dest]]]\n", len(prog), "")
 	fmt.Fprintf(w, "       %*s [-q ALL|STANDARD|DEEP_ARCHIVE|LOCAL|SSH|FTPS|FTP|MULTIPART] [-D archive_or_object]\n\n", len(prog), "")
 	fmt.Fprintf(w, "modes:\n")
-	fmt.Fprintf(w, "  (no action)    launch interactive console UI when attached to a TTY\n")
+	fmt.Fprintf(w, "  (no action)    launch interactive console UI when attached to an ANSI TTY\n")
 	fmt.Fprintf(w, "  -u, --ui       launch interactive console UI\n")
 	fmt.Fprintf(w, "  -d level       dump filesystem at -m (level 0..9) simultaneously to configured targets (max %d)\n", MaxTargets)
-	fmt.Fprintf(w, "                 (OpenBSD: ffs | FreeBSD: ufs,zfs | NetBSD: ffs,zfs | DragonFly: hammer2,ufs | illumos: zfs | Linux: ext2-4,xfs,btrfs,zfs)\n")
+	fmt.Fprintf(w, "                 (OpenBSD: ffs | FreeBSD: ufs,zfs | NetBSD: ffs,zfs | DragonFly: hammer2,ufs | illumos: zfs | Linux: ext2-4,xfs,btrfs,zfs | Plan 9: gefs)\n")
 	fmt.Fprintf(w, "  -r archive     restore archive into -m (prefers fastest READY target unless -g 1|2 is set)\n")
 	fmt.Fprintf(w, "  -J             poll and execute pending/thawing restore jobs (+ daily orphan sweep)\n")
 	fmt.Fprintf(w, "  -P             abort/remove stale incomplete uploads & temp files (>1h old; -c ALL for all clients)\n")
 	fmt.Fprintf(w, "  -q class       query objects (or MULTIPART incomplete uploads) across configured target(s)\n")
 	fmt.Fprintf(w, "  -D target      delete snapshot base name (all 4 objects) or single object from target(s)\n")
-	fmt.Fprintf(w, "  -S             verify SSL ChaCha20+PBKDF2+HMAC-SHA256, host dump tools, & target access\n")
+	fmt.Fprintf(w, "  -S             verify ChaCha20+PBKDF2+HMAC-SHA256, host dump tools, & target access\n")
 	fmt.Fprintf(w, "  -V, --version  print kerr version and target platform, then exit\n\n")
 	fmt.Fprintf(w, "options:\n")
 	fmt.Fprintf(w, "  -f path        configuration file (default %s)\n", DefaultConfigFile)
@@ -394,7 +383,7 @@ func printUsage(w io.Writer, prog string) {
 	fmt.Fprintf(w, "  -c client      client identifier (default short hostname; ALL with -q MULTIPART or -P)\n")
 	fmt.Fprintf(w, "  -k path        0400 master keyfile path\n")
 	fmt.Fprintf(w, "  -O path        override openssl/libressl binary path\n")
-	fmt.Fprintf(w, "  -m mount       mounted filesystem path (e.g. /, /var, /home)\n")
+	fmt.Fprintf(w, "  -m mount       mounted filesystem path (e.g. /, /var, /home, /n/gefsdata)\n")
 	fmt.Fprintf(w, "  -t tier        Glacier retrieval tier: Standard (3-5h) | Bulk (5-12h)\n")
 	fmt.Fprintf(w, "  -o dest        restore to alternate filename/directory instead of overwriting\n")
 }
@@ -759,14 +748,15 @@ func main() {
 
 	eng := NewEngine(cfg, opts.ConfigPath)
 
-	ctx, stopSignals := signal.NotifyContext(context.Background(), unix.SIGINT, unix.SIGTERM)
+	ctx, stopSignals := signal.NotifyContext(context.Background(), shutdownSignals()...)
 	defer stopSignals()
 
 	ttyOut := isTerminal(os.Stderr)
+	ansiOut := isANSITerminal(os.Stderr)
 
-	// Default to TUI when invoked interactively with no CLI action flags (or explicitly via -u/--ui).
+	// Default to TUI when invoked interactively on an ANSI terminal with no CLI action flags (or explicitly via -u/--ui).
 	if opts.ForceTUI || actionCount == 0 {
-		if !opts.ForceTUI && !isTerminal(os.Stdin) {
+		if !opts.ForceTUI && !isANSITerminal(os.Stdin) {
 			printUsage(os.Stderr, prog)
 			os.Exit(1)
 		}
@@ -799,7 +789,7 @@ func main() {
 			progMu sync.Mutex
 			tick   int
 		)
-		if ttyOut {
+		if ansiOut {
 			onProg = func(p DumpProgress) {
 				progMu.Lock()
 				line := cliFormatDumpProgress(p, tick, cliTermCols(os.Stderr))
@@ -809,7 +799,7 @@ func main() {
 			}
 		}
 		meta, changed, err := eng.RunDump(ctx, opts.Mount, opts.DumpLevel, onProg)
-		if ttyOut {
+		if ansiOut {
 			cliClearStatusLine(os.Stderr)
 		}
 		if err != nil {
@@ -848,8 +838,8 @@ func main() {
 			progMu.Lock()
 			defer progMu.Unlock()
 			if j.Status == JobThawing {
-				if lastState != JobThawing || !ttyOut {
-					if ttyOut {
+				if lastState != JobThawing || !ansiOut {
+					if ansiOut {
 						cliClearStatusLine(os.Stderr)
 					}
 					fmt.Fprintf(os.Stderr, "%s: [%s] %s — polling every 15m...\n",
@@ -859,14 +849,14 @@ func main() {
 				return
 			}
 			lastState = j.Status
-			if ttyOut {
+			if ansiOut {
 				line := cliFormatRestoreProgress(j, tick, cliTermCols(os.Stderr))
 				tick++
 				cliWriteStatusLine(os.Stderr, line)
 			}
 		}
 		err := eng.RunCLIRestore(ctx, opts.TargetSlot, opts.RestoreObj, opts.Mount, opts.Tier, opts.RestoreDst, onProg)
-		if ttyOut {
+		if ansiOut {
 			cliClearStatusLine(os.Stderr)
 		}
 		if err != nil {

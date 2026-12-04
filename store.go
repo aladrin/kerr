@@ -1,4 +1,4 @@
-//go:build openbsd || linux || freebsd || netbsd || dragonfly || illumos
+//go:build openbsd || linux || freebsd || netbsd || dragonfly || illumos || plan9
 
 package main
 
@@ -19,8 +19,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
-
-	"golang.org/x/sys/unix"
 )
 
 const (
@@ -91,7 +89,7 @@ func (s SnapshotRecord) HasAuthenticatedCatalog() bool {
 	return s.HasList && s.HasListHMAC
 }
 
-// TargetStore defines the unified storage backend contract implemented by S3, Local/NFS/CIFS, SSH, and FTPS/FTP.
+// TargetStore defines the unified storage backend contract implemented by S3, Local/NFS/CIFS/GEFS, SSH, and FTPS/FTP.
 type TargetStore interface {
 	Slot() int
 	Driver() string
@@ -451,10 +449,10 @@ func PutMetadataFanOut(ctx context.Context, stores []TargetStore, key string, da
 }
 
 // ============================================================================
-// LOCAL / OS-MOUNTED NFS & CIFS TARGET STORE
+// LOCAL / OS-MOUNTED NFS, CIFS & GEFS TARGET STORE
 // ============================================================================
 
-// LocalStore stores snapshots in a local directory or kernel-mounted NFS/CIFS share.
+// LocalStore stores snapshots in a local directory or kernel-mounted NFS/CIFS/GEFS share.
 type LocalStore struct {
 	slot         int
 	basePath     string
@@ -542,7 +540,7 @@ func (l *LocalStore) resolveObjectPath(key string) (string, error) {
 
 func renameOverwriting(tmpPath, finalPath string) error {
 	if err := os.Rename(tmpPath, finalPath); err != nil {
-		// Retry once after unlinking destination for older SMB/CIFS mounts that disallow overwrite-on-rename.
+		// Retry once after unlinking destination for Plan 9 wstat and SMB/CIFS mounts that disallow overwrite-on-rename.
 		_ = os.Remove(finalPath)
 		if err2 := os.Rename(tmpPath, finalPath); err2 != nil {
 			return err
@@ -915,10 +913,10 @@ func (l *LocalStore) PruneIncompleteUploads(ctx context.Context, client string, 
 }
 
 // ============================================================================
-// SSH TARGET STORE (Base /usr/bin/ssh BatchMode=yes)
+// SSH TARGET STORE (POSIX OpenSSH BatchMode=yes / Plan 9 native /bin/ssh)
 // ============================================================================
 
-// SSHStore streams backups and restores over OpenSSH with length-verified atomic remote renames.
+// SSHStore streams backups and restores over SSH with length-verified atomic remote renames.
 type SSHStore struct {
 	slot     int
 	sshBin   string
@@ -932,15 +930,7 @@ type SSHStore struct {
 var _ TargetStore = (*SSHStore)(nil)
 
 func resolveSSHBinary() (string, error) {
-	for _, cand := range []string{"/usr/bin/ssh", "/usr/local/bin/ssh", "/bin/ssh"} {
-		if st, err := os.Stat(cand); err == nil && !st.IsDir() && (st.Mode()&0111) != 0 {
-			return cand, nil
-		}
-	}
-	if p, err := exec.LookPath("ssh"); err == nil {
-		return p, nil
-	}
-	return "", errors.New("ssh binary not found in system paths")
+	return resolvePlatformSSHBinary()
 }
 
 func validateSafeSSHToken(label, val string) error {
@@ -1021,23 +1011,8 @@ func (s *SSHStore) DisplayURI(client string) string {
 const sshRemotePathInit = `PATH="${PATH:+$PATH:}/usr/bin:/bin:/sbin:/usr/sbin:/usr/gnu/bin:/opt/ooce/bin:/opt/local/bin:/usr/pkg/bin:/usr/local/bin"; export PATH; `
 
 func (s *SSHStore) buildCmd(ctx context.Context, posixScript string) *exec.Cmd {
-	args := []string{
-		"-o", "BatchMode=yes",
-		"-o", "ConnectTimeout=15",
-		"-o", "ServerAliveInterval=15",
-		"-o", "ServerAliveCountMax=3",
-	}
-	if s.port > 0 && s.port != 22 {
-		args = append(args, "-p", strconv.Itoa(s.port))
-	}
-	if s.sshKey != "" {
-		args = append(args, "-i", s.sshKey)
-	}
 	remoteCmd := "/bin/sh -c " + shellSingleQuote(sshRemotePathInit+posixScript)
-	args = append(args, "--", s.targetDestination(), remoteCmd)
-	cmd := exec.CommandContext(ctx, s.sshBin, args...)
-	cmd.SysProcAttr = &unix.SysProcAttr{Setsid: true}
-	return cmd
+	return buildPlatformSSHCmd(ctx, s.sshBin, s.host, s.port, s.user, s.sshKey, remoteCmd)
 }
 
 func (s *SSHStore) runScript(ctx context.Context, script string) ([]byte, error) {

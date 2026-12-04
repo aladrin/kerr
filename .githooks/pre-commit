@@ -4,13 +4,22 @@ set -eu
 REPO_ROOT="$(git rev-parse --show-toplevel)"
 cd "$REPO_ROOT"
 
+STAGED="$(git diff --cached --no-renames --name-only)"
+
 # Skip empty commits with no staged changes.
-if git diff --cached --quiet; then
+if [ -z "$STAGED" ]; then
 	exit 0
 fi
 
 # Respect explicit manual edits or additions to VERSION.
-if git diff --cached --name-only | grep -qx 'VERSION'; then
+if printf '%s\n' "$STAGED" | grep -qx 'VERSION'; then
+	exit 0
+fi
+
+# Only bump VERSION when Go source or module files are staged.
+if ! printf '%s\n' "$STAGED" | grep -q '\.go$' &&
+   ! printf '%s\n' "$STAGED" | grep -qx 'go\.mod' &&
+   ! printf '%s\n' "$STAGED" | grep -qx 'go\.sum'; then
 	exit 0
 fi
 

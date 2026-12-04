@@ -1,0 +1,710 @@
+//go:build openbsd || linux || freebsd || netbsd || dragonfly || illumos
+
+package main
+
+import (
+	"archive/tar"
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"os/signal"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+
+	"golang.org/x/sys/unix"
+)
+
+const (
+	DefaultConfigDir  = "/etc/kerr.d"
+	DefaultConfigFile = "/etc/kerr.d/config.json"
+	DefaultDBDir      = "/var/db/kerr"
+	DefaultLockFile   = "/var/run/kerr.lock"
+	DefaultLogFile    = "/var/log/kerr"
+)
+
+// FileLock wraps an exclusive non-blocking flock(2) handle.
+type FileLock struct {
+	file *os.File
+	path string
+}
+
+// AcquireLock acquires a non-blocking exclusive kernel flock(2) on lockPath.
+func AcquireLock(lockPath string) (*FileLock, error) {
+	if strings.TrimSpace(lockPath) == "" {
+		lockPath = DefaultLockFile
+	}
+	if err := os.MkdirAll(filepath.Dir(lockPath), 0755); err != nil {
+		return nil, fmt.Errorf("mkdir lock dir: %w", err)
+	}
+	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		return nil, fmt.Errorf("open lockfile %s: %w", lockPath, err)
+	}
+	if err := unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
+		buf := make([]byte, 64)
+		n, _ := f.Read(buf)
+		_ = f.Close()
+		holder := strings.TrimSpace(string(buf[:n]))
+		if errors.Is(err, unix.EWOULDBLOCK) || errors.Is(err, unix.EAGAIN) {
+			if holder != "" {
+				return nil, fmt.Errorf("kerr: already running (pid %s)", holder)
+			}
+			return nil, errors.New("kerr: already running")
+		}
+		return nil, fmt.Errorf("flock %s: %w", lockPath, err)
+	}
+	_ = f.Truncate(0)
+	_, _ = f.Seek(0, 0)
+	_, _ = fmt.Fprintf(f, "%d\n", os.Getpid())
+	_ = f.Sync()
+	return &FileLock{file: f, path: lockPath}, nil
+}
+
+// Release unlocks and closes the underlying lockfile descriptor.
+func (l *FileLock) Release() error {
+	if l == nil || l.file == nil {
+		return nil
+	}
+	_ = unix.Flock(int(l.file.Fd()), unix.LOCK_UN)
+	err := l.file.Close()
+	l.file = nil
+	return err
+}
+
+// ScanMountChanges walks mnt.MountPoint without crossing filesystem/subvolume/dataset boundaries (-xdev),
+// checking both mtime and ctime against since to match dump(8)/xfsdump(8) incremental semantics.
+func ScanMountChanges(mnt *MountInfo, since time.Time, fullDump bool) (bool, int64, error) {
+	var rootStat unix.Stat_t
+	if err := unix.Lstat(mnt.MountPoint, &rootStat); err != nil {
+		return false, 0, fmt.Errorf("lstat %s: %w", mnt.MountPoint, err)
+	}
+	devID := uint64(rootStat.Dev)
+	changed := fullDump
+	var totalBytes int64
+
+	var walkDir func(dir string) error
+	walkDir = func(dir string) error {
+		f, err := os.Open(dir)
+		if err != nil {
+			if os.IsPermission(err) || os.IsNotExist(err) {
+				return nil
+			}
+			return err
+		}
+		names, readErr := f.Readdirnames(-1)
+		_ = f.Close()
+		if readErr != nil {
+			return nil
+		}
+
+		for _, name := range names {
+			if name == ".zfs" ||
+				name == ".kerr_snaps" ||
+				(name == ".snap" && dir == mnt.MountPoint && (mnt.FSType == "ufs" || mnt.FSType == "ffs")) ||
+				strings.HasPrefix(name, ".kerr_stage_") ||
+				strings.HasPrefix(name, ".kerr_btrfs_snap_") ||
+				strings.HasPrefix(name, "xfsrestorehousekeeping") {
+				continue
+			}
+			fullPath := filepath.Join(dir, name)
+			var st unix.Stat_t
+			if err := unix.Lstat(fullPath, &st); err != nil {
+				continue
+			}
+			if uint64(st.Dev) != devID {
+				continue
+			}
+			ftype := uint32(st.Mode) & unix.S_IFMT
+			if ftype == unix.S_IFSOCK {
+				continue
+			}
+
+			_, mtime, ctime := statTimes(&st)
+			entryChanged := fullDump || inodeModifiedSince(mtime, ctime, since)
+			if entryChanged {
+				changed = true
+				if ftype == unix.S_IFREG {
+					totalBytes += int64(st.Size)
+				}
+			}
+			if ftype == unix.S_IFDIR {
+				if err := walkDir(fullPath); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}
+
+	if err := walkDir(mnt.MountPoint); err != nil {
+		return false, 0, err
+	}
+	return changed, totalBytes, nil
+}
+
+func readRestrictedKeyFile(path string) ([]byte, error) {
+	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_NOFOLLOW, 0)
+	if err != nil {
+		if errors.Is(err, unix.ENOENT) {
+			return nil, os.ErrNotExist
+		}
+		if isSymlinkOpenErr(err) {
+			return nil, fmt.Errorf("refusing symlink keyfile %s", path)
+		}
+		return nil, fmt.Errorf("open keyfile %s: %w", path, err)
+	}
+	f := os.NewFile(uintptr(fd), path)
+	defer f.Close()
+
+	var st unix.Stat_t
+	if err := unix.Fstat(fd, &st); err != nil {
+		return nil, fmt.Errorf("fstat keyfile %s: %w", path, err)
+	}
+	mode := uint32(st.Mode)
+	if (mode & unix.S_IFMT) != unix.S_IFREG {
+		return nil, fmt.Errorf("keyfile %s is not a regular file", path)
+	}
+	if (mode & 0077) != 0 {
+		return nil, fmt.Errorf("keyfile %s has insecure permissions %#o (require chmod 0400)", path, mode&0777)
+	}
+	raw, err := io.ReadAll(io.LimitReader(f, 256))
+	if err != nil {
+		return nil, fmt.Errorf("read keyfile %s: %w", path, err)
+	}
+	return raw, nil
+}
+
+func createRestrictedKeyFile(path string, hexBuf []byte) (bool, error) {
+	fd, openErr := unix.Open(path, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW, 0400)
+	if openErr != nil {
+		if errors.Is(openErr, unix.EEXIST) {
+			return false, nil
+		}
+		if isSymlinkOpenErr(openErr) {
+			return false, fmt.Errorf("refusing symlink keyfile %s", path)
+		}
+		return false, fmt.Errorf("atomic create keyfile %s: %w", path, openErr)
+	}
+
+	f := os.NewFile(uintptr(fd), path)
+	writeOK := false
+	defer func() {
+		if !writeOK {
+			_ = f.Close()
+			_ = os.Remove(path)
+		}
+	}()
+
+	if _, err := f.Write(hexBuf); err != nil {
+		return false, fmt.Errorf("write keyfile %s: %w", path, err)
+	}
+	if err := unix.Fsync(fd); err != nil {
+		return false, fmt.Errorf("fsync keyfile %s: %w", path, err)
+	}
+	if err := f.Close(); err != nil {
+		return false, fmt.Errorf("close keyfile %s: %w", path, err)
+	}
+	writeOK = true
+	return true, nil
+}
+
+func startSSLSubprocess(
+	ctx context.Context,
+	rt *SSLRuntime,
+	modeFlag string,
+	encSecret []byte,
+	stdin io.Reader,
+) (*exec.Cmd, io.ReadCloser, *bytes.Buffer, error) {
+	passR, passW, err := os.Pipe()
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("create fd:3 pipe: %w", err)
+	}
+
+	cmd := exec.CommandContext(
+		ctx,
+		rt.Binary,
+		"enc",
+		rt.CipherFlag,
+		"-pbkdf2",
+		"-iter", PBKDF2Iterations,
+		"-salt",
+		modeFlag,
+		"-pass", "fd:3",
+	)
+	if rt.LDLibraryPath != "" {
+		cmd.Env = applyLDLibraryPath(os.Environ(), rt.LDLibraryPath)
+	}
+	cmd.SysProcAttr = &unix.SysProcAttr{Setsid: true}
+	cmd.Stdin = stdin
+	cmd.ExtraFiles = []*os.File{passR}
+
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		_ = passR.Close()
+		_ = passW.Close()
+		return nil, nil, nil, fmt.Errorf("attach %s stdout: %w", rt.Provider, err)
+	}
+
+	if err := cmd.Start(); err != nil {
+		_ = passR.Close()
+		_ = passW.Close()
+		_ = stdout.Close()
+		return nil, nil, nil, fmt.Errorf("start %s (%s): %w", rt.Provider, modeFlag, err)
+	}
+	_ = passR.Close()
+
+	passLine := make([]byte, len(encSecret)+1)
+	copy(passLine, encSecret)
+	passLine[len(encSecret)] = '\n'
+	_, writeErr := passW.Write(passLine)
+	clear(passLine)
+	closeErr := passW.Close()
+	if writeErr != nil || closeErr != nil {
+		_ = stdout.Close()
+		if cmd.Process != nil {
+			_ = cmd.Process.Kill()
+		}
+		_ = cmd.Wait()
+		return nil, nil, nil, fmt.Errorf("write secret to fd:3: %v / %v", writeErr, closeErr)
+	}
+
+	return cmd, stdout, &stderr, nil
+}
+
+func resolvePlatformSSHBinary() (string, error) {
+	for _, cand := range []string{"/usr/bin/ssh", "/usr/local/bin/ssh", "/bin/ssh"} {
+		if st, err := os.Stat(cand); err == nil && !st.IsDir() && (st.Mode()&0111) != 0 {
+			return cand, nil
+		}
+	}
+	if p, err := exec.LookPath("ssh"); err == nil {
+		return p, nil
+	}
+	return "", errors.New("ssh binary not found in system paths")
+}
+
+func buildPlatformSSHCmd(ctx context.Context, sshBin, host string, port int, user, sshKey, remoteCmd string) *exec.Cmd {
+	args := []string{
+		"-o", "BatchMode=yes",
+		"-o", "ConnectTimeout=15",
+		"-o", "ServerAliveInterval=15",
+		"-o", "ServerAliveCountMax=3",
+	}
+	if port > 0 && port != 22 {
+		args = append(args, "-p", strconv.Itoa(port))
+	}
+	if sshKey != "" {
+		args = append(args, "-i", sshKey)
+	}
+	dest := host
+	if user != "" {
+		dest = user + "@" + host
+	}
+	args = append(args, "--", dest, remoteCmd)
+	cmd := exec.CommandContext(ctx, sshBin, args...)
+	cmd.SysProcAttr = &unix.SysProcAttr{Setsid: true}
+	return cmd
+}
+
+func parseStatToCatalogEntry(mntPath, relPath, fallbackType string, fallbackIno uint64) CatalogEntry {
+	fullPath := filepath.Join(mntPath, relPath)
+	var st unix.Stat_t
+	if err := unix.Lstat(fullPath, &st); err != nil {
+		t := "-"
+		mode := uint32(0600)
+		if fallbackType == "dir" {
+			t = "d"
+			mode = 0700
+		}
+		return CatalogEntry{
+			Inode: fallbackIno,
+			Type:  t,
+			Mode:  mode,
+			Path:  relPath,
+		}
+	}
+
+	rawMode := uint32(st.Mode)
+	var fType string
+	switch rawMode & unix.S_IFMT {
+	case unix.S_IFDIR:
+		fType = "d"
+	case unix.S_IFLNK:
+		fType = "l"
+	case unix.S_IFCHR:
+		fType = "c"
+	case unix.S_IFBLK:
+		fType = "b"
+	case unix.S_IFIFO:
+		fType = "p"
+	case unix.S_IFSOCK:
+		fType = "s"
+	default:
+		fType = "-"
+	}
+
+	var linkTarget string
+	if fType == "l" {
+		if target, err := os.Readlink(fullPath); err == nil {
+			linkTarget = target
+		}
+	}
+
+	_, mtime, _ := statTimes(&st)
+	return CatalogEntry{
+		Inode:      uint64(st.Ino),
+		Type:       fType,
+		Mode:       rawMode & 07777,
+		UID:        uint32(st.Uid),
+		GID:        uint32(st.Gid),
+		Size:       int64(st.Size),
+		Mtime:      mtime.Unix(),
+		LinkTarget: linkTarget,
+		Path:       relPath,
+	}
+}
+
+func applyStatMetadata(dst string, st *unix.Stat_t) {
+	if st == nil {
+		return
+	}
+	rawMode := uint32(st.Mode)
+	_ = os.Lchown(dst, int(st.Uid), int(st.Gid))
+	if (rawMode & unix.S_IFMT) != unix.S_IFLNK {
+		_ = os.Chmod(dst, os.FileMode(rawMode&07777))
+	}
+	atim, mtim, _ := statTimespecs(st)
+	ts := []unix.Timespec{atim, mtim}
+	_ = unix.UtimesNanoAt(unix.AT_FDCWD, dst, ts, unix.AT_SYMLINK_NOFOLLOW)
+}
+
+func copySingleFileCrossFS(src, dst string, st *unix.Stat_t) error {
+	if err := os.MkdirAll(filepath.Dir(dst), 0755); err != nil {
+		return err
+	}
+	rawMode := uint32(st.Mode)
+	switch rawMode & unix.S_IFMT {
+	case unix.S_IFLNK:
+		target, err := os.Readlink(src)
+		if err != nil {
+			return err
+		}
+		_ = os.Remove(dst)
+		if err := os.Symlink(target, dst); err != nil {
+			return err
+		}
+		applyStatMetadata(dst, st)
+		return nil
+
+	case unix.S_IFIFO:
+		_ = os.Remove(dst)
+		if err := unix.Mkfifo(dst, rawMode&07777); err != nil {
+			return err
+		}
+		applyStatMetadata(dst, st)
+		return nil
+
+	case unix.S_IFCHR, unix.S_IFBLK:
+		_ = os.Remove(dst)
+		if err := mknodSpecial(dst, rawMode, uint64(st.Rdev)); err != nil {
+			return err
+		}
+		applyStatMetadata(dst, st)
+		return nil
+
+	case unix.S_IFREG:
+		in, err := os.Open(src)
+		if err != nil {
+			return err
+		}
+		defer in.Close()
+
+		tmpDst := fmt.Sprintf("%s.kerr_tmp_%d", dst, os.Getpid())
+		out, err := os.OpenFile(tmpDst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, os.FileMode(rawMode&0777))
+		if err != nil {
+			return err
+		}
+		if _, err := io.Copy(out, in); err != nil {
+			_ = out.Close()
+			_ = os.Remove(tmpDst)
+			return err
+		}
+		if err := out.Sync(); err != nil {
+			_ = out.Close()
+			_ = os.Remove(tmpDst)
+			return err
+		}
+		if err := out.Close(); err != nil {
+			_ = os.Remove(tmpDst)
+			return err
+		}
+		applyStatMetadata(tmpDst, st)
+		if err := os.Rename(tmpDst, dst); err != nil {
+			_ = os.Remove(tmpDst)
+			return err
+		}
+		return nil
+
+	default:
+		return nil
+	}
+}
+
+// commitNode merges/moves a verified staged entry (file, symlink, or directory tree) onto dst,
+// preserving untouched sibling files inside existing target directories during incremental restores.
+func commitNode(src, dst string, count *int) error {
+	var st unix.Stat_t
+	if err := unix.Lstat(src, &st); err != nil {
+		if errors.Is(err, unix.ENOENT) {
+			return nil
+		}
+		return fmt.Errorf("lstat staged path %s: %w", src, err)
+	}
+
+	rawMode := uint32(st.Mode)
+	if (rawMode & unix.S_IFMT) != unix.S_IFDIR {
+		if err := os.MkdirAll(filepath.Dir(dst), 0755); err != nil {
+			return err
+		}
+		savedFlags := prepareOverwriteFlags(src, dst, &st)
+		if dstInfo, err := os.Lstat(dst); err == nil && dstInfo.IsDir() {
+			if rmErr := os.Remove(dst); rmErr != nil {
+				return fmt.Errorf("cannot overwrite non-empty directory %s with non-directory: %w", dst, rmErr)
+			}
+		}
+		if err := os.Rename(src, dst); err != nil {
+			if errors.Is(err, unix.EXDEV) {
+				if cErr := copySingleFileCrossFS(src, dst, &st); cErr != nil {
+					return cErr
+				}
+				_ = os.Remove(src)
+			} else {
+				return fmt.Errorf("commit %s -> %s: %w", src, dst, err)
+			}
+		}
+		restoreCommittedFlags(dst, &st, savedFlags)
+		if count != nil {
+			*count++
+		}
+		return nil
+	}
+
+	savedFlags := prepareOverwriteFlags(src, dst, &st)
+	if dstInfo, err := os.Lstat(dst); err == nil && !dstInfo.IsDir() {
+		if rmErr := os.Remove(dst); rmErr != nil {
+			return fmt.Errorf("replace file %s with directory: %w", dst, rmErr)
+		}
+	}
+	if err := os.MkdirAll(dst, os.FileMode(rawMode&0777)); err != nil {
+		return fmt.Errorf("mkdir %s: %w", dst, err)
+	}
+
+	entries, err := os.ReadDir(src)
+	if err != nil {
+		return fmt.Errorf("readdir staged %s: %w", src, err)
+	}
+	for _, de := range entries {
+		name := de.Name()
+		if name == "restoresymtable" ||
+			name == ".zfs" ||
+			name == ".snap" ||
+			name == ".kerr_snaps" ||
+			strings.HasPrefix(name, "xfsrestorehousekeeping") ||
+			strings.HasPrefix(name, ".kerr_btrfs_snap_") {
+			continue
+		}
+		if err := commitNode(filepath.Join(src, name), filepath.Join(dst, name), count); err != nil {
+			return err
+		}
+	}
+	applyStatMetadata(dst, &st)
+	restoreCommittedFlags(dst, &st, savedFlags)
+	return nil
+}
+
+func isBrokenPipeErr(err error) bool {
+	return errors.Is(err, io.ErrClosedPipe) || errors.Is(err, unix.EPIPE)
+}
+
+func inspectPAXRootDev(snapDir string) (uint64, error) {
+	var rootStat unix.Stat_t
+	snapRootDot := strings.TrimRight(snapDir, "/") + "/."
+	if err := unix.Stat(snapRootDot, &rootStat); err != nil {
+		return 0, fmt.Errorf("stat snapshot root %s: %w", snapDir, err)
+	}
+	return uint64(rootStat.Dev), nil
+}
+
+func inspectPAXNode(fullPath string, rootDev uint64) (paxNodeMeta, bool, bool, error) {
+	var st unix.Stat_t
+	if err := unix.Lstat(fullPath, &st); err != nil {
+		return paxNodeMeta{}, false, true, err
+	}
+	if uint64(st.Dev) != rootDev {
+		return paxNodeMeta{}, false, true, nil
+	}
+
+	rawMode := uint32(st.Mode)
+	var fType string
+	switch rawMode & unix.S_IFMT {
+	case unix.S_IFDIR:
+		fType = "d"
+	case unix.S_IFREG:
+		fType = "-"
+	case unix.S_IFLNK:
+		fType = "l"
+	case unix.S_IFIFO:
+		fType = "p"
+	default:
+		return paxNodeMeta{}, true, true, nil
+	}
+
+	var linkTarget string
+	if fType == "l" {
+		if t, err := os.Readlink(fullPath); err == nil {
+			linkTarget = t
+		}
+	}
+
+	atime, mtime, ctime := statTimes(&st)
+	return paxNodeMeta{
+		Inode:      uint64(st.Ino),
+		Type:       fType,
+		PermMode:   rawMode & 07777,
+		UID:        uint32(st.Uid),
+		GID:        uint32(st.Gid),
+		Size:       int64(st.Size),
+		Atime:      atime,
+		Mtime:      mtime,
+		Ctime:      ctime,
+		LinkTarget: linkTarget,
+		DevID:      uint64(st.Dev),
+	}, true, false, nil
+}
+
+func applyExtractedPAXMeta(targetPath string, hdr *tar.Header) error {
+	if hdr == nil {
+		return nil
+	}
+	_ = os.Lchown(targetPath, hdr.Uid, hdr.Gid)
+	if hdr.Typeflag != tar.TypeSymlink {
+		mode := os.FileMode(hdr.Mode & 0777)
+		if hdr.Mode&04000 != 0 {
+			mode |= os.ModeSetuid
+		}
+		if hdr.Mode&02000 != 0 {
+			mode |= os.ModeSetgid
+		}
+		if hdr.Mode&01000 != 0 {
+			mode |= os.ModeSticky
+		}
+		_ = os.Chmod(targetPath, mode)
+	}
+	atime := hdr.AccessTime
+	if atime.IsZero() {
+		atime = hdr.ModTime
+	}
+	if !hdr.ModTime.IsZero() {
+		ts := []unix.Timespec{
+			{Sec: atime.Unix(), Nsec: int64(atime.Nanosecond())},
+			{Sec: hdr.ModTime.Unix(), Nsec: int64(hdr.ModTime.Nanosecond())},
+		}
+		_ = unix.UtimesNanoAt(unix.AT_FDCWD, targetPath, ts, unix.AT_SYMLINK_NOFOLLOW)
+	}
+	return nil
+}
+
+func isTerminal(f *os.File) bool {
+	if f == nil {
+		return false
+	}
+	_, err := getTermios(int(f.Fd()))
+	return err == nil
+}
+
+func isANSITerminal(f *os.File) bool {
+	return isTerminal(f)
+}
+
+func queryFDCols(f *os.File) int {
+	if f != nil {
+		if ws, err := unix.IoctlGetWinsize(int(f.Fd()), unix.TIOCGWINSZ); err == nil && ws.Col > 0 {
+			return int(ws.Col)
+		}
+	}
+	return 0
+}
+
+func shutdownSignals() []os.Signal {
+	return []os.Signal{unix.SIGINT, unix.SIGTERM}
+}
+
+type rawTTYSession struct {
+	File    *os.File
+	FD      int
+	Restore func()
+}
+
+func openRawTTYSession() (*rawTTYSession, error) {
+	tty, err := os.OpenFile("/dev/tty", os.O_RDWR, 0)
+	if err != nil {
+		return nil, fmt.Errorf("open /dev/tty: %w", err)
+	}
+	fd := int(tty.Fd())
+	orig, err := getTermios(fd)
+	if err != nil {
+		_ = tty.Close()
+		return nil, fmt.Errorf("termios get: %w", err)
+	}
+	raw := *orig
+	raw.Iflag &^= unix.BRKINT | unix.ICRNL | unix.INPCK | unix.ISTRIP | unix.IXON
+	raw.Lflag &^= unix.ECHO | unix.ICANON | unix.IEXTEN | unix.ISIG
+	raw.Cflag |= unix.CS8
+	raw.Cc[unix.VMIN] = 1
+	raw.Cc[unix.VTIME] = 0
+	if err := setTermios(fd, &raw); err != nil {
+		_ = tty.Close()
+		return nil, fmt.Errorf("termios set: %w", err)
+	}
+	return &rawTTYSession{
+		File: tty,
+		FD:   fd,
+		Restore: func() {
+			_ = setTermios(fd, orig)
+			_, _ = tty.WriteString(ansiAltExit)
+			_ = tty.Close()
+		},
+	}, nil
+}
+
+func queryWinsize(fd int) (int, int) {
+	ws, err := unix.IoctlGetWinsize(fd, unix.TIOCGWINSZ)
+	if err != nil || ws.Col == 0 || ws.Row == 0 {
+		return 100, 32
+	}
+	c, r := int(ws.Col), int(ws.Row)
+	if c < 20 {
+		c = 20
+	}
+	if r < 10 {
+		r = 10
+	}
+	return c, r
+}
+
+func notifyTUISignals(sigCh chan<- os.Signal) {
+	signal.Notify(sigCh, unix.SIGWINCH, unix.SIGINT, unix.SIGTERM)
+}
+
+func isWinchSignal(sig os.Signal) bool {
+	return sig == unix.SIGWINCH
+}
