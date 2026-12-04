@@ -1,4 +1,4 @@
-//go:build openbsd || linux || freebsd || netbsd || dragonfly || illumos
+//go:build openbsd || linux || freebsd || netbsd || dragonfly || illumos || plan9
 
 package main
 
@@ -13,19 +13,9 @@ import (
 	"strconv"
 	"strings"
 	"time"
-
-	"golang.org/x/sys/unix"
 )
 
-const (
-	DefaultConfigDir  = "/etc/kerr.d"
-	DefaultConfigFile = "/etc/kerr.d/config.json"
-	DefaultDBDir      = "/var/db/kerr"
-	DefaultLockFile   = "/var/run/kerr.lock"
-	DefaultLogFile    = "/var/log/kerr"
-
-	ArchiveTimeLayout = "2006-01-02_15:04:05"
-)
+const ArchiveTimeLayout = "2006-01-02_15:04:05"
 
 // BoolPtr returns a pointer to b for tri-state JSON boolean fields.
 func BoolPtr(b bool) *bool {
@@ -34,7 +24,7 @@ func BoolPtr(b bool) *bool {
 }
 
 // TargetConfig defines a single backup/restore destination (maximum 2 active targets per process).
-// Supported types: "s3", "local" (including OS-mounted NFS/CIFS), "ssh", and "ftps" (or "ftp" with "tls": false).
+// Supported types: "s3", "local" (including OS-mounted NFS/CIFS/GEFS), "ssh", and "ftps" (or "ftp" with "tls": false).
 type TargetConfig struct {
 	Type               string `json:"type"`                           // s3 | local | ssh | ftps | ftp | none
 	Bucket             string `json:"bucket,omitempty"`               // s3
@@ -50,7 +40,7 @@ type TargetConfig struct {
 	Port               int    `json:"port,omitempty"`                 // ssh (default 22) / ftps (default 21)
 	User               string `json:"user,omitempty"`                 // ssh / ftps
 	Password           string `json:"password,omitempty"`             // ftps / ftp
-	SSHKey             string `json:"ssh_key,omitempty"`              // ssh optional -i private key path
+	SSHKey             string `json:"ssh_key,omitempty"`              // ssh optional -i private key path (or Plan 9 -t thumbfile)
 	TLS                *bool  `json:"tls,omitempty"`                  // ftps/ftp: nil or true = Explicit FTPS; false = plain FTP
 	InsecureSkipVerify bool   `json:"insecure_skip_verify,omitempty"` // ftps: allow self-signed TLS certs
 }
@@ -515,7 +505,7 @@ func (c *Config) ActiveTargets() ([]TargetConfig, error) {
 		return nil, err
 	}
 	if len(enabled) == 0 {
-		return nil, errors.New("no backup targets configured (configure in /etc/kerr.d/config.json or TUI View 4)")
+		return nil, fmt.Errorf("no backup targets configured (configure in %s or TUI View 4)", DefaultConfigFile)
 	}
 	for i, tc := range enabled {
 		if vErr := tc.Validate(); vErr != nil {
@@ -696,7 +686,7 @@ func EnsureDirs(cfg *Config) error {
 	return nil
 }
 
-// LoadConfig loads /etc/kerr.d/config.json if present, enforcing the 2-target limit.
+// LoadConfig loads DefaultConfigFile if present, enforcing the 2-target limit.
 func LoadConfig(path string) (*Config, error) {
 	if strings.TrimSpace(path) == "" {
 		path = DefaultConfigFile
@@ -766,14 +756,14 @@ func SaveConfig(path string, cfg *Config) error {
 	if err := tmp.Close(); err != nil {
 		return fmt.Errorf("close temp config: %w", err)
 	}
-	if err := os.Rename(tmpName, path); err != nil {
+	if err := renameOverwriting(tmpName, path); err != nil {
 		return fmt.Errorf("rename temp config to %s: %w", path, err)
 	}
 	cleanup = false
 	return nil
 }
 
-// Logf appends a timestamped line to /var/log/kerr on a best-effort basis.
+// Logf appends a timestamped line to DefaultLogFile on a best-effort basis.
 func Logf(cfg *Config, format string, args ...any) {
 	logPath := DefaultLogFile
 	if cfg != nil {
@@ -789,64 +779,15 @@ func Logf(cfg *Config, format string, args ...any) {
 	_, _ = fmt.Fprintf(f, "%s kerr[%d]: %s\n", time.Now().Format(time.RFC3339), os.Getpid(), msg)
 }
 
-// FileLock wraps an exclusive non-blocking flock(2) handle.
-type FileLock struct {
-	file *os.File
-	path string
-}
-
-// AcquireLock acquires a non-blocking exclusive kernel flock(2) on lockPath.
-func AcquireLock(lockPath string) (*FileLock, error) {
-	if strings.TrimSpace(lockPath) == "" {
-		lockPath = DefaultLockFile
-	}
-	if err := os.MkdirAll(filepath.Dir(lockPath), 0755); err != nil {
-		return nil, fmt.Errorf("mkdir lock dir: %w", err)
-	}
-	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0600)
-	if err != nil {
-		return nil, fmt.Errorf("open lockfile %s: %w", lockPath, err)
-	}
-	if err := unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
-		buf := make([]byte, 64)
-		n, _ := f.Read(buf)
-		_ = f.Close()
-		holder := strings.TrimSpace(string(buf[:n]))
-		if errors.Is(err, unix.EWOULDBLOCK) || errors.Is(err, unix.EAGAIN) {
-			if holder != "" {
-				return nil, fmt.Errorf("kerr: already running (pid %s)", holder)
-			}
-			return nil, errors.New("kerr: already running")
-		}
-		return nil, fmt.Errorf("flock %s: %w", lockPath, err)
-	}
-	_ = f.Truncate(0)
-	_, _ = f.Seek(0, 0)
-	_, _ = fmt.Fprintf(f, "%d\n", os.Getpid())
-	_ = f.Sync()
-	return &FileLock{file: f, path: lockPath}, nil
-}
-
-// Release unlocks and closes the underlying lockfile descriptor.
-func (l *FileLock) Release() error {
-	if l == nil || l.file == nil {
-		return nil
-	}
-	_ = unix.Flock(int(l.file.Fd()), unix.LOCK_UN)
-	err := l.file.Close()
-	l.file = nil
-	return err
-}
-
-// MountInfo represents a mounted filesystem on OpenBSD, FreeBSD, NetBSD, DragonFly, illumos, or Linux.
+// MountInfo represents a mounted filesystem on OpenBSD, FreeBSD, NetBSD, DragonFly, illumos, Linux, or Plan 9.
 type MountInfo struct {
 	MountPoint      string
-	Device          string // e.g. /dev/sd0a, /dev/vtbd0p2, /dev/vbd0@DATA, /dev/mapper/vg0-root, or ZFS pool/dataset
-	CanonicalDevice string // symlink-resolved block device or dataset/PFS name
+	Device          string // e.g. /dev/sd0a, /dev/vtbd0p2, /dev/vbd0@DATA, /dev/mapper/vg0-root, ZFS dataset, or /srv/<gefs>
+	CanonicalDevice string // symlink-resolved block device, dataset/PFS name, or /srv/<gefs>[@branch]
 	RawDevice       string // BSD raw character device (e.g. /dev/rsd0a, /dev/rdk2)
 	DUID            string // OpenBSD disklabel DUID, FreeBSD/NetBSD/DragonFly fstab spec, or Linux filesystem UUID
-	FSType          string // ffs, ufs, hammer2, ext2, ext3, ext4, xfs, btrfs, zfs, etc.
-	SubvolRoot      string // Linux mountinfo root within filesystem (e.g. /, /@, /@home)
+	FSType          string // ffs, ufs, hammer2, ext2, ext3, ext4, xfs, btrfs, zfs, gefs, etc.
+	SubvolRoot      string // Linux mountinfo root within filesystem (e.g. /, /@) or Plan 9 GEFS branch (e.g. main)
 	Options         string
 	DevID           uint64
 }
@@ -915,7 +856,7 @@ func (m MountInfo) matchDeviceOnly(devIdent string) bool {
 	return false
 }
 
-// MatchesDumpIdent reports whether a dumpdates device/DUID/UUID/LVM/subvolume/dataset identifier matches this mount.
+// MatchesDumpIdent reports whether a dumpdates device/DUID/UUID/LVM/subvolume/dataset/srv identifier matches this mount.
 func (m MountInfo) MatchesDumpIdent(ident string) bool {
 	ident = strings.TrimSpace(ident)
 	if ident == "" {
@@ -973,7 +914,7 @@ func ResolveMount(mountPoint string) (*MountInfo, error) {
 	return nil, fmt.Errorf("%s: not mounted", clean)
 }
 
-// DumpDateEntry represents a single record in /etc/dumpdates or /var/lib/dumpdates.
+// DumpDateEntry represents a single record in /etc/dumpdates, /var/lib/dumpdates, or /cfg/kerr/dumpdates.
 type DumpDateEntry struct {
 	Ident   string
 	Level   int
@@ -1006,7 +947,7 @@ func parseDumpDateTimestamp(fields []string) (time.Time, bool) {
 	return time.Time{}, false
 }
 
-// ReadDumpDates parses BSD and Linux dumpdates entries while preserving original formatting.
+// ReadDumpDates parses BSD, Linux, and Plan 9 dumpdates entries while preserving original formatting.
 func ReadDumpDates(path string) ([]DumpDateEntry, error) {
 	if strings.TrimSpace(path) == "" {
 		path = DefaultDumpDatesPath
@@ -1078,7 +1019,7 @@ func FindMatchingDumpDate(entries []DumpDateEntry, mnt *MountInfo, level int, ap
 	return best, found
 }
 
-// PruneDumpDatesAfter reconciles dumpdates in-place for mnt so native `dump(8)` increments strictly
+// PruneDumpDatesAfter reconciles dumpdates in-place for mnt so native `dump(8)` or GEFS increments strictly
 // from the shared multi-target baseline (or starts clean when keepMaxLevel < 0 for a promoted Level 0).
 func PruneDumpDatesAfter(path string, mnt *MountInfo, keepMaxLevel int, keepRefTime time.Time) error {
 	if mnt == nil {
@@ -1131,7 +1072,7 @@ func PruneDumpDatesAfter(path string, mnt *MountInfo, keepMaxLevel int, keepRefT
 	return os.WriteFile(path, []byte(content), 0664)
 }
 
-// UpdateDumpDate records a completed dump timestamp for drivers (such as ZFS, HAMMER2, Btrfs, and Linux xfsdump)
+// UpdateDumpDate records a completed dump timestamp for drivers (such as ZFS, HAMMER2, Btrfs, GEFS, and Linux xfsdump)
 // that do not write dumpdates directly, clearing any superseded higher-level entries for mnt.
 func UpdateDumpDate(path string, mnt *MountInfo, level int, ts time.Time) error {
 	if mnt == nil {
@@ -1197,77 +1138,6 @@ func inodeModifiedSince(mtime, ctime, since time.Time) bool {
 		return true
 	}
 	return !mtime.Before(since) || !ctime.Before(since)
-}
-
-// ScanMountChanges walks mnt.MountPoint without crossing filesystem/subvolume/dataset boundaries (-xdev),
-// checking both mtime and ctime against since to match dump(8)/xfsdump(8) incremental semantics.
-func ScanMountChanges(mnt *MountInfo, since time.Time, fullDump bool) (bool, int64, error) {
-	var rootStat unix.Stat_t
-	if err := unix.Lstat(mnt.MountPoint, &rootStat); err != nil {
-		return false, 0, fmt.Errorf("lstat %s: %w", mnt.MountPoint, err)
-	}
-	devID := uint64(rootStat.Dev)
-	changed := fullDump
-	var totalBytes int64
-
-	var walkDir func(dir string) error
-	walkDir = func(dir string) error {
-		f, err := os.Open(dir)
-		if err != nil {
-			if os.IsPermission(err) || os.IsNotExist(err) {
-				return nil
-			}
-			return err
-		}
-		names, readErr := f.Readdirnames(-1)
-		_ = f.Close()
-		if readErr != nil {
-			return nil
-		}
-
-		for _, name := range names {
-			if name == ".zfs" ||
-				name == ".kerr_snaps" ||
-				(name == ".snap" && dir == mnt.MountPoint && (mnt.FSType == "ufs" || mnt.FSType == "ffs")) ||
-				strings.HasPrefix(name, ".kerr_stage_") ||
-				strings.HasPrefix(name, ".kerr_btrfs_snap_") ||
-				strings.HasPrefix(name, "xfsrestorehousekeeping") {
-				continue
-			}
-			fullPath := filepath.Join(dir, name)
-			var st unix.Stat_t
-			if err := unix.Lstat(fullPath, &st); err != nil {
-				continue
-			}
-			if uint64(st.Dev) != devID {
-				continue
-			}
-			ftype := uint32(st.Mode) & unix.S_IFMT
-			if ftype == unix.S_IFSOCK {
-				continue
-			}
-
-			_, mtime, ctime := statTimes(&st)
-			entryChanged := fullDump || inodeModifiedSince(mtime, ctime, since)
-			if entryChanged {
-				changed = true
-				if ftype == unix.S_IFREG {
-					totalBytes += int64(st.Size)
-				}
-			}
-			if ftype == unix.S_IFDIR {
-				if err := walkDir(fullPath); err != nil {
-					return err
-				}
-			}
-		}
-		return nil
-	}
-
-	if err := walkDir(mnt.MountPoint); err != nil {
-		return false, 0, err
-	}
-	return changed, totalBytes, nil
 }
 
 // ArchiveMeta describes naming and relative object keys for a backup snapshot.

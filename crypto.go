@@ -1,4 +1,4 @@
-//go:build openbsd || linux || freebsd || netbsd || dragonfly || illumos
+//go:build openbsd || linux || freebsd || netbsd || dragonfly || illumos || plan9
 
 package main
 
@@ -19,8 +19,6 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-
-	"golang.org/x/sys/unix"
 )
 
 const (
@@ -35,12 +33,12 @@ var (
 	ErrStreamIncomplete = errors.New("cryptographic stream did not complete cleanly")
 )
 
-// SSLRuntime describes the validated SSL CLI provider (LibreSSL -chacha or OpenSSL -chacha20).
+// SSLRuntime describes the validated stream cipher provider (LibreSSL -chacha, OpenSSL -chacha20, or builtin GoChaCha20).
 type SSLRuntime struct {
 	Binary        string
 	Version       string
-	Provider      string // "LibreSSL" or "OpenSSL"
-	CipherFlag    string // "-chacha" (LibreSSL) or "-chacha20" (OpenSSL)
+	Provider      string // "LibreSSL", "OpenSSL", or BuiltinCryptoProvider ("GoChaCha20")
+	CipherFlag    string // "-chacha" (LibreSSL) or "-chacha20" (OpenSSL / GoChaCha20)
 	LDLibraryPath string
 }
 
@@ -66,7 +64,7 @@ func probeCipherSupport(bin, ldPath, cipherFlag string) bool {
 // KeyMaterial holds domain-separated encryption and authentication secrets loaded from a 0400 keyfile.
 type KeyMaterial struct {
 	Path      string
-	EncSecret []byte // 64 ASCII hex bytes passed via fd:3 (zero NUL/LF truncation risk)
+	EncSecret []byte // 64 ASCII hex bytes passed via fd:3 or PBKDF2 (zero NUL/LF truncation risk)
 	MACKey    []byte // 32 raw bytes used for domain-bound HMAC-SHA256
 	Created   bool
 }
@@ -96,34 +94,9 @@ func LoadKey(path string) (*KeyMaterial, error) {
 	if strings.TrimSpace(path) == "" {
 		return nil, errors.New("key path is empty")
 	}
-	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_NOFOLLOW, 0)
+	raw, err := readRestrictedKeyFile(path)
 	if err != nil {
-		if errors.Is(err, unix.ENOENT) {
-			return nil, os.ErrNotExist
-		}
-		if isSymlinkOpenErr(err) {
-			return nil, fmt.Errorf("refusing symlink keyfile %s", path)
-		}
-		return nil, fmt.Errorf("open keyfile %s: %w", path, err)
-	}
-	f := os.NewFile(uintptr(fd), path)
-	defer f.Close()
-
-	var st unix.Stat_t
-	if err := unix.Fstat(fd, &st); err != nil {
-		return nil, fmt.Errorf("fstat keyfile %s: %w", path, err)
-	}
-	mode := uint32(st.Mode)
-	if (mode & unix.S_IFMT) != unix.S_IFREG {
-		return nil, fmt.Errorf("keyfile %s is not a regular file", path)
-	}
-	if (mode & 0077) != 0 {
-		return nil, fmt.Errorf("keyfile %s has insecure permissions %#o (require chmod 0400)", path, mode&0777)
-	}
-
-	raw, err := io.ReadAll(io.LimitReader(f, 256))
-	if err != nil {
-		return nil, fmt.Errorf("read keyfile %s: %w", path, err)
+		return nil, err
 	}
 	trimmed := bytes.TrimRight(raw, "\r\n")
 	if len(trimmed) != KeyHexTotalLen {
@@ -177,46 +150,19 @@ func LoadOrCreateKey(path string) (*KeyMaterial, error) {
 	hexBuf[KeyHexTotalLen] = '\n'
 	defer clear(hexBuf)
 
-	fd, openErr := unix.Open(path, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW, 0400)
-	if openErr != nil {
-		if errors.Is(openErr, unix.EEXIST) {
-			return LoadKey(path)
-		}
-		if isSymlinkOpenErr(openErr) {
-			return nil, fmt.Errorf("refusing symlink keyfile %s", path)
-		}
-		return nil, fmt.Errorf("atomic create keyfile %s: %w", path, openErr)
+	created, createErr := createRestrictedKeyFile(path, hexBuf)
+	if createErr != nil {
+		return nil, createErr
 	}
-
-	f := os.NewFile(uintptr(fd), path)
-	writeOK := false
-	defer func() {
-		if !writeOK {
-			_ = f.Close()
-			_ = os.Remove(path)
-		}
-	}()
-
-	if _, err := f.Write(hexBuf); err != nil {
-		return nil, fmt.Errorf("write keyfile %s: %w", path, err)
-	}
-	if err := unix.Fsync(fd); err != nil {
-		return nil, fmt.Errorf("fsync keyfile %s: %w", path, err)
-	}
-	if err := f.Close(); err != nil {
-		return nil, fmt.Errorf("close keyfile %s: %w", path, err)
-	}
-	writeOK = true
-
 	km, err = LoadKey(path)
 	if err != nil {
 		return nil, err
 	}
-	km.Created = true
+	km.Created = created
 	return km, nil
 }
 
-// NewObjectMAC initializes a domain-separated HMAC-SHA256 bound to a specific S3 object key.
+// NewObjectMAC initializes a domain-separated HMAC-SHA256 bound to a specific S3/target object key.
 func NewObjectMAC(macKey []byte, objectKey string) hash.Hash {
 	mac := hmac.New(sha256.New, macKey)
 	_, _ = mac.Write([]byte(KerrDomainTag))
@@ -262,7 +208,7 @@ func ParseHMACRecord(raw []byte, expectedObjectKey string) ([]byte, error) {
 type EncryptStream struct {
 	cmd         *exec.Cmd
 	stdout      io.ReadCloser
-	stderr      bytes.Buffer
+	stderr      *bytes.Buffer
 	mac         hash.Hash
 	provider    string
 	objectKey   string
@@ -274,7 +220,7 @@ type EncryptStream struct {
 	finishErr  error
 }
 
-// NewEncryptStream starts `<openssl> enc <cipher> -pbkdf2 -iter 100000 -salt -e -pass fd:3`.
+// NewEncryptStream starts either the pure-Go ChaCha20+PBKDF2 stream or `<openssl> enc <cipher> -pbkdf2 -iter 100000 -salt -e -pass fd:3`.
 func NewEncryptStream(ctx context.Context, rt *SSLRuntime, km *KeyMaterial, objectKey string, plain io.Reader) (*EncryptStream, error) {
 	if rt == nil || strings.TrimSpace(rt.Binary) == "" || strings.TrimSpace(rt.CipherFlag) == "" {
 		return nil, errors.New("unresolved SSL runtime")
@@ -286,64 +232,31 @@ func NewEncryptStream(ctx context.Context, rt *SSLRuntime, km *KeyMaterial, obje
 		return nil, errors.New("empty object key for HMAC binding")
 	}
 
-	passR, passW, err := os.Pipe()
+	if rt.Provider == BuiltinCryptoProvider {
+		rc, err := newChaChaEncryptReader(ctx, km.EncSecret, plain)
+		if err != nil {
+			return nil, err
+		}
+		return &EncryptStream{
+			stdout:    rc,
+			mac:       NewObjectMAC(km.MACKey, objectKey),
+			provider:  rt.Provider,
+			objectKey: objectKey,
+		}, nil
+	}
+
+	cmd, stdout, stderrBuf, err := startSSLSubprocess(ctx, rt, "-e", km.EncSecret, plain)
 	if err != nil {
-		return nil, fmt.Errorf("create fd:3 pipe: %w", err)
+		return nil, err
 	}
-
-	cmd := exec.CommandContext(
-		ctx,
-		rt.Binary,
-		"enc",
-		rt.CipherFlag,
-		"-pbkdf2",
-		"-iter", PBKDF2Iterations,
-		"-salt",
-		"-e",
-		"-pass", "fd:3",
-	)
-	if rt.LDLibraryPath != "" {
-		cmd.Env = applyLDLibraryPath(os.Environ(), rt.LDLibraryPath)
-	}
-	cmd.SysProcAttr = &unix.SysProcAttr{Setsid: true}
-	cmd.Stdin = plain
-	cmd.ExtraFiles = []*os.File{passR} // Child fd:3
-
-	es := &EncryptStream{
+	return &EncryptStream{
 		cmd:       cmd,
+		stdout:    stdout,
+		stderr:    stderrBuf,
 		mac:       NewObjectMAC(km.MACKey, objectKey),
 		provider:  rt.Provider,
 		objectKey: objectKey,
-	}
-	cmd.Stderr = &es.stderr
-
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		_ = passR.Close()
-		_ = passW.Close()
-		return nil, fmt.Errorf("attach %s stdout: %w", rt.Provider, err)
-	}
-	es.stdout = stdout
-
-	if err := cmd.Start(); err != nil {
-		_ = passR.Close()
-		_ = passW.Close()
-		return nil, fmt.Errorf("start %s encrypt: %w", rt.Provider, err)
-	}
-	_ = passR.Close()
-
-	passLine := make([]byte, len(km.EncSecret)+1)
-	copy(passLine, km.EncSecret)
-	passLine[len(km.EncSecret)] = '\n'
-	_, writeErr := passW.Write(passLine)
-	clear(passLine)
-	closeErr := passW.Close()
-	if writeErr != nil || closeErr != nil {
-		_ = es.Close()
-		return nil, fmt.Errorf("write secret to fd:3: %v / %v", writeErr, closeErr)
-	}
-
-	return es, nil
+	}, nil
 }
 
 func (e *EncryptStream) Read(p []byte) (int, error) {
@@ -375,6 +288,14 @@ func (e *EncryptStream) finalize(abort bool) error {
 	e.finishOnce.Do(func() {
 		defer e.eof.Store(true)
 		_ = e.stdout.Close()
+		if e.cmd == nil {
+			if abort {
+				e.finishErr = ErrStreamIncomplete
+				return
+			}
+			e.completed = true
+			return
+		}
 		if abort && e.cmd.Process != nil {
 			_ = e.cmd.Process.Kill()
 		}
@@ -388,8 +309,12 @@ func (e *EncryptStream) finalize(abort bool) error {
 			return
 		}
 		if waitErr != nil {
+			errTxt := ""
+			if e.stderr != nil {
+				errTxt = strings.TrimSpace(e.stderr.String())
+			}
 			e.finishErr = fmt.Errorf("%s encrypt failed (%s): %w (%s)",
-				e.provider, e.objectKey, waitErr, strings.TrimSpace(e.stderr.String()))
+				e.provider, e.objectKey, waitErr, errTxt)
 			return
 		}
 		e.completed = true
@@ -414,7 +339,7 @@ func (e *EncryptStream) SumHMAC() ([]byte, []byte, error) {
 	return sum, FormatHMACRecord(sum, e.objectKey), nil
 }
 
-// Close aborts or reaps the underlying SSL child process.
+// Close aborts or reaps the underlying encryption stream.
 func (e *EncryptStream) Close() error {
 	return e.finalize(true)
 }
@@ -450,11 +375,11 @@ func (m *macTrackingReader) Sum() []byte {
 	return m.mac.Sum(nil)
 }
 
-// DecryptStream verifies domain-bound HMAC-SHA256 over ciphertext while streaming plaintext from OpenSSL/LibreSSL.
+// DecryptStream verifies domain-bound HMAC-SHA256 over ciphertext while streaming plaintext.
 type DecryptStream struct {
 	cmd         *exec.Cmd
 	stdout      io.ReadCloser
-	stderr      bytes.Buffer
+	stderr      *bytes.Buffer
 	macReader   *macTrackingReader
 	expectedMAC []byte
 	provider    string
@@ -467,7 +392,7 @@ type DecryptStream struct {
 	finishErr  error
 }
 
-// NewDecryptStream starts `<openssl> enc <cipher> -pbkdf2 -iter 100000 -salt -d -pass fd:3`.
+// NewDecryptStream starts either the pure-Go ChaCha20+PBKDF2 decryptor or `<openssl> enc <cipher> -pbkdf2 -iter 100000 -salt -d -pass fd:3`.
 func NewDecryptStream(ctx context.Context, rt *SSLRuntime, km *KeyMaterial, objectKey string, expectedMAC []byte, cipher io.Reader) (*DecryptStream, error) {
 	if rt == nil || strings.TrimSpace(rt.Binary) == "" || strings.TrimSpace(rt.CipherFlag) == "" {
 		return nil, errors.New("unresolved SSL runtime")
@@ -479,70 +404,38 @@ func NewDecryptStream(ctx context.Context, rt *SSLRuntime, km *KeyMaterial, obje
 		return nil, fmt.Errorf("invalid expected HMAC length (%d) for %s", len(expectedMAC), objectKey)
 	}
 
-	passR, passW, err := os.Pipe()
-	if err != nil {
-		return nil, fmt.Errorf("create fd:3 pipe: %w", err)
-	}
-
 	mr := &macTrackingReader{
 		r:   cipher,
 		mac: NewObjectMAC(km.MACKey, objectKey),
 	}
 
-	cmd := exec.CommandContext(
-		ctx,
-		rt.Binary,
-		"enc",
-		rt.CipherFlag,
-		"-pbkdf2",
-		"-iter", PBKDF2Iterations,
-		"-salt",
-		"-d",
-		"-pass", "fd:3",
-	)
-	if rt.LDLibraryPath != "" {
-		cmd.Env = applyLDLibraryPath(os.Environ(), rt.LDLibraryPath)
+	if rt.Provider == BuiltinCryptoProvider {
+		rc, err := newChaChaDecryptReader(ctx, km.EncSecret, mr)
+		if err != nil {
+			return nil, err
+		}
+		return &DecryptStream{
+			stdout:      rc,
+			macReader:   mr,
+			expectedMAC: bytes.Clone(expectedMAC),
+			provider:    rt.Provider,
+			objectKey:   objectKey,
+		}, nil
 	}
-	cmd.SysProcAttr = &unix.SysProcAttr{Setsid: true}
-	cmd.Stdin = mr
-	cmd.ExtraFiles = []*os.File{passR} // Child fd:3
 
-	ds := &DecryptStream{
+	cmd, stdout, stderrBuf, err := startSSLSubprocess(ctx, rt, "-d", km.EncSecret, mr)
+	if err != nil {
+		return nil, err
+	}
+	return &DecryptStream{
 		cmd:         cmd,
+		stdout:      stdout,
+		stderr:      stderrBuf,
 		macReader:   mr,
 		expectedMAC: bytes.Clone(expectedMAC),
 		provider:    rt.Provider,
 		objectKey:   objectKey,
-	}
-	cmd.Stderr = &ds.stderr
-
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		_ = passR.Close()
-		_ = passW.Close()
-		return nil, fmt.Errorf("attach %s stdout: %w", rt.Provider, err)
-	}
-	ds.stdout = stdout
-
-	if err := cmd.Start(); err != nil {
-		_ = passR.Close()
-		_ = passW.Close()
-		return nil, fmt.Errorf("start %s decrypt: %w", rt.Provider, err)
-	}
-	_ = passR.Close()
-
-	passLine := make([]byte, len(km.EncSecret)+1)
-	copy(passLine, km.EncSecret)
-	passLine[len(km.EncSecret)] = '\n'
-	_, writeErr := passW.Write(passLine)
-	clear(passLine)
-	closeErr := passW.Close()
-	if writeErr != nil || closeErr != nil {
-		_ = ds.Close()
-		return nil, fmt.Errorf("write secret to fd:3: %v / %v", writeErr, closeErr)
-	}
-
-	return ds, nil
+	}, nil
 }
 
 func (d *DecryptStream) Read(p []byte) (int, error) {
@@ -573,11 +466,17 @@ func (d *DecryptStream) completeAndVerify(allowEarlyPipeClose bool) error {
 	d.finishOnce.Do(func() {
 		defer d.eof.Store(true)
 		_ = d.stdout.Close()
-		waitErr := d.cmd.Wait()
-		if waitErr != nil && !allowEarlyPipeClose {
-			d.finishErr = fmt.Errorf("%s decrypt failed (%s): %w (%s)",
-				d.provider, d.objectKey, waitErr, strings.TrimSpace(d.stderr.String()))
-			return
+		if d.cmd != nil {
+			waitErr := d.cmd.Wait()
+			if waitErr != nil && !allowEarlyPipeClose {
+				errTxt := ""
+				if d.stderr != nil {
+					errTxt = strings.TrimSpace(d.stderr.String())
+				}
+				d.finishErr = fmt.Errorf("%s decrypt failed (%s): %w (%s)",
+					d.provider, d.objectKey, waitErr, errTxt)
+				return
+			}
 		}
 		// Drain any unread tail so full-object HMAC-SHA256 is verified even when selective restore exits early.
 		if _, err := io.Copy(io.Discard, d.macReader); err != nil {
@@ -613,10 +512,12 @@ func (d *DecryptStream) Close() error {
 		defer d.eof.Store(true)
 		d.aborted = true
 		_ = d.stdout.Close()
-		if d.cmd.Process != nil {
-			_ = d.cmd.Process.Kill()
+		if d.cmd != nil {
+			if d.cmd.Process != nil {
+				_ = d.cmd.Process.Kill()
+			}
+			_ = d.cmd.Wait()
 		}
-		_ = d.cmd.Wait()
 		d.finishErr = ErrStreamIncomplete
 	})
 	return d.finishErr
@@ -669,7 +570,7 @@ func VerifyAndDecryptBytes(ctx context.Context, rt *SSLRuntime, km *KeyMaterial,
 	return plain, nil
 }
 
-// SelfTestSSL performs a live fd:3 ChaCha20 + PBKDF2 + HMAC-SHA256 round-trip and tamper-rejection test.
+// SelfTestSSL performs a live ChaCha20 + PBKDF2 + HMAC-SHA256 round-trip and tamper-rejection test.
 func SelfTestSSL(ctx context.Context, cfg *Config, km *KeyMaterial) (*SSLRuntime, error) {
 	rt, err := ResolveSSLRuntime(cfg)
 	if err != nil {

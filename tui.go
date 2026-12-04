@@ -1,10 +1,12 @@
-//go:build openbsd || linux || freebsd || netbsd || dragonfly || illumos
+//go:build openbsd || linux || freebsd || netbsd || dragonfly || illumos || plan9
 
 package main
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -15,8 +17,6 @@ import (
 	"time"
 	"unicode"
 	"unicode/utf8"
-
-	"golang.org/x/sys/unix"
 )
 
 const (
@@ -40,6 +40,8 @@ const (
 	ansiHome       = "\033[H"
 	ansiClearBelow = "\033[J"
 	ansiClearEOL   = "\033[K"
+
+	ttyEscTimeout = 50 * time.Millisecond
 )
 
 const (
@@ -198,164 +200,265 @@ type tuiState struct {
 	pendingSnap  *SnapshotRecord
 }
 
-func openRawTTY() (*os.File, *unix.Termios, error) {
-	tty, err := os.OpenFile("/dev/tty", os.O_RDWR, 0)
-	if err != nil {
-		return nil, nil, fmt.Errorf("open /dev/tty: %w", err)
+func decodeCSISequence(params []byte, finalByte byte) (tuiEvent, bool) {
+	switch finalByte {
+	case 'A':
+		return tuiEvent{Kind: keyUp}, true
+	case 'B':
+		return tuiEvent{Kind: keyDown}, true
+	case 'C':
+		return tuiEvent{Kind: keyRight}, true
+	case 'D':
+		return tuiEvent{Kind: keyLeft}, true
+	case 'H':
+		return tuiEvent{Kind: keyHome}, true
+	case 'F':
+		return tuiEvent{Kind: keyEnd}, true
+	case '~':
+		num := params
+		if semi := bytes.IndexByte(num, ';'); semi >= 0 {
+			num = num[:semi]
+		}
+		switch string(num) {
+		case "1", "7":
+			return tuiEvent{Kind: keyHome}, true
+		case "4", "8":
+			return tuiEvent{Kind: keyEnd}, true
+		case "5":
+			return tuiEvent{Kind: keyPageUp}, true
+		case "6":
+			return tuiEvent{Kind: keyPageDown}, true
+		}
 	}
-	fd := int(tty.Fd())
-	orig, err := getTermios(fd)
-	if err != nil {
-		_ = tty.Close()
-		return nil, nil, fmt.Errorf("termios get: %w", err)
-	}
-	raw := *orig
-	raw.Iflag &^= unix.BRKINT | unix.ICRNL | unix.INPCK | unix.ISTRIP | unix.IXON
-	raw.Lflag &^= unix.ECHO | unix.ICANON | unix.IEXTEN | unix.ISIG
-	raw.Cflag |= unix.CS8
-	raw.Cc[unix.VMIN] = 1
-	raw.Cc[unix.VTIME] = 0
-	if err := setTermios(fd, &raw); err != nil {
-		_ = tty.Close()
-		return nil, nil, fmt.Errorf("termios set: %w", err)
-	}
-	return tty, orig, nil
+	return tuiEvent{}, false
 }
 
-func queryWinsize(fd int) (int, int) {
-	ws, err := unix.IoctlGetWinsize(fd, unix.TIOCGWINSZ)
-	if err != nil || ws.Col == 0 || ws.Row == 0 {
-		return 100, 32
+func stepTTYInput(b []byte, timeoutFlush bool) (ev tuiEvent, emit bool, consumed int, needMore bool) {
+	if len(b) == 0 {
+		return tuiEvent{}, false, 0, false
 	}
-	c, r := int(ws.Col), int(ws.Row)
-	if c < 20 {
-		c = 20
+	switch b[0] {
+	case 0x03:
+		return tuiEvent{Kind: keyQuit}, true, 1, false
+	case 0x0c:
+		return tuiEvent{Kind: keyRedraw}, true, 1, false
+	case 0x1b:
+		if len(b) == 1 {
+			if timeoutFlush {
+				return tuiEvent{Kind: keyEsc}, true, 1, false
+			}
+			return tuiEvent{}, false, 0, true
+		}
+		switch b[1] {
+		case 'O':
+			if len(b) < 3 {
+				if timeoutFlush {
+					return tuiEvent{Kind: keyEsc}, true, 1, false
+				}
+				return tuiEvent{}, false, 0, true
+			}
+			switch b[2] {
+			case 'A':
+				return tuiEvent{Kind: keyUp}, true, 3, false
+			case 'B':
+				return tuiEvent{Kind: keyDown}, true, 3, false
+			case 'C':
+				return tuiEvent{Kind: keyRight}, true, 3, false
+			case 'D':
+				return tuiEvent{Kind: keyLeft}, true, 3, false
+			case 'H':
+				return tuiEvent{Kind: keyHome}, true, 3, false
+			case 'F':
+				return tuiEvent{Kind: keyEnd}, true, 3, false
+			default:
+				return tuiEvent{}, false, 3, false
+			}
+
+		case '[':
+			const maxCSILen = 16
+			for idx := 2; idx < len(b); idx++ {
+				ch := b[idx]
+				if ch >= 0x40 && ch <= 0x7e {
+					mapped, ok := decodeCSISequence(b[2:idx], ch)
+					return mapped, ok, idx + 1, false
+				}
+				if ch < 0x20 || ch > 0x7e {
+					return tuiEvent{Kind: keyEsc}, true, 1, false
+				}
+				if idx >= maxCSILen {
+					return tuiEvent{}, false, idx + 1, false
+				}
+			}
+			if timeoutFlush {
+				return tuiEvent{Kind: keyEsc}, true, 1, false
+			}
+			return tuiEvent{}, false, 0, true
+
+		default:
+			return tuiEvent{Kind: keyEsc}, true, 1, false
+		}
+
+	case '\r', '\n':
+		return tuiEvent{Kind: keyEnter}, true, 1, false
+	case 127, '\b':
+		return tuiEvent{Kind: keyBackspace}, true, 1, false
+	case '\t':
+		return tuiEvent{Kind: keyTab}, true, 1, false
+	case 0x15:
+		return tuiEvent{Kind: keyCtrlU}, true, 1, false
 	}
-	if r < 10 {
-		r = 10
+
+	if b[0] < 0x20 {
+		return tuiEvent{}, false, 1, false
 	}
-	return c, r
+	if !utf8.FullRune(b) && !timeoutFlush {
+		return tuiEvent{}, false, 0, true
+	}
+	r, sz := utf8.DecodeRune(b)
+	if sz <= 0 {
+		sz = 1
+	}
+	switch r {
+	case 0xf00e:
+		return tuiEvent{Kind: keyUp}, true, sz, false
+	case 0xf010, 0xf800:
+		return tuiEvent{Kind: keyDown}, true, sz, false
+	case 0xf011:
+		return tuiEvent{Kind: keyLeft}, true, sz, false
+	case 0xf012:
+		return tuiEvent{Kind: keyRight}, true, sz, false
+	case 0xf00f:
+		return tuiEvent{Kind: keyPageUp}, true, sz, false
+	case 0xf013:
+		return tuiEvent{Kind: keyPageDown}, true, sz, false
+	case 0xf00d:
+		return tuiEvent{Kind: keyHome}, true, sz, false
+	case 0xf018:
+		return tuiEvent{Kind: keyEnd}, true, sz, false
+	default:
+		if r != utf8.RuneError && r >= 32 {
+			return tuiEvent{Kind: keyRune, Ch: r}, true, sz, false
+		}
+		return tuiEvent{}, false, sz, false
+	}
 }
 
-func startTTYReader(tty *os.File, out chan<- tuiEvent, stop <-chan struct{}) {
+func startInputReader(r io.Reader, out chan<- tuiEvent, stop <-chan struct{}) {
+	rawCh := make(chan []byte, 32)
 	go func() {
 		buf := make([]byte, 64)
 		for {
-			n, err := tty.Read(buf)
+			n, err := r.Read(buf)
+			if n > 0 {
+				chunk := make([]byte, n)
+				copy(chunk, buf[:n])
+				select {
+				case rawCh <- chunk:
+				case <-stop:
+					return
+				}
+			}
 			if err != nil || n == 0 {
 				select {
 				case <-stop:
 					return
 				default:
+					if err == io.EOF {
+						close(rawCh)
+						return
+					}
 					time.Sleep(20 * time.Millisecond)
-					continue
-				}
-			}
-			b := buf[:n]
-			for len(b) > 0 {
-				if b[0] == 0x03 {
-					out <- tuiEvent{Kind: keyQuit}
-					return
-				}
-				if b[0] == 0x0c {
-					out <- tuiEvent{Kind: keyRedraw}
-					b = b[1:]
-					continue
-				}
-				if b[0] == 0x1b {
-					if len(b) == 1 {
-						out <- tuiEvent{Kind: keyEsc}
-						b = nil
-						continue
-					}
-					if len(b) >= 3 && (b[1] == '[' || b[1] == 'O') {
-						switch b[2] {
-						case 'A':
-							out <- tuiEvent{Kind: keyUp}
-							b = b[3:]
-							continue
-						case 'B':
-							out <- tuiEvent{Kind: keyDown}
-							b = b[3:]
-							continue
-						case 'C':
-							out <- tuiEvent{Kind: keyRight}
-							b = b[3:]
-							continue
-						case 'D':
-							out <- tuiEvent{Kind: keyLeft}
-							b = b[3:]
-							continue
-						case 'H':
-							out <- tuiEvent{Kind: keyHome}
-							b = b[3:]
-							continue
-						case 'F':
-							out <- tuiEvent{Kind: keyEnd}
-							b = b[3:]
-							continue
-						case '5':
-							if len(b) >= 4 && b[3] == '~' {
-								out <- tuiEvent{Kind: keyPageUp}
-								b = b[4:]
-								continue
-							}
-						case '6':
-							if len(b) >= 4 && b[3] == '~' {
-								out <- tuiEvent{Kind: keyPageDown}
-								b = b[4:]
-								continue
-							}
-						case '1', '7':
-							if len(b) >= 4 && b[3] == '~' {
-								out <- tuiEvent{Kind: keyHome}
-								b = b[4:]
-								continue
-							}
-						case '4', '8':
-							if len(b) >= 4 && b[3] == '~' {
-								out <- tuiEvent{Kind: keyEnd}
-								b = b[4:]
-								continue
-							}
-						}
-						end := 2
-						for end < len(b) && (b[end] < 0x40 || b[end] > 0x7e) {
-							end++
-						}
-						if end < len(b) {
-							end++
-						}
-						b = b[end:]
-						continue
-					}
-					b = b[2:]
-					continue
-				}
-
-				switch b[0] {
-				case '\r', '\n':
-					out <- tuiEvent{Kind: keyEnter}
-					b = b[1:]
-				case 127, '\b':
-					out <- tuiEvent{Kind: keyBackspace}
-					b = b[1:]
-				case '\t':
-					out <- tuiEvent{Kind: keyTab}
-					b = b[1:]
-				case 0x15:
-					out <- tuiEvent{Kind: keyCtrlU}
-					b = b[1:]
-				default:
-					r, sz := utf8.DecodeRune(b)
-					if r != utf8.RuneError && r >= 32 {
-						out <- tuiEvent{Kind: keyRune, Ch: r}
-					}
-					b = b[sz:]
 				}
 			}
 		}
 	}()
+
+	go func() {
+		var pending []byte
+		escTimer := time.NewTimer(ttyEscTimeout)
+		escTimer.Stop()
+		timerArmed := false
+
+		disarmTimer := func() {
+			if timerArmed {
+				escTimer.Stop()
+				timerArmed = false
+			}
+		}
+		armTimer := func() {
+			escTimer.Reset(ttyEscTimeout)
+			timerArmed = true
+		}
+		drainPending := func(forceHead bool) (needMore bool, quit bool) {
+			force := forceHead
+			for len(pending) > 0 {
+				ev, emit, consumed, waitMore := stepTTYInput(pending, force)
+				force = false
+				if waitMore {
+					return true, false
+				}
+				pending = pending[consumed:]
+				if len(pending) == 0 {
+					pending = nil
+				}
+				if emit {
+					select {
+					case out <- ev:
+					case <-stop:
+						return false, true
+					}
+					if ev.Kind == keyQuit {
+						return false, true
+					}
+				}
+			}
+			return false, false
+		}
+
+		for {
+			var timerCh <-chan time.Time
+			if timerArmed {
+				timerCh = escTimer.C
+			}
+			select {
+			case <-stop:
+				disarmTimer()
+				return
+			case chunk, ok := <-rawCh:
+				disarmTimer()
+				if !ok {
+					for len(pending) > 0 {
+						_, quit := drainPending(true)
+						if quit {
+							return
+						}
+					}
+					return
+				}
+				pending = append(pending, chunk...)
+				needMore, quit := drainPending(false)
+				if quit {
+					return
+				}
+				if needMore && len(pending) > 0 {
+					armTimer()
+				}
+			case <-timerCh:
+				timerArmed = false
+				needMore, quit := drainPending(true)
+				if quit {
+					return
+				}
+				if needMore && len(pending) > 0 {
+					armTimer()
+				}
+			}
+		}
+	}()
+}
+
+func startTTYReader(tty *os.File, out chan<- tuiEvent, stop <-chan struct{}) {
+	startInputReader(tty, out, stop)
 }
 
 func compactSSLSummary(summary string) string {
@@ -374,18 +477,15 @@ func compactSSLSummary(summary string) string {
 	return strings.Join(strings.Fields(s), " ")
 }
 
-// RunTUI launches the 4-view Kerr terminal console on OpenBSD, FreeBSD, NetBSD, DragonFly, illumos, or Linux.
+// RunTUI launches the 4-view Kerr terminal console on OpenBSD, FreeBSD, NetBSD, DragonFly, illumos, Linux, or Plan 9.
 func RunTUI(ctx context.Context, eng *Engine, initialSlot int) error {
-	tty, origTerm, err := openRawTTY()
+	sess, err := openRawTTYSession()
 	if err != nil {
 		return err
 	}
-	fd := int(tty.Fd())
-	restoreTerm := func() {
-		_ = setTermios(fd, origTerm)
-		_, _ = tty.WriteString(ansiAltExit)
-		_ = tty.Close()
-	}
+	tty := sess.File
+	fd := sess.FD
+	restoreTerm := sess.Restore
 	defer func() {
 		if r := recover(); r != nil {
 			restoreTerm()
@@ -451,7 +551,7 @@ func RunTUI(ctx context.Context, eng *Engine, initialSlot int) error {
 	startTTYReader(tty, inputCh, stopReader)
 
 	sigCh := make(chan os.Signal, 4)
-	signal.Notify(sigCh, unix.SIGWINCH, unix.SIGINT, unix.SIGTERM)
+	notifyTUISignals(sigCh)
 	defer signal.Stop(sigCh)
 
 	renderTick := time.NewTicker(250 * time.Millisecond)
@@ -467,7 +567,7 @@ func RunTUI(ctx context.Context, eng *Engine, initialSlot int) error {
 			restoreTerm()
 			return nil
 		case sig := <-sigCh:
-			if sig == unix.SIGWINCH {
+			if isWinchSignal(sig) {
 				st.cols, st.rows = queryWinsize(fd)
 				st.lastFrame = ""
 				st.renderFrame(tty, true)
@@ -1066,7 +1166,7 @@ func (s *tuiState) triggerTestTargetsAndCrypto() {
 	testCfg := s.eng.ConfigSnapshot()
 	s.activeClient = testCfg.EffectiveClient()
 	s.restoreTier = testCfg.EffectiveTier("")
-	s.busyLabel = "Running SSL ChaCha20+HMAC self-test & probing configured target(s)..."
+	s.busyLabel = "Running ChaCha20+HMAC self-test & probing configured target(s)..."
 
 	go func() {
 		opCtx, cancel := context.WithTimeout(s.ctx, 35*time.Second)
@@ -1187,14 +1287,14 @@ func (s *tuiState) buildSettingRows() []settingRow {
 		}
 		keyVal := tc.SSHKey
 		if keyVal == "" {
-			keyVal = "(default ~/.ssh key)"
+			keyVal = "(default key / factotum)"
 		}
 		rows = append(rows,
 			settingRow{id: fieldSSHHost, label: fmt.Sprintf("Slot %d SSH Host", slotNum), value: tc.Host},
 			settingRow{id: fieldSSHPort, label: fmt.Sprintf("Slot %d SSH Port", slotNum), value: formatPortVal(tc.Port, 22)},
 			settingRow{id: fieldSSHUser, label: fmt.Sprintf("Slot %d SSH User", slotNum), value: usr},
 			settingRow{id: fieldSSHPath, label: fmt.Sprintf("Slot %d Remote Path", slotNum), value: tc.Path},
-			settingRow{id: fieldSSHKey, label: fmt.Sprintf("Slot %d SSH Identity (-i)", slotNum), value: keyVal},
+			settingRow{id: fieldSSHKey, label: fmt.Sprintf("Slot %d SSH Key / Thumbfile", slotNum), value: keyVal},
 		)
 
 	case TargetTypeFTP:
@@ -1224,7 +1324,7 @@ func (s *tuiState) buildSettingRows() []settingRow {
 		settingRow{id: fieldOpenSSLBin, label: "SSL Binary Override", value: sslDisp},
 		settingRow{id: fieldLDLibraryPath, label: "SSL LD_LIBRARY_PATH", value: ldDisp},
 		settingRow{id: fieldDefaultTier, label: "Default Glacier Tier", value: s.cfgDraft.EffectiveTier(""), isToggle: true},
-		settingRow{id: fieldActionTest, label: "[ Test Configured Target(s) & SSL ChaCha20+HMAC Self-Test ]", isAction: true, gapAbove: true},
+		settingRow{id: fieldActionTest, label: "[ Test Configured Target(s) & ChaCha20+HMAC Self-Test ]", isAction: true, gapAbove: true},
 		settingRow{id: fieldActionSave, label: "[ Save Configuration to Disk (0600) ]", isAction: true},
 		settingRow{id: fieldActionGenKey, label: "[ Generate / Verify Client 0400 Keyfile ]", isAction: true},
 		settingRow{id: fieldActionAbout, label: fmt.Sprintf("[ About Kerr v%s ]", Version()), isAction: true},
@@ -1680,7 +1780,7 @@ func (s *tuiState) activateSettingRow(row settingRow) {
 		openPrompt(row.id, fmt.Sprintf("Slot %d AWS Secret Access Key (stored 0600)", slotNum), tc.SecretAccessKey, true)
 
 	case fieldLocalPath:
-		openPrompt(row.id, fmt.Sprintf("Slot %d Local / NFS / CIFS Directory Path", slotNum), tc.Path, false)
+		openPrompt(row.id, fmt.Sprintf("Slot %d Local / NFS / CIFS / GEFS Directory Path", slotNum), tc.Path, false)
 	case fieldLocalRequireMount:
 		tc.RequireMount = !tc.RequireMount
 		s.cfgDirty = true
@@ -1699,7 +1799,7 @@ func (s *tuiState) activateSettingRow(row settingRow) {
 	case fieldSSHPath:
 		openPrompt(row.id, fmt.Sprintf("Slot %d Remote Backup Directory Path", slotNum), tc.Path, false)
 	case fieldSSHKey:
-		openPrompt(row.id, fmt.Sprintf("Slot %d SSH Private Key Path (-i, blank = default)", slotNum), tc.SSHKey, false)
+		openPrompt(row.id, fmt.Sprintf("Slot %d SSH Key (-i) or Plan 9 Thumbfile (-t)", slotNum), tc.SSHKey, false)
 
 	case fieldFTPHost:
 		openPrompt(row.id, fmt.Sprintf("Slot %d FTPS/FTP Hostname or IP", slotNum), tc.Host, false)
@@ -2153,12 +2253,13 @@ func (s *tuiState) buildAboutModal(maxCols int) ([]string, int) {
 		centerRow("Zero-CGO Incremental Streaming Backup & Recovery", BOLD),
 		divider,
 		kvRow("Crypto", "ChaCha20 + PBKDF2-100k + KERR-V2 HMAC-SHA256", RESET),
-		kvRow("SSL", s.sslSummary, LIME),
+		kvRow("Provider", s.sslSummary, LIME),
 		kvRow("Key ID", s.keyFP, RESET),
 		kvRow("BSD", "OpenBSD ffs │ FreeBSD ufs,zfs │ NetBSD ffs,zfs", RESET),
 		kvRow("DragonFly", "hammer2 (pfs-snap + bsdtar), ufs (dump/restore)", RESET),
 		kvRow("illumos", "zfs (.zfs/snapshot + bsdtar/gtar)", RESET),
 		kvRow("Linux", "ext2, ext3, ext4, xfs, btrfs, zfs", RESET),
+		kvRow("Plan 9", "9front gefs (adm/ctl snap + builtin PAX)", RESET),
 		kvRow("Targets", "s3, local/nfs/cifs, ssh, ftps/ftp (max 2)", CYAN),
 		kvRow("Source", RepoURL, BLUE+BOLD),
 		divider,

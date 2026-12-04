@@ -1,4 +1,4 @@
-//go:build openbsd || linux || freebsd || netbsd || dragonfly || illumos
+//go:build openbsd || linux || freebsd || netbsd || dragonfly || illumos || plan9
 
 package main
 
@@ -24,7 +24,6 @@ import (
 	"time"
 
 	"github.com/klauspost/compress/zstd"
-	"golang.org/x/sys/unix"
 )
 
 const (
@@ -54,11 +53,12 @@ type TargetOrphanResult struct {
 	Reaped     []IncompleteUpload
 }
 
-// DumpPipeline encapsulates OS- and filesystem-specific dump, TOC, and snapshot cleanup hooks.
+// DumpPipeline encapsulates OS- and filesystem-specific dump, TOC, in-process PAX stream, and snapshot cleanup hooks.
 type DumpPipeline struct {
 	DriverName      string
 	DumpCmd         *exec.Cmd
 	TocCmd          *exec.Cmd
+	StreamDump      func(ctx context.Context, w io.Writer, countAtomic *atomic.Int64) ([]CatalogEntry, error)
 	ParseTOC        func(r io.Reader, mountPoint string, countAtomic *atomic.Int64) ([]CatalogEntry, error)
 	CatalogRoot     string
 	RecordDumpDates bool
@@ -122,21 +122,21 @@ func (e CatalogEntry) ModeString() string {
 			buf[i+1] = '-'
 		}
 	}
-	if e.Mode&unix.S_ISUID != 0 {
+	if e.Mode&04000 != 0 {
 		if buf[3] == 'x' {
 			buf[3] = 's'
 		} else {
 			buf[3] = 'S'
 		}
 	}
-	if e.Mode&unix.S_ISGID != 0 {
+	if e.Mode&02000 != 0 {
 		if buf[6] == 'x' {
 			buf[6] = 's'
 		} else {
 			buf[6] = 'S'
 		}
 	}
-	if e.Mode&unix.S_ISVTX != 0 {
+	if e.Mode&01000 != 0 {
 		if buf[9] == 'x' {
 			buf[9] = 't'
 		} else {
@@ -523,7 +523,7 @@ func (j RestoreJob) IsTerminal() bool {
 	return j.Status == JobCompleted || j.Status == JobFailed
 }
 
-// Engine coordinates configuration, SSL cryptography, multi-target stores, catalogs, dumps, and staged restores.
+// Engine coordinates configuration, SSL/ChaCha20 cryptography, multi-target stores, catalogs, dumps, and staged restores.
 type Engine struct {
 	cfgMu      sync.RWMutex
 	cfg        *Config
@@ -644,7 +644,7 @@ func sortStoresByPriority(stores []TargetStore, preferredSlot int) []TargetStore
 	return ordered
 }
 
-// ResolveSSL resolves and validates the active OS SSL runtime (LibreSSL or OpenSSL).
+// ResolveSSL resolves and validates the active OS SSL/ChaCha20 runtime.
 func (e *Engine) ResolveSSL() (*SSLRuntime, error) {
 	return ResolveSSLRuntime(e.ConfigSnapshot())
 }
@@ -675,62 +675,17 @@ func (b *byteCounterWriter) Write(p []byte) (int, error) {
 	return n, err
 }
 
-func parseStatToCatalogEntry(mntPath, relPath, fallbackType string, fallbackIno uint64) CatalogEntry {
-	fullPath := filepath.Join(mntPath, relPath)
-	var st unix.Stat_t
-	if err := unix.Lstat(fullPath, &st); err != nil {
-		t := "-"
-		mode := uint32(0600)
-		if fallbackType == "dir" {
-			t = "d"
-			mode = 0700
-		}
-		return CatalogEntry{
-			Inode: fallbackIno,
-			Type:  t,
-			Mode:  mode,
-			Path:  relPath,
-		}
-	}
+type sharedAtomicWriter struct {
+	w io.Writer
+	n *atomic.Int64
+}
 
-	rawMode := uint32(st.Mode)
-	var fType string
-	switch rawMode & unix.S_IFMT {
-	case unix.S_IFDIR:
-		fType = "d"
-	case unix.S_IFLNK:
-		fType = "l"
-	case unix.S_IFCHR:
-		fType = "c"
-	case unix.S_IFBLK:
-		fType = "b"
-	case unix.S_IFIFO:
-		fType = "p"
-	case unix.S_IFSOCK:
-		fType = "s"
-	default:
-		fType = "-"
+func (s *sharedAtomicWriter) Write(p []byte) (int, error) {
+	n, err := s.w.Write(p)
+	if n > 0 && s.n != nil {
+		s.n.Add(int64(n))
 	}
-
-	var linkTarget string
-	if fType == "l" {
-		if target, err := os.Readlink(fullPath); err == nil {
-			linkTarget = target
-		}
-	}
-
-	_, mtime, _ := statTimes(&st)
-	return CatalogEntry{
-		Inode:      uint64(st.Ino),
-		Type:       fType,
-		Mode:       rawMode & 07777,
-		UID:        uint32(st.Uid),
-		GID:        uint32(st.Gid),
-		Size:       int64(st.Size),
-		Mtime:      mtime.Unix(),
-		LinkTarget: linkTarget,
-		Path:       relPath,
-	}
+	return n, err
 }
 
 // parseRestoreTVLine parses BSD `/sbin/restore -t -v` (`"dir     673920\t./account"`)
@@ -911,7 +866,7 @@ func writeAtomic0600(path string, data []byte) error {
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	if err := os.Rename(tmpName, path); err != nil {
+	if err := renameOverwriting(tmpName, path); err != nil {
 		return err
 	}
 	ok = true
@@ -1142,7 +1097,7 @@ func alignDumpSecondBoundary(ctx context.Context) (time.Time, error) {
 
 // RunDump executes a full or incremental filesystem dump, resolves a shared baseline across all configured targets,
 // compresses via zstd, encrypts via ChaCha20+PBKDF2, signs with domain-bound HMAC-SHA256, and streams concurrently
-// to 1 or 2 targets (S3, Local/NFS/CIFS, SSH, FTPS/FTP).
+// to 1 or 2 targets (S3, Local/NFS/CIFS/GEFS, SSH, FTPS/FTP).
 func (e *Engine) RunDump(ctx context.Context, mountPoint string, level int, onProgress func(DumpProgress)) (*ArchiveMeta, bool, error) {
 	if level < 0 || level > 9 {
 		return nil, false, fmt.Errorf("invalid dump level %d (must be 0..9)", level)
@@ -1185,7 +1140,7 @@ func (e *Engine) RunDump(ctx context.Context, mountPoint string, level int, onPr
 	}
 
 	client := cfg.EffectiveClient()
-	// Preflight all configured targets before resolving shared baselines or starting dump subprocesses.
+	// Preflight all configured targets before resolving shared baselines or starting dump pipelines.
 	for _, st := range stores {
 		if onProgress != nil {
 			onProgress(DumpProgress{Phase: fmt.Sprintf("Checking target %d (%s)", st.Slot(), st.Driver())})
@@ -1268,64 +1223,15 @@ func (e *Engine) RunDump(ctx context.Context, mountPoint string, level int, onPr
 	Logf(cfg, "starting dump (%s): archive=%s mount=%s req_level=%d level=%d sync=%s targets=%s ssl=%q est_bytes=%d",
 		pipe.DriverName, meta.BaseName, mnt.MountPoint, level, effectiveLevel, base.note, targetsLabel, sslRT.Summary(), estBytes)
 
-	var dumpStderr bytes.Buffer
-	pipe.DumpCmd.Stderr = &dumpStderr
-	dumpStdout, err := pipe.DumpCmd.StdoutPipe()
-	if err != nil {
-		restoreOrigDumpDates()
-		return nil, true, fmt.Errorf("attach dump stdout: %w", err)
-	}
-
-	catPipeR, catPipeW, err := os.Pipe()
-	if err != nil {
-		restoreOrigDumpDates()
-		return nil, true, fmt.Errorf("create TOC pipe: %w", err)
-	}
-	pipe.TocCmd.Stdin = catPipeR
-	var tocStderr bytes.Buffer
-	pipe.TocCmd.Stderr = &tocStderr
-	tocStdout, err := pipe.TocCmd.StdoutPipe()
-	if err != nil {
-		_ = catPipeR.Close()
-		_ = catPipeW.Close()
-		restoreOrigDumpDates()
-		return nil, true, fmt.Errorf("attach TOC stdout: %w", err)
-	}
-
 	encPlainR, encPlainW := io.Pipe()
 	encStream, err := NewEncryptStream(runCtx, sslRT, km, meta.DataKey, encPlainR)
 	if err != nil {
-		_ = catPipeR.Close()
-		_ = catPipeW.Close()
 		_ = encPlainR.Close()
 		_ = encPlainW.Close()
 		restoreOrigDumpDates()
 		return nil, true, err
 	}
 	defer encStream.Close()
-
-	if err := pipe.DumpCmd.Start(); err != nil {
-		_ = catPipeR.Close()
-		_ = catPipeW.Close()
-		_ = encPlainR.Close()
-		_ = encPlainW.Close()
-		restoreOrigDumpDates()
-		return nil, true, fmt.Errorf("start %s (%s): %w", pipe.DriverName, pipe.DumpCmd.Path, err)
-	}
-	if err := pipe.TocCmd.Start(); err != nil {
-		_ = catPipeR.Close()
-		_ = catPipeW.Close()
-		_ = encPlainR.Close()
-		_ = encPlainW.Close()
-		if pipe.DumpCmd.Process != nil {
-			_ = pipe.DumpCmd.Process.Kill()
-		}
-		_ = pipe.DumpCmd.Wait()
-		restoreOrigDumpDates()
-		return nil, true, fmt.Errorf("start TOC reader (%s): %w", pipe.TocCmd.Path, err)
-	}
-	// Hand sole ownership of the read descriptor to TocCmd; os/exec spawns zero stdin-copier goroutine.
-	_ = catPipeR.Close()
 
 	var catalogCount atomic.Int64
 	var rawDumpBytes atomic.Int64
@@ -1337,16 +1243,6 @@ func (e *Engine) RunDump(ctx context.Context, mountPoint string, level int, onPr
 		err     error
 	}
 	catCh := make(chan catResult, 1)
-	go func() {
-		entries, parseErr := pipe.ParseTOC(tocStdout, catalogRoot, &catalogCount)
-		_, _ = io.Copy(io.Discard, tocStdout)
-		waitErr := pipe.TocCmd.Wait()
-		if parseErr == nil && waitErr != nil {
-			parseErr = fmt.Errorf("TOC reader (%s) failed: %w (%s)",
-				pipe.DriverName, waitErr, strings.TrimSpace(tocStderr.String()))
-		}
-		catCh <- catResult{entries: entries, err: parseErr}
-	}()
 
 	var (
 		cachedCatRes catResult
@@ -1367,83 +1263,180 @@ func (e *Engine) RunDump(ctx context.Context, mountPoint string, level int, onPr
 	}
 
 	pumpErrCh := make(chan error, 1)
-	go func() {
-		zw, zErr := zstd.NewWriter(encPlainW, zstd.WithWindowSize(8<<20), zstd.WithEncoderLevel(zstd.SpeedDefault))
-		if zErr != nil {
+
+	if pipe.StreamDump != nil {
+		go func() {
+			zw, zErr := zstd.NewWriter(encPlainW, zstd.WithWindowSize(8<<20), zstd.WithEncoderLevel(zstd.SpeedDefault))
+			if zErr != nil {
+				catCh <- catResult{err: zErr}
+				markUpstreamFailure(zErr)
+				pumpErrCh <- zErr
+				return
+			}
+			countedZw := &sharedAtomicWriter{w: zw, n: &rawDumpBytes}
+			entries, sErr := pipe.StreamDump(runCtx, countedZw, &catalogCount)
+			if sErr != nil {
+				_ = zw.Close()
+				wErr := fmt.Errorf("%s failed: %w", pipe.DriverName, sErr)
+				catCh <- catResult{err: wErr}
+				markUpstreamFailure(wErr)
+				pumpErrCh <- wErr
+				return
+			}
+			if closeErr := zw.Close(); closeErr != nil {
+				fErr := fmt.Errorf("finalize zstd stream: %w", closeErr)
+				catCh <- catResult{err: fErr}
+				markUpstreamFailure(fErr)
+				pumpErrCh <- fErr
+				return
+			}
+			catCh <- catResult{entries: entries}
+			_ = encPlainW.Close()
+			pumpErrCh <- nil
+		}()
+	} else {
+		var dumpStderr bytes.Buffer
+		pipe.DumpCmd.Stderr = &dumpStderr
+		dumpStdout, err := pipe.DumpCmd.StdoutPipe()
+		if err != nil {
+			_ = encPlainR.Close()
+			_ = encPlainW.Close()
+			restoreOrigDumpDates()
+			return nil, true, fmt.Errorf("attach dump stdout: %w", err)
+		}
+
+		catPipeR, catPipeW, err := os.Pipe()
+		if err != nil {
+			_ = encPlainR.Close()
+			_ = encPlainW.Close()
+			restoreOrigDumpDates()
+			return nil, true, fmt.Errorf("create TOC pipe: %w", err)
+		}
+		pipe.TocCmd.Stdin = catPipeR
+		var tocStderr bytes.Buffer
+		pipe.TocCmd.Stderr = &tocStderr
+		tocStdout, err := pipe.TocCmd.StdoutPipe()
+		if err != nil {
+			_ = catPipeR.Close()
 			_ = catPipeW.Close()
-			markUpstreamFailure(zErr)
+			_ = encPlainR.Close()
+			_ = encPlainW.Close()
+			restoreOrigDumpDates()
+			return nil, true, fmt.Errorf("attach TOC stdout: %w", err)
+		}
+
+		if err := pipe.DumpCmd.Start(); err != nil {
+			_ = catPipeR.Close()
+			_ = catPipeW.Close()
+			_ = encPlainR.Close()
+			_ = encPlainW.Close()
+			restoreOrigDumpDates()
+			return nil, true, fmt.Errorf("start %s (%s): %w", pipe.DriverName, pipe.DumpCmd.Path, err)
+		}
+		if err := pipe.TocCmd.Start(); err != nil {
+			_ = catPipeR.Close()
+			_ = catPipeW.Close()
+			_ = encPlainR.Close()
+			_ = encPlainW.Close()
 			if pipe.DumpCmd.Process != nil {
 				_ = pipe.DumpCmd.Process.Kill()
 			}
 			_ = pipe.DumpCmd.Wait()
-			pumpErrCh <- zErr
-			return
+			restoreOrigDumpDates()
+			return nil, true, fmt.Errorf("start TOC reader (%s): %w", pipe.TocCmd.Path, err)
 		}
-		countedZstd := &byteCounterWriter{w: zw}
-		buf := make([]byte, 64*1024)
-		catOpen := true
-		var pumpErr error
+		// Hand sole ownership of the read descriptor to TocCmd; os/exec spawns zero stdin-copier goroutine.
+		_ = catPipeR.Close()
 
-		for {
-			n, rErr := dumpStdout.Read(buf)
-			if n > 0 {
-				chunk := buf[:n]
-				rawDumpBytes.Add(int64(n))
-				if catOpen {
-					if _, cwErr := catPipeW.Write(chunk); cwErr != nil {
-						catOpen = false
-						_ = catPipeW.Close()
+		go func() {
+			entries, parseErr := pipe.ParseTOC(tocStdout, catalogRoot, &catalogCount)
+			_, _ = io.Copy(io.Discard, tocStdout)
+			waitErr := pipe.TocCmd.Wait()
+			if parseErr == nil && waitErr != nil {
+				parseErr = fmt.Errorf("TOC reader (%s) failed: %w (%s)",
+					pipe.DriverName, waitErr, strings.TrimSpace(tocStderr.String()))
+			}
+			catCh <- catResult{entries: entries, err: parseErr}
+		}()
+
+		go func() {
+			zw, zErr := zstd.NewWriter(encPlainW, zstd.WithWindowSize(8<<20), zstd.WithEncoderLevel(zstd.SpeedDefault))
+			if zErr != nil {
+				_ = catPipeW.Close()
+				markUpstreamFailure(zErr)
+				if pipe.DumpCmd.Process != nil {
+					_ = pipe.DumpCmd.Process.Kill()
+				}
+				_ = pipe.DumpCmd.Wait()
+				pumpErrCh <- zErr
+				return
+			}
+			countedZstd := &byteCounterWriter{w: zw}
+			buf := make([]byte, 64*1024)
+			catOpen := true
+			var pumpErr error
+
+			for {
+				n, rErr := dumpStdout.Read(buf)
+				if n > 0 {
+					chunk := buf[:n]
+					rawDumpBytes.Add(int64(n))
+					if catOpen {
+						if _, cwErr := catPipeW.Write(chunk); cwErr != nil {
+							catOpen = false
+							_ = catPipeW.Close()
+						}
+					}
+					if _, zwErr := countedZstd.Write(chunk); zwErr != nil {
+						pumpErr = fmt.Errorf("compress dump stream: %w", zwErr)
+						break
 					}
 				}
-				if _, zwErr := countedZstd.Write(chunk); zwErr != nil {
-					pumpErr = fmt.Errorf("compress dump stream: %w", zwErr)
+				if rErr == io.EOF {
+					break
+				}
+				if rErr != nil {
+					pumpErr = fmt.Errorf("read dump stream: %w", rErr)
 					break
 				}
 			}
-			if rErr == io.EOF {
-				break
-			}
-			if rErr != nil {
-				pumpErr = fmt.Errorf("read dump stream: %w", rErr)
-				break
-			}
-		}
 
-		if catOpen {
-			_ = catPipeW.Close()
-		}
-		if pumpErr != nil {
-			_ = zw.Close()
-			markUpstreamFailure(pumpErr)
-			if pipe.DumpCmd.Process != nil {
-				_ = pipe.DumpCmd.Process.Kill()
+			if catOpen {
+				_ = catPipeW.Close()
 			}
-			_ = pipe.DumpCmd.Wait()
-			pumpErrCh <- pumpErr
-			return
-		}
+			if pumpErr != nil {
+				_ = zw.Close()
+				markUpstreamFailure(pumpErr)
+				if pipe.DumpCmd.Process != nil {
+					_ = pipe.DumpCmd.Process.Kill()
+				}
+				_ = pipe.DumpCmd.Wait()
+				pumpErrCh <- pumpErr
+				return
+			}
 
-		if closeErr := zw.Close(); closeErr != nil {
-			fErr := fmt.Errorf("finalize zstd stream: %w", closeErr)
-			markUpstreamFailure(fErr)
-			_ = pipe.DumpCmd.Wait()
-			pumpErrCh <- fErr
-			return
-		}
-		if dumpWaitErr := pipe.DumpCmd.Wait(); dumpWaitErr != nil {
-			wErr := fmt.Errorf("%s failed: %w (%s)", pipe.DriverName, dumpWaitErr, strings.TrimSpace(dumpStderr.String()))
-			markUpstreamFailure(wErr)
-			pumpErrCh <- wErr
-			return
-		}
-		if cr := waitCat(); cr.err != nil {
-			markUpstreamFailure(cr.err)
-			pumpErrCh <- cr.err
-			return
-		}
-		_ = encPlainW.Close()
-		pumpErrCh <- nil
-	}()
+			if closeErr := zw.Close(); closeErr != nil {
+				fErr := fmt.Errorf("finalize zstd stream: %w", closeErr)
+				markUpstreamFailure(fErr)
+				_ = pipe.DumpCmd.Wait()
+				pumpErrCh <- fErr
+				return
+			}
+			if dumpWaitErr := pipe.DumpCmd.Wait(); dumpWaitErr != nil {
+				wErr := fmt.Errorf("%s failed: %w (%s)", pipe.DriverName, dumpWaitErr, strings.TrimSpace(dumpStderr.String()))
+				markUpstreamFailure(wErr)
+				pumpErrCh <- wErr
+				return
+			}
+			if cr := waitCat(); cr.err != nil {
+				markUpstreamFailure(cr.err)
+				pumpErrCh <- cr.err
+				return
+			}
+			_ = encPlainW.Close()
+			pumpErrCh <- nil
+		}()
+	}
 
 	stopProg := make(chan struct{})
 	var progWG sync.WaitGroup
@@ -2099,164 +2092,6 @@ func escapeRestoreGlob(relPath string) string {
 	return sb.String()
 }
 
-func applyStatMetadata(dst string, st *unix.Stat_t) {
-	if st == nil {
-		return
-	}
-	rawMode := uint32(st.Mode)
-	_ = os.Lchown(dst, int(st.Uid), int(st.Gid))
-	if (rawMode & unix.S_IFMT) != unix.S_IFLNK {
-		_ = os.Chmod(dst, os.FileMode(rawMode&07777))
-	}
-	atim, mtim, _ := statTimespecs(st)
-	ts := []unix.Timespec{atim, mtim}
-	_ = unix.UtimesNanoAt(unix.AT_FDCWD, dst, ts, unix.AT_SYMLINK_NOFOLLOW)
-}
-
-func copySingleFileCrossFS(src, dst string, st *unix.Stat_t) error {
-	if err := os.MkdirAll(filepath.Dir(dst), 0755); err != nil {
-		return err
-	}
-	rawMode := uint32(st.Mode)
-	switch rawMode & unix.S_IFMT {
-	case unix.S_IFLNK:
-		target, err := os.Readlink(src)
-		if err != nil {
-			return err
-		}
-		_ = os.Remove(dst)
-		if err := os.Symlink(target, dst); err != nil {
-			return err
-		}
-		applyStatMetadata(dst, st)
-		return nil
-
-	case unix.S_IFIFO:
-		_ = os.Remove(dst)
-		if err := unix.Mkfifo(dst, rawMode&07777); err != nil {
-			return err
-		}
-		applyStatMetadata(dst, st)
-		return nil
-
-	case unix.S_IFCHR, unix.S_IFBLK:
-		_ = os.Remove(dst)
-		if err := mknodSpecial(dst, rawMode, uint64(st.Rdev)); err != nil {
-			return err
-		}
-		applyStatMetadata(dst, st)
-		return nil
-
-	case unix.S_IFREG:
-		in, err := os.Open(src)
-		if err != nil {
-			return err
-		}
-		defer in.Close()
-
-		tmpDst := fmt.Sprintf("%s.kerr_tmp_%d", dst, os.Getpid())
-		out, err := os.OpenFile(tmpDst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, os.FileMode(rawMode&0777))
-		if err != nil {
-			return err
-		}
-		if _, err := io.Copy(out, in); err != nil {
-			_ = out.Close()
-			_ = os.Remove(tmpDst)
-			return err
-		}
-		if err := out.Sync(); err != nil {
-			_ = out.Close()
-			_ = os.Remove(tmpDst)
-			return err
-		}
-		if err := out.Close(); err != nil {
-			_ = os.Remove(tmpDst)
-			return err
-		}
-		applyStatMetadata(tmpDst, st)
-		if err := os.Rename(tmpDst, dst); err != nil {
-			_ = os.Remove(tmpDst)
-			return err
-		}
-		return nil
-
-	default:
-		return nil
-	}
-}
-
-// commitNode merges/moves a verified staged entry (file, symlink, or directory tree) onto dst,
-// preserving untouched sibling files inside existing target directories during incremental restores.
-func commitNode(src, dst string, count *int) error {
-	var st unix.Stat_t
-	if err := unix.Lstat(src, &st); err != nil {
-		if errors.Is(err, unix.ENOENT) {
-			return nil
-		}
-		return fmt.Errorf("lstat staged path %s: %w", src, err)
-	}
-
-	rawMode := uint32(st.Mode)
-	if (rawMode & unix.S_IFMT) != unix.S_IFDIR {
-		if err := os.MkdirAll(filepath.Dir(dst), 0755); err != nil {
-			return err
-		}
-		savedFlags := prepareOverwriteFlags(src, dst, &st)
-		if dstInfo, err := os.Lstat(dst); err == nil && dstInfo.IsDir() {
-			if rmErr := os.Remove(dst); rmErr != nil {
-				return fmt.Errorf("cannot overwrite non-empty directory %s with non-directory: %w", dst, rmErr)
-			}
-		}
-		if err := os.Rename(src, dst); err != nil {
-			if errors.Is(err, unix.EXDEV) {
-				if cErr := copySingleFileCrossFS(src, dst, &st); cErr != nil {
-					return cErr
-				}
-				_ = os.Remove(src)
-			} else {
-				return fmt.Errorf("commit %s -> %s: %w", src, dst, err)
-			}
-		}
-		restoreCommittedFlags(dst, &st, savedFlags)
-		if count != nil {
-			*count++
-		}
-		return nil
-	}
-
-	savedFlags := prepareOverwriteFlags(src, dst, &st)
-	if dstInfo, err := os.Lstat(dst); err == nil && !dstInfo.IsDir() {
-		if rmErr := os.Remove(dst); rmErr != nil {
-			return fmt.Errorf("replace file %s with directory: %w", dst, rmErr)
-		}
-	}
-	if err := os.MkdirAll(dst, os.FileMode(rawMode&0777)); err != nil {
-		return fmt.Errorf("mkdir %s: %w", dst, err)
-	}
-
-	entries, err := os.ReadDir(src)
-	if err != nil {
-		return fmt.Errorf("readdir staged %s: %w", src, err)
-	}
-	for _, de := range entries {
-		name := de.Name()
-		if name == "restoresymtable" ||
-			name == ".zfs" ||
-			name == ".snap" ||
-			name == ".kerr_snaps" ||
-			strings.HasPrefix(name, "xfsrestorehousekeeping") ||
-			strings.HasPrefix(name, ".kerr_btrfs_snap_") {
-			continue
-		}
-		if err := commitNode(filepath.Join(src, name), filepath.Join(dst, name), count); err != nil {
-			return err
-		}
-	}
-	applyStatMetadata(dst, &st)
-	restoreCommittedFlags(dst, &st, savedFlags)
-	return nil
-}
-
 func resolveNewPathTarget(mountPoint, relPath, rawDest string, multiItem bool) string {
 	dest := strings.TrimSpace(rawDest)
 	origFull := filepath.Join(mountPoint, relPath)
@@ -2537,7 +2372,7 @@ func (e *Engine) stepJob(ctx context.Context, id string, onProgress func(Restore
 	}
 	defer closeZstd()
 
-	// Peek 512-byte decompressed header (without consuming bytes) so each OS auto-selects restore, xfsrestore, or tar.
+	// Peek 512-byte decompressed header (without consuming bytes) so each OS auto-selects restore, xfsrestore, or PAX tar.
 	peekReader := bufio.NewReaderSize(zstdDec, 64*1024)
 	magicHeader, peekErr := peekReader.Peek(512)
 	if len(magicHeader) == 0 && peekErr != nil && peekErr != io.EOF {
@@ -2560,40 +2395,6 @@ func (e *Engine) stepJob(ctx context.Context, id string, onProgress func(Restore
 		notify(snap)
 		return err
 	}
-
-	resStdinR, resStdinW, err := os.Pipe()
-	if err != nil {
-		snap = e.updateJob(id, true, func(j *RestoreJob) {
-			j.Status = JobFailed
-			j.Error = err.Error()
-			j.Message = "Failed to create restore stdin pipe"
-		})
-		notify(snap)
-		return err
-	}
-	restoreCmd.Stdin = resStdinR
-	var restoreStderr bytes.Buffer
-	restoreCmd.Stderr = &restoreStderr
-
-	if err := restoreCmd.Start(); err != nil {
-		_ = resStdinR.Close()
-		_ = resStdinW.Close()
-		snap = e.updateJob(id, true, func(j *RestoreJob) {
-			j.Status = JobFailed
-			j.Error = err.Error()
-			j.Message = "Failed to start restore tool"
-		})
-		notify(snap)
-		return err
-	}
-	_ = resStdinR.Close()
-
-	copyErrCh := make(chan error, 1)
-	go func() {
-		_, cErr := io.Copy(resStdinW, peekReader)
-		_ = resStdinW.Close()
-		copyErrCh <- cErr
-	}()
 
 	stopProg := make(chan struct{})
 	var progWG sync.WaitGroup
@@ -2623,36 +2424,95 @@ func (e *Engine) stepJob(ctx context.Context, id string, onProgress func(Restore
 		}
 	}()
 
-	restoreWaitErr := restoreCmd.Wait()
-	copyErr := <-copyErrCh
-	closeZstd()
-
-	if restoreWaitErr != nil && !IsBenignRestoreExit(restoreCmd, restoreWaitErr, restoreStderr.String(), jobSnap.MarkedPaths, jobSnap.FullSnapshot) {
-		close(stopProg)
-		progWG.Wait()
-		errMsg := fmt.Errorf("%s failed: %w (%s)", filepath.Base(restoreCmd.Path), restoreWaitErr, strings.TrimSpace(restoreStderr.String()))
-		if copyErr != nil && !errors.Is(copyErr, io.ErrClosedPipe) && !errors.Is(copyErr, unix.EPIPE) {
-			errMsg = fmt.Errorf("%v (stream error: %v)", errMsg, copyErr)
+	if restoreCmd == nil {
+		extractErr := ExtractPAXToStage(ctx, peekReader, stageDir, jobSnap.MarkedPaths, jobSnap.FullSnapshot)
+		if extractErr == nil {
+			if _, drainErr := io.Copy(io.Discard, peekReader); drainErr != nil && !isBrokenPipeErr(drainErr) {
+				extractErr = drainErr
+			}
 		}
-		snap = e.updateJob(id, true, func(j *RestoreJob) {
-			j.Status = JobFailed
-			j.Error = errMsg.Error()
-			j.Message = "Staging extraction failed; live filesystem untouched"
-		})
-		notify(snap)
-		return errMsg
-	}
+		closeZstd()
+		if extractErr != nil {
+			close(stopProg)
+			progWG.Wait()
+			snap = e.updateJob(id, true, func(j *RestoreJob) {
+				j.Status = JobFailed
+				j.Error = extractErr.Error()
+				j.Message = "Staging extraction failed; live filesystem untouched"
+			})
+			notify(snap)
+			return extractErr
+		}
+	} else {
+		resStdinR, resStdinW, pErr := os.Pipe()
+		if pErr != nil {
+			close(stopProg)
+			progWG.Wait()
+			snap = e.updateJob(id, true, func(j *RestoreJob) {
+				j.Status = JobFailed
+				j.Error = pErr.Error()
+				j.Message = "Failed to create restore stdin pipe"
+			})
+			notify(snap)
+			return pErr
+		}
+		restoreCmd.Stdin = resStdinR
+		var restoreStderr bytes.Buffer
+		restoreCmd.Stderr = &restoreStderr
 
-	if copyErr != nil && !errors.Is(copyErr, io.ErrClosedPipe) && !errors.Is(copyErr, unix.EPIPE) {
-		close(stopProg)
-		progWG.Wait()
-		snap = e.updateJob(id, true, func(j *RestoreJob) {
-			j.Status = JobFailed
-			j.Error = copyErr.Error()
-			j.Message = "Stream decompression error; staging discarded"
-		})
-		notify(snap)
-		return copyErr
+		if sErr := restoreCmd.Start(); sErr != nil {
+			_ = resStdinR.Close()
+			_ = resStdinW.Close()
+			close(stopProg)
+			progWG.Wait()
+			snap = e.updateJob(id, true, func(j *RestoreJob) {
+				j.Status = JobFailed
+				j.Error = sErr.Error()
+				j.Message = "Failed to start restore tool"
+			})
+			notify(snap)
+			return sErr
+		}
+		_ = resStdinR.Close()
+
+		copyErrCh := make(chan error, 1)
+		go func() {
+			_, cErr := io.Copy(resStdinW, peekReader)
+			_ = resStdinW.Close()
+			copyErrCh <- cErr
+		}()
+
+		restoreWaitErr := restoreCmd.Wait()
+		copyErr := <-copyErrCh
+		closeZstd()
+
+		if restoreWaitErr != nil && !IsBenignRestoreExit(restoreCmd, restoreWaitErr, restoreStderr.String(), jobSnap.MarkedPaths, jobSnap.FullSnapshot) {
+			close(stopProg)
+			progWG.Wait()
+			errMsg := fmt.Errorf("%s failed: %w (%s)", filepath.Base(restoreCmd.Path), restoreWaitErr, strings.TrimSpace(restoreStderr.String()))
+			if copyErr != nil && !isBrokenPipeErr(copyErr) {
+				errMsg = fmt.Errorf("%v (stream error: %v)", errMsg, copyErr)
+			}
+			snap = e.updateJob(id, true, func(j *RestoreJob) {
+				j.Status = JobFailed
+				j.Error = errMsg.Error()
+				j.Message = "Staging extraction failed; live filesystem untouched"
+			})
+			notify(snap)
+			return errMsg
+		}
+
+		if copyErr != nil && !isBrokenPipeErr(copyErr) {
+			close(stopProg)
+			progWG.Wait()
+			snap = e.updateJob(id, true, func(j *RestoreJob) {
+				j.Status = JobFailed
+				j.Error = copyErr.Error()
+				j.Message = "Stream decompression error; staging discarded"
+			})
+			notify(snap)
+			return copyErr
+		}
 	}
 
 	// 3. Enforce full-object HMAC-SHA256 authenticity BEFORE moving any staged file into place.
