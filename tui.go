@@ -2429,29 +2429,40 @@ func (s *tuiState) renderBrowser(out *strings.Builder, cfg *Config, cols int) {
 	}
 
 	snap := s.activeSnap
+	markedCnt, markedBytes := 0, int64(0)
+	if s.catalogTree != nil {
+		markedCnt, markedBytes = s.catalogTree.MarkedSummary()
+	}
+	markedPlain := fmt.Sprintf("%d items (%s)", markedCnt, FormatBytes(markedBytes))
+
 	modeBadge := YELLOW + BOLD + "OVERWRITE" + RESET
 	if s.restoreMode == RestoreModeNewPath {
 		d := s.restoreDest
 		if d == "" {
 			d = "(prompt on restore)"
 		}
-		modeBadge = LIME + BOLD + "NEW_PATH -> " + trimDisplayWidth(d, 24) + RESET
+		destUsed := 7 + 12 + 9 + len(s.restoreTier) + 11 + len(markedPlain)
+		destBudget := min(24, max(8, maxCols-destUsed))
+		modeBadge = LIME + BOLD + "NEW_PATH -> " + trimDisplayWidth(d, destBudget) + RESET
 	}
 	srcBadge := "AUTO"
 	if s.restoreSlotPin > 0 {
 		srcBadge = fmt.Sprintf("T%d", s.restoreSlotPin)
 	}
-	markedCnt, markedBytes := 0, int64(0)
-	if s.catalogTree != nil {
-		markedCnt, markedBytes = s.catalogTree.MarkedSummary()
-	}
 
-	out.WriteString(fmt.Sprintf("%sMount:%s %-10s │ %sDate [%d/%d]:%s %s%s (L%d)%s │ %s │ %sSrc:%s %s │ %sTier:%s %s\n",
-		BOLD, RESET, trimDisplayWidth(snap.Meta.MountGuess, 10), BOLD, s.browserSnapIdx+1, len(s.browserMountSnaps), RESET,
+	mntBudget := 10
+	if maxCols < 90 {
+		mntBudget = 8
+	}
+	mntCell := trimDisplayWidth(snap.Meta.MountGuess, mntBudget)
+	mntPad := max(0, mntBudget-displayWidth(mntCell))
+
+	out.WriteString(fmt.Sprintf("%sMount:%s %s%s │ %sDate [%d/%d]:%s %s%s (L%d)%s │ %s │ %sSrc:%s %s\n",
+		BOLD, RESET, mntCell, strings.Repeat(" ", mntPad), BOLD, s.browserSnapIdx+1, len(s.browserMountSnaps), RESET,
 		CYAN+BOLD, snap.Meta.Timestamp.Format("2006-01-02 15:04:05"), snap.Meta.Level, RESET,
-		formatGlacierBadge(snap.GlacierState), DIM, RESET, srcBadge, DIM, RESET, s.restoreTier))
-	out.WriteString(fmt.Sprintf("%sMode :%s %s │ %sMarked:%s %s%d items (%s)%s",
-		BOLD, RESET, modeBadge, BOLD, RESET, LIME+BOLD, markedCnt, FormatBytes(markedBytes), RESET))
+		formatGlacierBadge(snap.GlacierState), DIM, RESET, srcBadge))
+	out.WriteString(fmt.Sprintf("%sMode :%s %s │ %sTier:%s %s │ %sMarked:%s %s%s%s",
+		BOLD, RESET, modeBadge, DIM, RESET, s.restoreTier, BOLD, RESET, LIME+BOLD, markedPlain, RESET))
 	if s.filterText != "" {
 		out.WriteString(fmt.Sprintf(" │ %s[FILTER: /%s]%s", YELLOW, sanitizeDisplay(s.filterText), RESET))
 	}
@@ -2553,12 +2564,12 @@ func (s *tuiState) renderBrowser(out *strings.Builder, cfg *Config, cols int) {
 		DIM, metaSuffix, RESET))
 
 	history := s.eng.FileHistory(s.browserMountSnaps, sel.RelPath)
-	startIdx := max(0, min(s.browserSnapIdx-2, len(history)-5))
-	endIdx := min(len(history), startIdx+5)
-	var chips []string
-	usedCols := 19
-	for i := startIdx; i < endIdx; i++ {
-		h := history[i]
+	const versionsPrefixCols = 19 // display width of "[ VERSIONS ([/]) ] "
+	const maxVersionChips = 5
+
+	plainChips := make([]string, len(history))
+	styledChips := make([]string, len(history))
+	for i, h := range history {
 		stTag := "?"
 		if h.CatalogLoaded {
 			if !h.Present {
@@ -2569,20 +2580,51 @@ func (s *tuiState) renderBrowser(out *strings.Builder, cfg *Config, cols int) {
 				stTag = FormatBytes(h.Entry.Size)
 			}
 		}
-		plainChip := fmt.Sprintf("[%s L%d: %s]", h.Snapshot.Meta.Timestamp.Format("01-02 15:04"), h.Snapshot.Meta.Level, stTag)
-		if len(chips) > 0 && usedCols+1+len(plainChip) > maxCols {
-			break
-		}
-		usedCols += 1 + len(plainChip)
-		var styled string
+		plain := fmt.Sprintf("[%s L%d: %s]", h.Snapshot.Meta.Timestamp.Format("01-02 15:04"), h.Snapshot.Meta.Level, stTag)
+		plainChips[i] = plain
 		if i == s.browserSnapIdx {
-			styled = WHITE_BG + BOLD + plainChip + RESET
+			styledChips[i] = WHITE_BG + BOLD + plain + RESET
 		} else if h.CatalogLoaded && h.Present {
-			styled = LIME + plainChip + RESET
+			styledChips[i] = LIME + plain + RESET
 		} else {
-			styled = DIM + plainChip + RESET
+			styledChips[i] = DIM + plain + RESET
 		}
-		chips = append(chips, styled)
+	}
+
+	var chips []string
+	if len(history) > 0 {
+		anchor := s.browserSnapIdx
+		if anchor < 0 {
+			anchor = 0
+		} else if anchor >= len(history) {
+			anchor = len(history) - 1
+		}
+		left, right := anchor, anchor
+		usedCols := versionsPrefixCols + len(plainChips[anchor])
+
+		for (right - left + 1) < maxVersionChips {
+			progressed := false
+			if left > 0 && (right-left+1) < maxVersionChips {
+				w := 1 + len(plainChips[left-1])
+				if usedCols+w <= maxCols {
+					left--
+					usedCols += w
+					progressed = true
+				}
+			}
+			if right+1 < len(history) && (right-left+1) < maxVersionChips {
+				w := 1 + len(plainChips[right+1])
+				if usedCols+w <= maxCols {
+					right++
+					usedCols += w
+					progressed = true
+				}
+			}
+			if !progressed {
+				break
+			}
+		}
+		chips = styledChips[left : right+1]
 	}
 	out.WriteString(fmt.Sprintf("%s[ VERSIONS ([/]) ]%s %s\n", BOLD, RESET, strings.Join(chips, " ")))
 }
