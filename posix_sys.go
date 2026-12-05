@@ -4,8 +4,11 @@ package main
 
 import (
 	"archive/tar"
+	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
@@ -26,6 +29,8 @@ const (
 	DefaultDBDir      = "/var/db/kerr"
 	DefaultLockFile   = "/var/run/kerr.lock"
 	DefaultLogFile    = "/var/log/kerr"
+
+	recommendedPeerUser = "_kerr"
 )
 
 // FileLock wraps an exclusive non-blocking flock(2) handle.
@@ -75,6 +80,223 @@ func (l *FileLock) Release() error {
 	err := l.file.Close()
 	l.file = nil
 	return err
+}
+
+func isPrivilegedRuntime() bool {
+	return os.Geteuid() == 0
+}
+
+// hasLocalConfigAccess reports whether the current process is root or owns cfg.EffectiveConfigDir()
+// (allowing non-root unit tests and `-f /tmp/...` smoke tests to manage keys/escrow while keeping `_kerr`
+// locked out of root-owned `/etc/kerr.d`).
+func hasLocalConfigAccess(cfg *Config) bool {
+	if isPrivilegedRuntime() {
+		return true
+	}
+	if cfg == nil {
+		return false
+	}
+	euid := uint32(os.Geteuid())
+	cur := filepath.Clean(cfg.EffectiveConfigDir())
+	for {
+		var st unix.Stat_t
+		if err := unix.Stat(cur, &st); err == nil {
+			return st.Uid == euid
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return false
+		}
+		cur = parent
+	}
+}
+
+func lookupRecommendedPeerUser() (uid, gid int, ok bool) {
+	raw, err := os.ReadFile("/etc/passwd")
+	if err != nil {
+		return 0, 0, false
+	}
+	sc := bufio.NewScanner(bytes.NewReader(raw))
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		parts := strings.Split(line, ":")
+		if len(parts) < 4 || parts[0] != recommendedPeerUser {
+			continue
+		}
+		u, uErr := strconv.Atoi(parts[2])
+		g, gErr := strconv.Atoi(parts[3])
+		if uErr == nil && gErr == nil && u > 0 && g >= 0 {
+			return u, g, true
+		}
+	}
+	return 0, 0, false
+}
+
+// ensurePeersStoragePerms ensures `/var/db/kerr/peers` is 0700 and accessible to `_kerr` when that account exists,
+// setting `/var/db/kerr` to 0711 (traverse-only) while keeping `jobs/` and `<client>/` 0700 root-only.
+func ensurePeersStoragePerms(cfg *Config) error {
+	peersDir := cfg.PeersDir()
+	if err := os.MkdirAll(peersDir, 0700); err != nil {
+		return fmt.Errorf("mkdir %s: %w", peersDir, err)
+	}
+	if !isPrivilegedRuntime() {
+		return nil
+	}
+	uid, gid, hasPeerUser := lookupRecommendedPeerUser()
+	if !hasPeerUser {
+		_ = os.Chmod(peersDir, 0700)
+		return nil
+	}
+	_ = os.Chmod(cfg.EffectiveDBDir(), 0711)
+	_ = os.Chown(peersDir, uid, gid)
+	_ = os.Chmod(peersDir, 0700)
+
+	entries, err := os.ReadDir(peersDir)
+	if err == nil {
+		for _, de := range entries {
+			if de.IsDir() {
+				continue
+			}
+			full := filepath.Join(peersDir, de.Name())
+			_ = os.Lchown(full, uid, gid)
+			_ = os.Chmod(full, 0600)
+		}
+	}
+	return nil
+}
+
+func fixPeerArtifactOwner(path string) {
+	if !isPrivilegedRuntime() {
+		_ = os.Chmod(path, 0600)
+		return
+	}
+	if uid, gid, ok := lookupRecommendedPeerUser(); ok {
+		_ = os.Lchown(path, uid, gid)
+	}
+	_ = os.Chmod(path, 0600)
+}
+
+func buildPrivHelperCmds(ctx context.Context, selfBin, configPath string) ([]*exec.Cmd, error) {
+	if strings.TrimSpace(selfBin) == "" {
+		exe, err := os.Executable()
+		if err != nil {
+			return nil, fmt.Errorf("resolve kerr executable: %w", err)
+		}
+		selfBin = exe
+	}
+
+	var kerrArgs []string
+	cleanCfg := strings.TrimSpace(configPath)
+	if cleanCfg != "" && filepath.Clean(cleanCfg) != DefaultConfigFile {
+		kerrArgs = append(kerrArgs, "-f", cleanCfg)
+	}
+	kerrArgs = append(kerrArgs, "--peer-priv")
+
+	type escalator struct {
+		paths []string
+		flags []string
+	}
+	candidates := []escalator{
+		{paths: []string{"/usr/bin/doas", "/usr/local/bin/doas"}, flags: []string{"-n"}},
+		{paths: []string{"/usr/bin/sudo", "/usr/local/bin/sudo", "/usr/pkg/bin/sudo", "/opt/ooce/bin/sudo", "/opt/local/bin/sudo"}, flags: []string{"-n"}},
+		{paths: []string{"/usr/bin/pfexec"}, flags: nil},
+	}
+
+	seen := make(map[string]bool)
+	var cmds []*exec.Cmd
+	for _, cand := range candidates {
+		for _, p := range cand.paths {
+			st, err := os.Stat(p)
+			if err != nil || st.IsDir() || (st.Mode()&0111) == 0 {
+				continue
+			}
+			canon := p
+			if resolved, rErr := filepath.EvalSymlinks(p); rErr == nil && resolved != "" {
+				canon = resolved
+			}
+			if seen[canon] {
+				continue
+			}
+			seen[canon] = true
+			args := append([]string(nil), cand.flags...)
+			args = append(args, selfBin)
+			args = append(args, kerrArgs...)
+			cmd := exec.CommandContext(ctx, p, args...)
+			cmd.SysProcAttr = &unix.SysProcAttr{Setsid: true}
+			cmds = append(cmds, cmd)
+		}
+	}
+	if len(cmds) == 0 {
+		return nil, errors.New("no non-interactive privilege escalator (doas, sudo, or pfexec) found for kerr --peer-priv")
+	}
+	return cmds, nil
+}
+
+func ignoreHangupSignal() {
+	signal.Ignore(unix.SIGHUP)
+}
+
+// spawnDetachedJobWorker launches `kerr --run-job <id>` in a new session with `/dev/null` stdio
+// so closing an inbound SSH `--peer-stdio` pipe never interrupts or hangs an active restore.
+func spawnDetachedJobWorker(selfBin, configPath, jobID string) (int, error) {
+	if strings.TrimSpace(selfBin) == "" {
+		exe, err := os.Executable()
+		if err != nil {
+			return 0, fmt.Errorf("resolve kerr executable: %w", err)
+		}
+		selfBin = exe
+	}
+	devNull, err := os.OpenFile(os.DevNull, os.O_RDWR, 0)
+	if err != nil {
+		return 0, fmt.Errorf("open %s: %w", os.DevNull, err)
+	}
+	defer devNull.Close()
+
+	var args []string
+	cleanCfg := strings.TrimSpace(configPath)
+	if cleanCfg != "" && filepath.Clean(cleanCfg) != DefaultConfigFile {
+		args = append(args, "-f", cleanCfg)
+	}
+	args = append(args, "--run-job", jobID)
+
+	cmd := exec.Command(selfBin, args...)
+	cmd.Stdin = devNull
+	cmd.Stdout = devNull
+	cmd.Stderr = devNull
+	cmd.SysProcAttr = &unix.SysProcAttr{Setsid: true}
+	if err := cmd.Start(); err != nil {
+		return 0, fmt.Errorf("spawn background restore worker: %w", err)
+	}
+	pid := cmd.Process.Pid
+	go func() {
+		_ = cmd.Wait()
+	}()
+	return pid, nil
+}
+
+func terminateWorkerProcessGroup(pid int) error {
+	if pid <= 0 || !isProcessAliveKerr(pid) {
+		return nil
+	}
+	if err := unix.Kill(-pid, unix.SIGTERM); err != nil {
+		_ = unix.Kill(pid, unix.SIGTERM)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if !isProcessAliveKerr(pid) {
+			return nil
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if isProcessAliveKerr(pid) {
+		if err := unix.Kill(-pid, unix.SIGKILL); err != nil {
+			_ = unix.Kill(pid, unix.SIGKILL)
+		}
+	}
+	return nil
 }
 
 // ScanMountChanges walks mnt.MountPoint without crossing filesystem/subvolume/dataset boundaries (-xdev),
@@ -293,11 +515,21 @@ func resolvePlatformSSHBinary() (string, error) {
 }
 
 func buildPlatformSSHCmd(ctx context.Context, sshBin, host string, port int, user, sshKey, remoteCmd string) *exec.Cmd {
+	return buildPlatformPeerSSHCmd(ctx, sshBin, host, port, user, sshKey, "", remoteCmd)
+}
+
+func buildPlatformPeerSSHCmd(ctx context.Context, sshBin, host string, port int, user, sshKey, knownHostsPath, remoteCmd string) *exec.Cmd {
 	args := []string{
+		"-T",
 		"-o", "BatchMode=yes",
 		"-o", "ConnectTimeout=15",
 		"-o", "ServerAliveInterval=15",
 		"-o", "ServerAliveCountMax=3",
+	}
+	if kh := strings.TrimSpace(knownHostsPath); kh != "" && !strings.ContainsAny(kh, " \t\r\n\"'") {
+		if st, err := os.Stat(kh); err == nil && !st.IsDir() {
+			args = append(args, "-o", fmt.Sprintf("UserKnownHostsFile=%s ~/.ssh/known_hosts", kh))
+		}
 	}
 	if port > 0 && port != 22 {
 		args = append(args, "-p", strconv.Itoa(port))
@@ -313,6 +545,88 @@ func buildPlatformSSHCmd(ctx context.Context, sshBin, host string, port int, use
 	cmd := exec.CommandContext(ctx, sshBin, args...)
 	cmd.SysProcAttr = &unix.SysProcAttr{Setsid: true}
 	return cmd
+}
+
+func resolveSSHKeyscanBin() (string, error) {
+	for _, cand := range []string{"/usr/bin/ssh-keyscan", "/usr/local/bin/ssh-keyscan", "/bin/ssh-keyscan"} {
+		if st, err := os.Stat(cand); err == nil && !st.IsDir() && (st.Mode()&0111) != 0 {
+			return cand, nil
+		}
+	}
+	if p, err := exec.LookPath("ssh-keyscan"); err == nil {
+		return p, nil
+	}
+	return "", errors.New("ssh-keyscan binary not found")
+}
+
+func probeSSHHostKeyPlatform(ctx context.Context, host string, port int) (string, string, error) {
+	host = strings.TrimSpace(host)
+	if err := validateSafeSSHToken("host", host); err != nil || host == "" {
+		return "", "", fmt.Errorf("invalid SSH host %q", host)
+	}
+	scanBin, err := resolveSSHKeyscanBin()
+	if err != nil {
+		return "", "", err
+	}
+	args := []string{"-T", "10", "-t", "ed25519,ecdsa,rsa"}
+	if port > 0 && port != 22 {
+		args = append(args, "-p", strconv.Itoa(port))
+	}
+	args = append(args, "--", host)
+
+	out, err := exec.CommandContext(ctx, scanBin, args...).Output()
+	if err != nil && len(out) == 0 {
+		return "", "", fmt.Errorf("ssh-keyscan %s: %w", host, err)
+	}
+
+	type parsedKey struct {
+		prio int
+		kt   string
+		b64  string
+	}
+	var best parsedKey
+	best.prio = 99
+
+	sc := bufio.NewScanner(bytes.NewReader(out))
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) < 3 {
+			continue
+		}
+		kt := fields[1]
+		prio := 50
+		switch {
+		case kt == "ssh-ed25519":
+			prio = 1
+		case strings.HasPrefix(kt, "ecdsa-sha2-"):
+			prio = 2
+		case kt == "ssh-rsa":
+			prio = 3
+		}
+		if prio < best.prio {
+			best = parsedKey{prio: prio, kt: kt, b64: fields[2]}
+		}
+	}
+	if best.b64 == "" {
+		return "", "", fmt.Errorf("no SSH host key returned by %s:%d", host, max(22, port))
+	}
+	blob, err := base64.StdEncoding.DecodeString(best.b64)
+	if err != nil {
+		return "", "", fmt.Errorf("decode SSH host key from %s: %w", host, err)
+	}
+	sum := sha256.Sum256(blob)
+	fp := "SHA256:" + base64.RawStdEncoding.EncodeToString(sum[:]) + " (" + best.kt + ")"
+
+	hostSpec := host
+	if port > 0 && port != 22 {
+		hostSpec = fmt.Sprintf("[%s]:%d", host, port)
+	}
+	knownLine := fmt.Sprintf("%s %s %s", hostSpec, best.kt, best.b64)
+	return fp, knownLine, nil
 }
 
 func parseStatToCatalogEntry(mntPath, relPath, fallbackType string, fallbackIno uint64) CatalogEntry {
@@ -373,21 +687,29 @@ func parseStatToCatalogEntry(mntPath, relPath, fallbackType string, fallbackIno 
 	}
 }
 
-func applyStatMetadata(dst string, st *unix.Stat_t) {
+func applyStatMetadataOpts(dst string, st *unix.Stat_t, sandboxSafe bool) {
 	if st == nil {
 		return
 	}
 	rawMode := uint32(st.Mode)
 	_ = os.Lchown(dst, int(st.Uid), int(st.Gid))
 	if (rawMode & unix.S_IFMT) != unix.S_IFLNK {
-		_ = os.Chmod(dst, os.FileMode(rawMode&07777))
+		permMask := uint32(07777)
+		if sandboxSafe {
+			permMask = 01777
+		}
+		_ = os.Chmod(dst, os.FileMode(rawMode&permMask))
 	}
 	atim, mtim, _ := statTimespecs(st)
 	ts := []unix.Timespec{atim, mtim}
 	_ = unix.UtimesNanoAt(unix.AT_FDCWD, dst, ts, unix.AT_SYMLINK_NOFOLLOW)
 }
 
-func copySingleFileCrossFS(src, dst string, st *unix.Stat_t) error {
+func applyStatMetadata(dst string, st *unix.Stat_t) {
+	applyStatMetadataOpts(dst, st, false)
+}
+
+func copySingleFileCrossFSOpts(src, dst string, st *unix.Stat_t, sandboxSafe bool) error {
 	if err := os.MkdirAll(filepath.Dir(dst), 0755); err != nil {
 		return err
 	}
@@ -402,23 +724,30 @@ func copySingleFileCrossFS(src, dst string, st *unix.Stat_t) error {
 		if err := os.Symlink(target, dst); err != nil {
 			return err
 		}
-		applyStatMetadata(dst, st)
+		applyStatMetadataOpts(dst, st, sandboxSafe)
 		return nil
 
 	case unix.S_IFIFO:
 		_ = os.Remove(dst)
-		if err := unix.Mkfifo(dst, rawMode&07777); err != nil {
+		permMask := uint32(07777)
+		if sandboxSafe {
+			permMask = 0777
+		}
+		if err := unix.Mkfifo(dst, rawMode&permMask); err != nil {
 			return err
 		}
-		applyStatMetadata(dst, st)
+		applyStatMetadataOpts(dst, st, sandboxSafe)
 		return nil
 
 	case unix.S_IFCHR, unix.S_IFBLK:
+		if sandboxSafe {
+			return nil
+		}
 		_ = os.Remove(dst)
 		if err := mknodSpecial(dst, rawMode, uint64(st.Rdev)); err != nil {
 			return err
 		}
-		applyStatMetadata(dst, st)
+		applyStatMetadataOpts(dst, st, false)
 		return nil
 
 	case unix.S_IFREG:
@@ -447,7 +776,7 @@ func copySingleFileCrossFS(src, dst string, st *unix.Stat_t) error {
 			_ = os.Remove(tmpDst)
 			return err
 		}
-		applyStatMetadata(tmpDst, st)
+		applyStatMetadataOpts(tmpDst, st, sandboxSafe)
 		if err := os.Rename(tmpDst, dst); err != nil {
 			_ = os.Remove(tmpDst)
 			return err
@@ -462,6 +791,10 @@ func copySingleFileCrossFS(src, dst string, st *unix.Stat_t) error {
 // commitNode merges/moves a verified staged entry (file, symlink, or directory tree) onto dst,
 // preserving untouched sibling files inside existing target directories during incremental restores.
 func commitNode(src, dst string, count *int) error {
+	return commitNodeOpts(src, dst, false, count)
+}
+
+func commitNodeOpts(src, dst string, sandboxSafe bool, count *int) error {
 	var st unix.Stat_t
 	if err := unix.Lstat(src, &st); err != nil {
 		if errors.Is(err, unix.ENOENT) {
@@ -471,7 +804,12 @@ func commitNode(src, dst string, count *int) error {
 	}
 
 	rawMode := uint32(st.Mode)
-	if (rawMode & unix.S_IFMT) != unix.S_IFDIR {
+	ftype := rawMode & unix.S_IFMT
+	if ftype != unix.S_IFDIR {
+		if sandboxSafe && (ftype == unix.S_IFCHR || ftype == unix.S_IFBLK) {
+			_ = os.Remove(src)
+			return nil
+		}
 		if err := os.MkdirAll(filepath.Dir(dst), 0755); err != nil {
 			return err
 		}
@@ -483,15 +821,19 @@ func commitNode(src, dst string, count *int) error {
 		}
 		if err := os.Rename(src, dst); err != nil {
 			if errors.Is(err, unix.EXDEV) {
-				if cErr := copySingleFileCrossFS(src, dst, &st); cErr != nil {
+				if cErr := copySingleFileCrossFSOpts(src, dst, &st, sandboxSafe); cErr != nil {
 					return cErr
 				}
 				_ = os.Remove(src)
 			} else {
 				return fmt.Errorf("commit %s -> %s: %w", src, dst, err)
 			}
+		} else if sandboxSafe && ftype != unix.S_IFLNK && (rawMode&06000) != 0 {
+			_ = os.Chmod(dst, os.FileMode(rawMode&01777))
 		}
-		restoreCommittedFlags(dst, &st, savedFlags)
+		if !sandboxSafe {
+			restoreCommittedFlags(dst, &st, savedFlags)
+		}
 		if count != nil {
 			*count++
 		}
@@ -522,12 +864,14 @@ func commitNode(src, dst string, count *int) error {
 			strings.HasPrefix(name, ".kerr_btrfs_snap_") {
 			continue
 		}
-		if err := commitNode(filepath.Join(src, name), filepath.Join(dst, name), count); err != nil {
+		if err := commitNodeOpts(filepath.Join(src, name), filepath.Join(dst, name), sandboxSafe, count); err != nil {
 			return err
 		}
 	}
-	applyStatMetadata(dst, &st)
-	restoreCommittedFlags(dst, &st, savedFlags)
+	applyStatMetadataOpts(dst, &st, sandboxSafe)
+	if !sandboxSafe {
+		restoreCommittedFlags(dst, &st, savedFlags)
+	}
 	return nil
 }
 

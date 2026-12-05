@@ -11,7 +11,6 @@ import (
 	"os/signal"
 	"path/filepath"
 	"regexp"
-	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -49,6 +48,7 @@ const (
 	viewBrowser
 	viewJobs
 	viewSettings
+	viewPeers
 	totalViews
 )
 
@@ -103,6 +103,7 @@ const (
 	fieldS3SecretKey
 	fieldLocalPath
 	fieldLocalRequireMount
+	fieldLocalSharedMount
 	fieldSSHHost
 	fieldSSHPort
 	fieldSSHUser
@@ -123,6 +124,7 @@ const (
 	fieldActionTest
 	fieldActionSave
 	fieldActionGenKey
+	fieldActionPeersView
 	fieldActionAbout
 )
 
@@ -190,6 +192,9 @@ type tuiState struct {
 	settingSelected int
 	settingScroll   int
 	pendingField    settingFieldID
+
+	// View 4: Peer Pool, Hybrid Escrow, & Cross-Peer Modals
+	peers tuiPeerState
 
 	// Shared filter & modal prompt
 	filterText   string
@@ -477,7 +482,7 @@ func compactSSLSummary(summary string) string {
 	return strings.Join(strings.Fields(s), " ")
 }
 
-// RunTUI launches the 4-view Kerr terminal console on OpenBSD, FreeBSD, NetBSD, DragonFly, illumos, Linux, or Plan 9.
+// RunTUI launches the 5-view Kerr terminal console on OpenBSD, FreeBSD, NetBSD, DragonFly, illumos, Linux, or Plan 9.
 func RunTUI(ctx context.Context, eng *Engine, initialSlot int) error {
 	sess, err := openRawTTYSession()
 	if err != nil {
@@ -525,6 +530,7 @@ func RunTUI(ctx context.Context, eng *Engine, initialSlot int) error {
 		restoreSlotPin:   initialSlot,
 		cfgDraft:         draft,
 	}
+	st.peers.init(st)
 
 	if rt, err := eng.ResolveSSL(); err == nil {
 		st.sslSummary = compactSSLSummary(rt.Summary())
@@ -539,8 +545,13 @@ func RunTUI(ctx context.Context, eng *Engine, initialSlot int) error {
 	_ = eng.LoadJobs()
 
 	if cfg.ValidateTargets() != nil {
-		st.view = viewSettings
-		st.setStatus("Configure up to 2 backup targets & press 's' to save config.", false)
+		if st.peers.reg != nil && len(st.peers.reg.Peers) > 1 {
+			st.view = viewPeers
+			st.setStatus("No local targets configured — select an Origin peer ('h') or configure targets in View 4.", false)
+		} else {
+			st.view = viewSettings
+			st.setStatus("Configure up to 2 backup targets (View 4) or enroll peers (View 5) & press 's' to save.", false)
+		}
 	} else {
 		st.triggerRefreshSnapshots(true)
 		st.triggerPollJobs(true)
@@ -556,6 +567,8 @@ func RunTUI(ctx context.Context, eng *Engine, initialSlot int) error {
 
 	renderTick := time.NewTicker(250 * time.Millisecond)
 	defer renderTick.Stop()
+	jobWatchTick := time.NewTicker(1500 * time.Millisecond)
+	defer jobWatchTick.Stop()
 	thawTick := time.NewTicker(60 * time.Second)
 	defer thawTick.Stop()
 
@@ -592,9 +605,31 @@ func RunTUI(ctx context.Context, eng *Engine, initialSlot int) error {
 				return nil
 			}
 			st.renderFrame(tty, false)
+		case <-jobWatchTick.C:
+			if st.view == viewJobs && st.busyLabel == "" {
+				curHost := st.peers.effectiveJobsHost(st)
+				if curHost == st.eng.ConfigSnapshot().EffectiveClient() {
+					_ = st.eng.LoadJobs()
+					st.renderFrame(tty, false)
+				} else {
+					hasActive := false
+					for _, j := range st.peers.remoteJobs {
+						if !j.IsTerminal() && j.Status != JobThawing {
+							hasActive = true
+							break
+						}
+					}
+					if hasActive {
+						st.peers.triggerRefreshPeerJobs(st, false, true)
+					}
+				}
+			}
 		case <-thawTick.C:
 			if st.eng.ConfigSnapshot().ValidateTargets() == nil {
 				st.triggerPollJobs(true)
+			}
+			if st.view == viewJobs && st.peers.effectiveJobsHost(st) != st.eng.ConfigSnapshot().EffectiveClient() {
+				st.peers.triggerRefreshPeerJobs(st, false, true)
 			}
 		case <-renderTick.C:
 			st.renderFrame(tty, false)
@@ -608,13 +643,7 @@ func (s *tuiState) setStatus(msg string, isErr bool) {
 }
 
 func (s *tuiState) refreshKeyFP() {
-	km, err := s.eng.EnsureKeyForClient(s.activeClient, false)
-	if err != nil {
-		s.keyFP = "NO-KEY"
-		return
-	}
-	s.keyFP = km.Fingerprint()
-	km.Wipe()
+	s.peers.refreshActiveKeyFP(s)
 }
 
 func (s *tuiState) refreshSSLSummary() {
@@ -639,6 +668,23 @@ func (s *tuiState) syncDraftToEngine() {
 }
 
 func (s *tuiState) headerTargetDisplay(cfg *Config) string {
+	selfClient := cfg.EffectiveClient()
+	orig := s.activeClient
+	if orig == "" {
+		orig = selfClient
+	}
+	if orig != selfClient {
+		lbl := s.peers.originHeaderLabel(s, cfg)
+		if tCfgs, err := s.eng.ResolveTargetConfigsForOrigin(orig, nil); err == nil && len(tCfgs) > 0 {
+			slot := s.activeTargetSlot
+			if slot < 1 || slot > len(tCfgs) {
+				slot = 1
+			}
+			return lbl + " " + tCfgs[slot-1].DisplayURI(orig)
+		}
+		return lbl
+	}
+
 	targets, err := cfg.ConfiguredTargets()
 	if err != nil || len(targets) == 0 {
 		return "(no target configured)"
@@ -693,77 +739,20 @@ func clampViewport(sel, scroll, total, height int) (int, int) {
 // --- ASYNC OPERATIONS ---
 
 func (s *tuiState) triggerRefreshSnapshots(probeRestore bool) {
-	cfg := s.eng.ConfigSnapshot()
-	targets, err := cfg.ActiveTargets()
-	if err != nil {
-		s.setStatus(err.Error(), true)
-		return
-	}
-	if s.activeTargetSlot < 1 || s.activeTargetSlot > len(targets) {
-		s.activeTargetSlot = 1
-	}
-	slot := s.activeTargetSlot
-	client := s.activeClient
-	mounts := append([]MountInfo(nil), s.localMounts...)
-	uri := targets[slot-1].DisplayURI(client)
-	s.busyLabel = fmt.Sprintf("Querying target %d (%s) ...", slot, uri)
-
-	go func() {
-		opCtx, cancel := context.WithTimeout(s.ctx, 45*time.Second)
-		defer cancel()
-		stores, err := s.eng.SelectStores(opCtx, slot)
-		if err != nil || len(stores) == 0 {
-			msg := "target unavailable"
-			if err != nil {
-				msg = err.Error()
-			}
-			s.post(func(st *tuiState) { st.busyLabel = ""; st.setStatus(msg, true) })
-			return
-		}
-		store := stores[0]
-		clients, _ := store.ListClients(opCtx)
-		snaps, err := store.ListSnapshots(opCtx, client, mounts, probeRestore)
-		s.post(func(st *tuiState) {
-			st.busyLabel = ""
-			if err != nil {
-				st.setStatus(err.Error(), true)
-				return
-			}
-			if len(clients) > 0 {
-				st.knownClients = clients
-			}
-			st.snapshots = snaps
-			seen := make(map[string]bool)
-			var ms []string
-			for _, sn := range snaps {
-				if sn.Meta.MountGuess != "" && !seen[sn.Meta.MountGuess] {
-					seen[sn.Meta.MountGuess] = true
-					ms = append(ms, sn.Meta.MountGuess)
-				}
-			}
-			sort.Strings(ms)
-			if len(ms) > 9 {
-				ms = ms[:9]
-			}
-			st.mountSnaps = ms
-			st.refreshKeyFP()
-			st.setStatus(fmt.Sprintf("Loaded %d snapshots from target %d (%s)", len(snaps), slot, strings.ToUpper(store.Driver())), false)
-		})
-	}()
+	s.peers.triggerRefreshOriginSnapshots(s, probeRestore, false)
 }
 
 func (s *tuiState) cycleActiveTargetSlot() {
-	cfg := s.eng.ConfigSnapshot()
-	targets, err := cfg.ActiveTargets()
+	tCfgs, err := s.eng.ResolveTargetConfigsForOrigin(s.activeClient, nil)
 	if err != nil {
 		s.setStatus(err.Error(), true)
 		return
 	}
-	if len(targets) <= 1 {
-		s.setStatus("Only 1 active target configured (configure Slot 2 in View 4).", false)
+	if len(tCfgs) <= 1 {
+		s.setStatus("Only 1 active target configured for "+s.activeClient+".", false)
 		return
 	}
-	s.activeTargetSlot = (s.activeTargetSlot % len(targets)) + 1
+	s.activeTargetSlot = (s.activeTargetSlot % len(tCfgs)) + 1
 	s.timelineSelected = 0
 	s.timelineScroll = 0
 	s.triggerRefreshSnapshots(true)
@@ -816,69 +805,7 @@ func (s *tuiState) captureTreeState() {
 }
 
 func (s *tuiState) openSnapshotInBrowser(snap SnapshotRecord, anchorPath string) {
-	var sameMount []SnapshotRecord
-	for _, cand := range s.snapshots {
-		if cand.Meta.MountSlug == snap.Meta.MountSlug {
-			sameMount = append(sameMount, cand)
-		}
-	}
-	if len(sameMount) == 0 {
-		sameMount = []SnapshotRecord{snap}
-	}
-	idx := 0
-	for i, cand := range sameMount {
-		if cand.Meta.BaseName == snap.Meta.BaseName {
-			idx = i
-			break
-		}
-	}
-
-	if s.activeSnap != nil && s.activeSnap.Meta.MountSlug == snap.Meta.MountSlug && s.catalogTree != nil {
-		s.captureTreeState()
-	} else {
-		s.expandedRelPaths = make(map[string]bool)
-		s.savedMarks = make(map[string]bool)
-	}
-
-	s.browserMountSnaps = sameMount
-	s.browserSnapIdx = idx
-	cp := snap
-	s.activeSnap = &cp
-	s.view = viewBrowser
-	if s.promptMode != promptFilter {
-		s.filterText = ""
-	}
-
-	if entries, ok := s.eng.CachedCatalogEntries(snap.Meta.BaseName); ok {
-		s.applyLoadedCatalog(snap, entries, anchorPath)
-		s.prefetchAdjacentCatalogs()
-		return
-	}
-
-	prefSlot := snap.TargetSlot
-	if prefSlot <= 0 {
-		prefSlot = s.activeTargetSlot
-	}
-	s.busyLabel = fmt.Sprintf("Fetching & verifying catalog %s ...", snap.Meta.ListFile)
-	go func() {
-		opCtx, cancel := context.WithTimeout(s.ctx, 45*time.Second)
-		defer cancel()
-		entries, err := s.eng.LoadCatalog(opCtx, snap.Meta, prefSlot)
-		s.post(func(st *tuiState) {
-			st.busyLabel = ""
-			if err != nil {
-				st.catalogTree = nil
-				st.visibleNodes = nil
-				st.setStatus("Catalog load error: "+err.Error(), true)
-				return
-			}
-			if st.activeSnap != nil && st.activeSnap.Meta.BaseName == snap.Meta.BaseName {
-				st.applyLoadedCatalog(snap, entries, anchorPath)
-				st.setStatus(fmt.Sprintf("HMAC verified & loaded %d entries (%s)", len(entries), snap.Meta.BaseName), false)
-				st.prefetchAdjacentCatalogs()
-			}
-		})
-	}()
+	s.peers.openSnapshotInBrowserPeerAware(s, snap, anchorPath)
 }
 
 func (s *tuiState) applyLoadedCatalog(snap SnapshotRecord, entries []CatalogEntry, anchorPath string) {
@@ -935,61 +862,6 @@ func (s *tuiState) refreshVisibleNodes(anchorPath string) {
 	s.browserSelected, s.browserScroll = clampViewport(s.browserSelected, s.browserScroll, len(s.visibleNodes), s.browserTreeRows())
 }
 
-func (s *tuiState) prefetchAdjacentCatalogs() {
-	type req struct {
-		meta ArchiveMeta
-		slot int
-	}
-	var items []req
-	for _, off := range []int{-1, 1, -2, 2} {
-		idx := s.browserSnapIdx + off
-		if idx >= 0 && idx < len(s.browserMountSnaps) {
-			c := s.browserMountSnaps[idx]
-			if c.HasAuthenticatedCatalog() {
-				if _, ok := s.eng.CachedCatalogEntries(c.Meta.BaseName); !ok {
-					items = append(items, req{meta: c.Meta, slot: c.TargetSlot})
-				}
-			}
-		}
-	}
-	if len(items) == 0 {
-		return
-	}
-	go func() {
-		for _, it := range items {
-			opCtx, cancel := context.WithTimeout(s.ctx, 20*time.Second)
-			_, _ = s.eng.LoadCatalog(opCtx, it.meta, it.slot)
-			cancel()
-		}
-		s.post(func(_ *tuiState) {})
-	}()
-}
-
-func (s *tuiState) preloadAllMountCatalogs() {
-	if len(s.browserMountSnaps) == 0 {
-		return
-	}
-	snaps := append([]SnapshotRecord(nil), s.browserMountSnaps...)
-	s.busyLabel = fmt.Sprintf("Preloading %d snapshot catalogs...", len(snaps))
-	go func() {
-		loaded := 0
-		for _, sn := range snaps {
-			if !sn.HasAuthenticatedCatalog() {
-				continue
-			}
-			opCtx, cancel := context.WithTimeout(s.ctx, 25*time.Second)
-			if _, err := s.eng.LoadCatalog(opCtx, sn.Meta, sn.TargetSlot); err == nil {
-				loaded++
-			}
-			cancel()
-		}
-		s.post(func(st *tuiState) {
-			st.busyLabel = ""
-			st.setStatus(fmt.Sprintf("Cached & HMAC-verified %d/%d catalogs for %s", loaded, len(snaps), snaps[0].Meta.MountGuess), false)
-		})
-	}()
-}
-
 func (s *tuiState) stepSnapshotDate(delta int) {
 	if len(s.browserMountSnaps) <= 1 {
 		s.setStatus("Only 1 snapshot available for this mountpoint.", false)
@@ -1012,47 +884,11 @@ func (s *tuiState) stepSnapshotDate(delta int) {
 }
 
 func (s *tuiState) triggerThawSnapshot(snap SnapshotRecord) {
-	slot := snap.TargetSlot
-	if slot <= 0 {
-		slot = s.activeTargetSlot
-	}
-	tier := s.restoreTier
-	s.busyLabel = fmt.Sprintf("Checking / submitting thaw on target %d for %s ...", slot, snap.Meta.DataFile)
-	go func() {
-		opCtx, cancel := context.WithTimeout(s.ctx, 30*time.Second)
-		defer cancel()
-		stores, err := s.eng.SelectStores(opCtx, slot)
-		if err != nil || len(stores) == 0 {
-			msg := "target unavailable"
-			if err != nil {
-				msg = err.Error()
-			}
-			s.post(func(st *tuiState) { st.busyLabel = ""; st.setStatus(msg, true) })
-			return
-		}
-		state, err := stores[0].RequestThaw(opCtx, snap.Meta.DataKey, tier, DefaultRestoreDays)
-		s.post(func(st *tuiState) {
-			st.busyLabel = ""
-			if err != nil {
-				st.setStatus(err.Error(), true)
-				return
-			}
-			for i := range st.snapshots {
-				if st.snapshots[i].Meta.BaseName == snap.Meta.BaseName {
-					st.snapshots[i].GlacierState = state
-				}
-			}
-			if st.activeSnap != nil && st.activeSnap.Meta.BaseName == snap.Meta.BaseName {
-				st.activeSnap.GlacierState = state
-			}
-			st.setStatus(fmt.Sprintf("Archive %s state on target %d: %s (%s tier)", snap.Meta.BaseName, slot, state, tier), false)
-		})
-	}()
+	s.peers.triggerThawOriginSnapshot(s, snap)
 }
 
 func (s *tuiState) cycleRestoreSlotPin() {
-	cfg := s.eng.ConfigSnapshot()
-	targets, _ := cfg.ActiveTargets()
+	targets, _ := s.eng.ResolveTargetConfigsForOrigin(s.activeClient, nil)
 	if len(targets) <= 1 {
 		s.restoreSlotPin = 0
 		s.setStatus("Restore source: AUTO (single configured target).", false)
@@ -1068,66 +904,11 @@ func (s *tuiState) cycleRestoreSlotPin() {
 }
 
 func (s *tuiState) dispatchRestoreFromBrowser(includeChain bool) {
-	if s.activeSnap == nil || s.catalogTree == nil {
-		s.setStatus("No snapshot catalog loaded.", true)
-		return
-	}
-	paths, fullSnap := s.catalogTree.EffectiveRestorePaths()
-	if !fullSnap && len(paths) == 0 && s.browserSelected >= 0 && s.browserSelected < len(s.visibleNodes) {
-		sel := s.visibleNodes[s.browserSelected]
-		if sel == s.catalogTree.Root {
-			fullSnap = true
-		} else if sel.RelPath != "" {
-			paths = []string{sel.RelPath}
-		}
-	}
-
-	if s.restoreMode == RestoreModeNewPath && strings.TrimSpace(s.restoreDest) == "" {
-		defDest := filepath.Join(s.activeSnap.Meta.MountGuess, "restore_"+s.activeSnap.Meta.Timestamp.Format("20060102_150405"))
-		if len(paths) == 1 && !fullSnap {
-			defDest = filepath.Base(paths[0]) + ".restored"
-		}
-		s.promptMode = promptDestPath
-		s.promptMasked = false
-		s.promptTitle = "Enter NEW_PATH filename, directory, or suffix (e.g. .restored)"
-		s.promptBuf = defDest
-		return
-	}
-
-	targets := []SnapshotRecord{*s.activeSnap}
-	if includeChain {
-		targets = SnapshotChainForTarget(s.browserMountSnaps, *s.activeSnap)
-	}
-	for _, snap := range targets {
-		job, err := s.eng.EnqueueRestoreJob(snap.Meta.Client, s.restoreSlotPin, snap.Meta, snap.Meta.MountGuess, s.restoreTier, s.restoreMode, s.restoreDest, paths, fullSnap)
-		if err != nil {
-			s.setStatus("Queue restore failed: "+err.Error(), true)
-			return
-		}
-		s.eng.StartJobAsync(s.ctx, job.ID)
-	}
-	s.view = viewJobs
-	s.jobsSelected = 0
-	s.setStatus(fmt.Sprintf("Dispatched %d restore job(s) [%s mode]", len(targets), s.restoreMode), false)
+	s.peers.dispatchPoolRestoreFromBrowser(s, includeChain)
 }
 
 func (s *tuiState) triggerPollJobs(silent bool) {
-	if !silent {
-		s.busyLabel = "Polling pending restore jobs..."
-	}
-	go func() {
-		err := s.eng.PollAndRunPendingJobs(s.ctx)
-		s.post(func(st *tuiState) {
-			if !silent {
-				st.busyLabel = ""
-				if err != nil {
-					st.setStatus("Job poll: "+err.Error(), true)
-				} else {
-					st.setStatus("Polled all pending restore jobs.", false)
-				}
-			}
-		})
-	}()
+	s.peers.triggerRefreshPeerJobs(s, true, silent)
 }
 
 func (s *tuiState) triggerDeleteSnapshot(snap SnapshotRecord) {
@@ -1139,7 +920,7 @@ func (s *tuiState) triggerDeleteSnapshot(snap SnapshotRecord) {
 	go func() {
 		opCtx, cancel := context.WithTimeout(s.ctx, 30*time.Second)
 		defer cancel()
-		stores, err := s.eng.SelectStores(opCtx, slot)
+		stores, err := s.eng.StoresForOrigin(opCtx, snap.Meta.Client, slot, nil)
 		if err != nil || len(stores) == 0 {
 			msg := "target unavailable"
 			if err != nil {
@@ -1278,6 +1059,7 @@ func (s *tuiState) buildSettingRows() []settingRow {
 		rows = append(rows,
 			settingRow{id: fieldLocalPath, label: fmt.Sprintf("Slot %d Directory Path", slotNum), value: tc.Path},
 			settingRow{id: fieldLocalRequireMount, label: fmt.Sprintf("Slot %d Require Mount", slotNum), value: fmt.Sprintf("%v  (true = NFS/CIFS/USB guard)", tc.RequireMount), isToggle: true},
+			settingRow{id: fieldLocalSharedMount, label: fmt.Sprintf("Slot %d Shared Cluster Mount", slotNum), value: fmt.Sprintf("%v  (true = shared NFS/CIFS/9P across peers)", tc.SharedMount), isToggle: true},
 		)
 
 	case TargetTypeSSH:
@@ -1327,6 +1109,7 @@ func (s *tuiState) buildSettingRows() []settingRow {
 		settingRow{id: fieldActionTest, label: "[ Test Configured Target(s) & ChaCha20+HMAC Self-Test ]", isAction: true, gapAbove: true},
 		settingRow{id: fieldActionSave, label: "[ Save Configuration to Disk (0600) ]", isAction: true},
 		settingRow{id: fieldActionGenKey, label: "[ Generate / Verify Client 0400 Keyfile ]", isAction: true},
+		settingRow{id: fieldActionPeersView, label: "[ Manage Peer Pool, Hybrid Escrow & Passphrase (View 5) -> ]", isAction: true},
 		settingRow{id: fieldActionAbout, label: fmt.Sprintf("[ About Kerr v%s ]", Version()), isAction: true},
 	)
 	return rows
@@ -1366,6 +1149,10 @@ func (s *tuiState) handleInput(ev tuiEvent) bool {
 		}
 		return false
 	}
+	if s.peers.hasActiveOverlay() {
+		s.peers.handleOverlayInput(s, ev)
+		return false
+	}
 	if s.promptMode != promptNone {
 		s.handlePromptInput(ev)
 		return false
@@ -1387,7 +1174,7 @@ func (s *tuiState) handleInput(ev tuiEvent) bool {
 		if ev.Ch == 'q' || ev.Ch == 'Q' {
 			return true
 		}
-		if ev.Ch == 'a' || ev.Ch == 'A' || ev.Ch == '?' {
+		if ev.Ch == '?' || (s.view != viewPeers && (ev.Ch == 'a' || ev.Ch == 'A')) {
 			s.aboutOpen = true
 			return false
 		}
@@ -1401,6 +1188,8 @@ func (s *tuiState) handleInput(ev tuiEvent) bool {
 		s.handleJobsInput(ev)
 	case viewSettings:
 		s.handleSettingsInput(ev)
+	case viewPeers:
+		s.peers.handlePeersViewInput(s, ev)
 	}
 	return false
 }
@@ -1470,8 +1259,8 @@ func (s *tuiState) handlePromptInput(ev tuiEvent) {
 		case promptClientSwitch:
 			if val != "" {
 				s.activeClient = val
-				s.cfgDraft.Client = val
-				s.syncDraftToEngine()
+				s.timelineSelected = 0
+				s.timelineScroll = 0
 				s.triggerRefreshSnapshots(true)
 			}
 		case promptEditSetting:
@@ -1527,20 +1316,8 @@ func (s *tuiState) handleTimelineInput(ev tuiEvent) {
 			if s.timelineSelected >= 0 && s.timelineSelected < len(list) {
 				s.triggerThawSnapshot(list[s.timelineSelected])
 			}
-		case 'c':
-			if len(s.knownClients) > 1 {
-				idx := 0
-				for i, c := range s.knownClients {
-					if c == s.activeClient {
-						idx = (i + 1) % len(s.knownClients)
-						break
-					}
-				}
-				s.activeClient = s.knownClients[idx]
-				s.triggerRefreshSnapshots(true)
-			} else {
-				s.promptMode, s.promptMasked, s.promptTitle, s.promptBuf = promptClientSwitch, false, "Switch client prefix", s.activeClient
-			}
+		case 'h', 'H', 'c':
+			s.peers.openOriginPicker(s)
 		case '0':
 			s.mountFilter, s.timelineSelected = "", 0
 		case '1', '2', '3', '4', '5', '6', '7', '8', '9':
@@ -1561,7 +1338,7 @@ func (s *tuiState) handleTimelineInput(ev tuiEvent) {
 				if slot <= 0 {
 					slot = s.activeTargetSlot
 				}
-				s.promptTitle = fmt.Sprintf("Delete snapshot %s from Target %d? Press 'y' to confirm", t.Meta.BaseName, slot)
+				s.promptTitle = fmt.Sprintf("Delete snapshot %s (%s) from Target %d? Press 'y' to confirm", t.Meta.BaseName, t.Meta.Client, slot)
 			}
 		}
 	}
@@ -1621,9 +1398,31 @@ func (s *tuiState) handleBrowserInput(ev tuiEvent) {
 			s.browserSelected = moveCursor(s.browserSelected, -step, total)
 		case 's':
 			s.browserSelected = moveCursor(s.browserSelected, step, total)
+		case 'h', 'H':
+			s.peers.openOriginPicker(s)
+		case 'd':
+			s.peers.openDestPicker(s)
 		case 'g':
 			s.cycleRestoreSlotPin()
 		case 'm':
+			cfg := s.eng.ConfigSnapshot()
+			dest := s.peers.effectiveDestClient(s)
+			orig := s.activeClient
+			if s.activeSnap != nil && s.activeSnap.Meta.Client != "" {
+				orig = s.activeSnap.Meta.Client
+			}
+			if dest != orig {
+				s.restoreMode = RestoreModeNewPath
+				s.setStatus(fmt.Sprintf("Locked to NEW_PATH when restoring %s onto %s (prevents live OS clobber).", orig, dest), true)
+				return
+			}
+			if dest != cfg.EffectiveClient() && s.peers.reg != nil {
+				if rec, ok := s.peers.reg.Peers[dest]; ok && NormalizePeerAccess(rec.PeerAccess) == PeerAccessSandbox {
+					s.restoreMode = RestoreModeNewPath
+					s.setStatus(fmt.Sprintf("Peer %s enforces peer_access=sandbox (locked to NEW_PATH).", dest), true)
+					return
+				}
+			}
 			if s.restoreMode == RestoreModeOverwrite {
 				s.restoreMode = RestoreModeNewPath
 				if s.restoreDest == "" {
@@ -1647,7 +1446,7 @@ func (s *tuiState) handleBrowserInput(ev tuiEvent) {
 				s.triggerThawSnapshot(*s.activeSnap)
 			}
 		case 'p':
-			s.preloadAllMountCatalogs()
+			s.peers.preloadAllOriginMountCatalogs(s)
 		case 'x':
 			s.dispatchRestoreFromBrowser(false)
 		case 'X':
@@ -1657,7 +1456,8 @@ func (s *tuiState) handleBrowserInput(ev tuiEvent) {
 }
 
 func (s *tuiState) handleJobsInput(ev tuiEvent) {
-	jobs := s.eng.JobsSnapshot()
+	jobs := s.peers.activeJobsList(s)
+	host := s.peers.effectiveJobsHost(s)
 	switch ev.Kind {
 	case keyUp:
 		s.jobsSelected = moveCursor(s.jobsSelected, -1, len(jobs))
@@ -1665,25 +1465,66 @@ func (s *tuiState) handleJobsInput(ev tuiEvent) {
 		s.jobsSelected = moveCursor(s.jobsSelected, 1, len(jobs))
 	case keyRune:
 		switch ev.Ch {
+		case 'h', 'H':
+			s.peers.openJobsHostPicker(s)
 		case 'r':
-			s.triggerPollJobs(false)
+			s.peers.triggerRefreshPeerJobs(s, true, false)
+		case 'C':
+			if s.jobsSelected >= 0 && s.jobsSelected < len(jobs) {
+				id := jobs[s.jobsSelected].ID
+				s.busyLabel = fmt.Sprintf("Cancelling job %s on %s ...", id, host)
+				go func() {
+					opCtx, cancel := context.WithTimeout(s.ctx, 20*time.Second)
+					defer cancel()
+					err := s.eng.CancelPeerJob(opCtx, host, id)
+					s.post(func(st *tuiState) {
+						st.busyLabel = ""
+						if err != nil {
+							st.setStatus(err.Error(), true)
+						} else {
+							st.setStatus(fmt.Sprintf("Cancelled job %s on %s (staging & lease cleaned).", id, host), false)
+							st.peers.triggerRefreshPeerJobs(st, false, true)
+						}
+					})
+				}()
+			}
 		case 'R':
 			if s.jobsSelected >= 0 && s.jobsSelected < len(jobs) {
 				id := jobs[s.jobsSelected].ID
-				if err := s.eng.RetryJob(s.ctx, id); err != nil {
-					s.setStatus(err.Error(), true)
-				} else {
-					s.setStatus("Retrying job "+id, false)
-				}
+				s.busyLabel = fmt.Sprintf("Retrying job %s on %s ...", id, host)
+				go func() {
+					opCtx, cancel := context.WithTimeout(s.ctx, 20*time.Second)
+					defer cancel()
+					err := s.eng.RetryPeerJob(opCtx, host, id)
+					s.post(func(st *tuiState) {
+						st.busyLabel = ""
+						if err != nil {
+							st.setStatus(err.Error(), true)
+						} else {
+							st.setStatus("Retrying job "+id+" on "+host, false)
+							st.peers.triggerRefreshPeerJobs(st, false, true)
+						}
+					})
+				}()
 			}
 		case 'd':
 			if s.jobsSelected >= 0 && s.jobsSelected < len(jobs) {
 				id := jobs[s.jobsSelected].ID
-				if err := s.eng.DeleteJob(id); err != nil {
-					s.setStatus(err.Error(), true)
-				} else {
-					s.setStatus("Removed job record "+id, false)
-				}
+				s.busyLabel = fmt.Sprintf("Removing job record %s on %s ...", id, host)
+				go func() {
+					opCtx, cancel := context.WithTimeout(s.ctx, 20*time.Second)
+					defer cancel()
+					err := s.eng.DeletePeerJob(opCtx, host, id)
+					s.post(func(st *tuiState) {
+						st.busyLabel = ""
+						if err != nil {
+							st.setStatus(err.Error(), true)
+						} else {
+							st.setStatus("Removed job record "+id, false)
+							st.peers.triggerRefreshPeerJobs(st, false, true)
+						}
+					})
+				}()
 			}
 		}
 	}
@@ -1785,6 +1626,10 @@ func (s *tuiState) activateSettingRow(row settingRow) {
 		tc.RequireMount = !tc.RequireMount
 		s.cfgDirty = true
 		s.syncDraftToEngine()
+	case fieldLocalSharedMount:
+		tc.SharedMount = !tc.SharedMount
+		s.cfgDirty = true
+		s.syncDraftToEngine()
 
 	case fieldSSHHost:
 		openPrompt(row.id, fmt.Sprintf("Slot %d SSH Hostname or IP", slotNum), tc.Host, false)
@@ -1867,6 +1712,8 @@ func (s *tuiState) activateSettingRow(row settingRow) {
 		} else {
 			s.setStatus(fmt.Sprintf("Verified existing keyfile %s (ID %s)", path, fp), false)
 		}
+	case fieldActionPeersView:
+		s.view = viewPeers
 	case fieldActionAbout:
 		s.aboutOpen = true
 	}
@@ -1940,6 +1787,8 @@ func (s *tuiState) applySettingValue(id settingFieldID, val string) {
 		s.cfgDraft.Client = val
 		if val != "" {
 			s.activeClient = val
+			s.peers.destClient = val
+			s.peers.jobsHost = val
 		}
 	case fieldKeyPath:
 		s.cfgDraft.KeyPath = val
@@ -1963,12 +1812,16 @@ func (s *tuiState) saveDraftConfig() {
 	}
 	s.cfgDraft.EnsureTargetSlots()
 	s.cfgDirty = false
-	s.activeClient = s.cfgDraft.EffectiveClient()
+	selfClient := s.cfgDraft.EffectiveClient()
+	if s.peers.originModeBadge == "SELF" {
+		s.activeClient = selfClient
+	}
 	s.restoreTier = s.cfgDraft.EffectiveTier("")
+	s.peers.reloadRegistry(s)
 	s.refreshKeyFP()
 	s.refreshSSLSummary()
 	s.setStatus("Saved configuration to "+s.eng.ConfigPath()+" (mode 0600)", false)
-	if s.eng.ConfigSnapshot().ValidateTargets() == nil {
+	if s.view != viewPeers && s.eng.ConfigSnapshot().ValidateTargets() == nil {
 		s.triggerRefreshSnapshots(true)
 	}
 }
@@ -2206,7 +2059,7 @@ func clampANSILine(line string, maxCols int) string {
 // --- ABOUT KERR MODAL OVERLAY ---
 
 func (s *tuiState) buildAboutModal(maxCols int) ([]string, int) {
-	boxWidth := min(74, max(26, maxCols-4))
+	boxWidth := min(76, max(26, maxCols-4))
 	innerWidth := boxWidth - 2
 
 	topBorder := func(title string) string {
@@ -2232,7 +2085,7 @@ func (s *tuiState) buildAboutModal(maxCols int) ([]string, int) {
 	}
 
 	kvRow := func(label, val, valStyle string) string {
-		const prefixCols = 13 // "  " (2) + "%-9s" (9) + ": " (2)
+		const prefixCols = 13
 		if innerWidth <= prefixCols+2 {
 			return centerRow(label+": "+val, valStyle)
 		}
@@ -2250,11 +2103,12 @@ func (s *tuiState) buildAboutModal(maxCols int) ([]string, int) {
 		topBorder(" ABOUT KERR "),
 		blankRow,
 		centerRow(fmt.Sprintf("Kerr v%s (%s)", Version(), PlatformArch()), LIME+BOLD),
-		centerRow("Zero-CGO Incremental Streaming Backup & Recovery", BOLD),
+		centerRow("Zero-CGO Incremental Streaming Backup & Peer Recovery", BOLD),
 		divider,
 		kvRow("Crypto", "ChaCha20 + PBKDF2-100k + KERR-V2 HMAC-SHA256", RESET),
 		kvRow("Provider", s.sslSummary, LIME),
 		kvRow("Key ID", s.keyFP, RESET),
+		kvRow("Peer Pool", "SSH --peer-stdio + Hybrid Sealed/Unlocked Escrow", CYAN),
 		kvRow("BSD", "OpenBSD ffs │ FreeBSD ufs,zfs │ NetBSD ffs,zfs", RESET),
 		kvRow("DragonFly", "hammer2 (pfs-snap + bsdtar), ufs (dump/restore)", RESET),
 		kvRow("illumos", "zfs (.zfs/snapshot + bsdtar/gtar)", RESET),
@@ -2263,7 +2117,7 @@ func (s *tuiState) buildAboutModal(maxCols int) ([]string, int) {
 		kvRow("Targets", "s3, local/nfs/cifs, ssh, ftps/ftp (max 2)", CYAN),
 		kvRow("Source", RepoURL, BLUE+BOLD),
 		divider,
-		centerRow("[ ENTER / ESC / SPACE / a : Close ]", YELLOW+BOLD),
+		centerRow("[ ENTER / ESC / SPACE / ? : Close ]", YELLOW+BOLD),
 		bottomBorder,
 	}
 	return box, boxWidth
@@ -2271,37 +2125,7 @@ func (s *tuiState) buildAboutModal(maxCols int) ([]string, int) {
 
 func (s *tuiState) applyAboutOverlay(lines []string, maxCols int) []string {
 	boxLines, boxWidth := s.buildAboutModal(maxCols)
-	targetRows := min(s.rows, max(len(lines), len(boxLines)+2))
-	for len(lines) < targetRows {
-		lines = append(lines, "")
-	}
-	if len(boxLines) > len(lines) {
-		boxLines = boxLines[:len(lines)]
-	}
-
-	topRow := max(0, (len(lines)-len(boxLines))/2)
-	leftCol := max(0, (maxCols-boxWidth)/2)
-	rightCol := leftCol + boxWidth
-	rightWidth := max(0, maxCols-rightCol)
-
-	out := make([]string, len(lines))
-	for rIdx, bg := range lines {
-		plainBg := stripANSI(bg)
-		if rIdx < topRow || rIdx >= topRow+len(boxLines) {
-			trimmedBg := trimDisplayWidth(plainBg, maxCols)
-			if trimmedBg == "" {
-				out[rIdx] = ""
-			} else {
-				out[rIdx] = DIM + trimmedBg + RESET
-			}
-			continue
-		}
-		boxRow := boxLines[rIdx-topRow]
-		leftBg := slicePlainCols(plainBg, 0, leftCol)
-		rightBg := slicePlainCols(plainBg, rightCol, rightWidth)
-		out[rIdx] = DIM + leftBg + RESET + boxRow + DIM + rightBg + RESET
-	}
-	return out
+	return overlayCenteredBox(lines, boxLines, boxWidth, maxCols, s.rows)
 }
 
 // --- FRAME RENDERING ---
@@ -2336,8 +2160,8 @@ func formatProgressBar(done, total int64, width int) string {
 func drawTUIHeader(out *strings.Builder, title string, viewIdx int, targetDisp, sslSum, keyFP string, cols int) {
 	maxCols := max(20, cols-1)
 	leftPlain := fmt.Sprintf("[ ◄ %s (%d/%d) ► ]", title, viewIdx+1, totalViews)
-	sslText := trimDisplayWidth(sslSum, 38)
-	keyText := trimDisplayWidth(keyFP, 16)
+	sslText := trimDisplayWidth(sslSum, 36)
+	keyText := trimDisplayWidth(keyFP, 20)
 	rightPlainLen := 5 + displayWidth(sslText) + 5 + 5 + displayWidth(keyText)
 
 	availTarget := maxCols - displayWidth(leftPlain) - 2 - rightPlainLen
@@ -2375,10 +2199,19 @@ func (s *tuiState) renderFrame(tty *os.File, force bool) {
 		s.renderJobs(&raw, cfg, cols)
 	case viewSettings:
 		s.renderSettings(&raw, cfg, cols)
+	case viewPeers:
+		s.peers.renderPeersView(s, &raw, cfg, cols)
 	}
 
 	raw.WriteString(strings.Repeat("─", maxCols) + "\n")
-	if s.promptMode != promptNone {
+	if s.peers.promptKind != peerPromptNone {
+		disp := s.peers.promptBuf
+		if s.peers.promptMasked {
+			disp = strings.Repeat("*", len(s.peers.promptBuf))
+		}
+		raw.WriteString(fmt.Sprintf("%s%s:%s %s█\n", YELLOW+BOLD, s.peers.promptTitle, RESET, sanitizeDisplay(disp)))
+		raw.WriteString(DIM + "[ENTER: Confirm │ ESC: Cancel │ CTRL+U: Clear]" + RESET)
+	} else if s.promptMode != promptNone {
 		if s.promptMode == promptConfirmDelete {
 			raw.WriteString(fmt.Sprintf("%s%s %s %s\n", RED_BG, BOLD, trimDisplayWidth(s.promptTitle, maxCols-2), RESET))
 			raw.WriteString(DIM + "[y: Confirm Target Delete │ Any other key: Cancel]" + RESET)
@@ -2402,11 +2235,12 @@ func (s *tuiState) renderFrame(tty *os.File, force bool) {
 		} else {
 			raw.WriteString("\n")
 		}
-		hints := [4]string{
-			"[ ◄/►: Views │ ▲/▼: Select │ ENTER: Browse │ g: Target │ 1-9/0: Mount │ /: Filter │ T: Thaw │ c: Client │ r: Refresh │ D: Del │ a: About │ q: Quit ]",
-			"[ [ / ]: Date │ SPACE: Mark │ u: Unmark │ g: Source │ m: Mode │ o: Dest │ x: Restore (X: Chain) │ /: Filter │ p: Preload │ a: About │ q: Quit ]",
-			"[ ◄/►: Views │ ▲/▼: Select Job │ r: Poll Targets Now │ R: Retry Failed │ d: Remove Record │ a: About │ q: Quit ]",
-			"[ ◄/►: Views │ 1/2: Target Slot │ ▲/▼: Field │ ENTER/SPACE: Edit │ t: Self-Test │ s: Save (0600) │ a: About │ q: Quit ]",
+		hints := [totalViews]string{
+			"[ ◄/►: Views │ ▲/▼: Select │ ENTER: Browse │ h: Origin │ g: Target │ 1-9/0: Mount │ /: Filter │ T: Thaw │ r: Refresh │ D: Del │ ?: About │ q: Quit ]",
+			"[ [/]: Date │ SPACE: Mark │ h: Origin │ d: Dest │ m: Mode │ o: Path │ x: Restore (X: Chain) │ /: Filter │ p: Preload │ ?: About │ q: Quit ]",
+			"[ ◄/►: Views │ ▲/▼: Select │ h: Host │ r: Poll Now │ C: Cancel Active │ R: Retry │ d: Remove Record │ ?: About │ q: Quit ]",
+			"[ ◄/►: Views │ 1/2: Target Slot │ ▲/▼: Field │ ENTER/SPACE: Edit │ t: Self-Test │ s: Save (0600) │ ?: About │ q: Quit ]",
+			"[ ◄/►: Views │ 1-4: Policy │ w: Save │ a: Add │ e: Edit │ t: Probe │ s/S: Sync │ u/U: Unseal/Wipe │ p: Passwd │ k: Key │ h: Browse │ D: Del ]",
 		}
 		raw.WriteString(DIM + trimDisplayWidth(hints[s.view], maxCols) + RESET)
 	}
@@ -2414,6 +2248,9 @@ func (s *tuiState) renderFrame(tty *os.File, force bool) {
 	lines := strings.Split(raw.String(), "\n")
 	if len(lines) > s.rows {
 		lines = lines[:s.rows]
+	}
+	if s.peers.modal != peerModalNone {
+		lines = s.peers.applyModalOverlay(s, lines, maxCols)
 	}
 	if s.aboutOpen {
 		lines = s.applyAboutOverlay(lines, maxCols)
@@ -2452,7 +2289,7 @@ func (s *tuiState) renderTimeline(out *strings.Builder, cfg *Config, cols int) {
 	maxCols := max(20, cols-1)
 	drawTUIHeader(out, "DUMP TIMELINE", viewTimeline, s.headerTargetDisplay(cfg), s.sslSummary, s.keyFP, cols)
 
-	out.WriteString(BOLD + "[ MOUNTS ] " + RESET)
+	out.WriteString(fmt.Sprintf("%s[%s]%s ", CYAN+BOLD, sanitizeDisplay(s.peers.originHeaderLabel(s, cfg)), RESET))
 	allCol := DIM
 	if s.mountFilter == "" {
 		allCol = GREEN + BOLD
@@ -2475,7 +2312,7 @@ func (s *tuiState) renderTimeline(out *strings.Builder, cfg *Config, cols int) {
 	list := s.filteredTimelineSnapshots()
 	maxRows := s.viewportRows()
 	if len(list) == 0 {
-		out.WriteString(DIM + "  No snapshots matching current target/client/filter." + RESET + strings.Repeat("\n", maxRows+1))
+		out.WriteString(DIM + "  No snapshots matching current origin/target/filter (press 'h' to switch Origin host)." + RESET + strings.Repeat("\n", maxRows+1))
 		return
 	}
 
@@ -2525,7 +2362,7 @@ func (s *tuiState) renderBrowser(out *strings.Builder, cfg *Config, cols int) {
 	maxCols := max(20, cols-1)
 	drawTUIHeader(out, "SNAPSHOT BROWSER", viewBrowser, s.headerTargetDisplay(cfg), s.sslSummary, s.keyFP, cols)
 	if s.activeSnap == nil {
-		out.WriteString(DIM + "  Select a snapshot on View 1 (DUMP TIMELINE) and press ENTER to browse files." + RESET + strings.Repeat("\n", max(1, s.rows-7)))
+		out.WriteString(DIM + "  Select a snapshot on View 1 (DUMP TIMELINE) and press ENTER (or press 'h' to pick Origin host)." + RESET + strings.Repeat("\n", max(1, s.rows-7)))
 		return
 	}
 
@@ -2536,15 +2373,14 @@ func (s *tuiState) renderBrowser(out *strings.Builder, cfg *Config, cols int) {
 	}
 	markedPlain := fmt.Sprintf("%d items (%s)", markedCnt, FormatBytes(markedBytes))
 
+	destBadge := s.peers.destSummaryBadge(s, cfg)
 	modeBadge := YELLOW + BOLD + "OVERWRITE" + RESET
 	if s.restoreMode == RestoreModeNewPath {
 		d := s.restoreDest
 		if d == "" {
 			d = "(prompt on restore)"
 		}
-		destUsed := 7 + 12 + 9 + len(s.restoreTier) + 11 + len(markedPlain)
-		destBudget := min(24, max(8, maxCols-destUsed))
-		modeBadge = LIME + BOLD + "NEW_PATH -> " + trimDisplayWidth(d, destBudget) + RESET
+		modeBadge = LIME + BOLD + "NEW_PATH -> " + trimDisplayWidth(d, 20) + RESET
 	}
 	srcBadge := "AUTO"
 	if s.restoreSlotPin > 0 {
@@ -2558,12 +2394,13 @@ func (s *tuiState) renderBrowser(out *strings.Builder, cfg *Config, cols int) {
 	mntCell := trimDisplayWidth(snap.Meta.MountGuess, mntBudget)
 	mntPad := max(0, mntBudget-displayWidth(mntCell))
 
-	out.WriteString(fmt.Sprintf("%sMount:%s %s%s │ %sDate [%d/%d]:%s %s%s (L%d)%s │ %s │ %sSrc:%s %s\n",
+	out.WriteString(fmt.Sprintf("%sOrig:%s %s │ %sMount:%s %s%s │ %sDate [%d/%d]:%s %s%s (L%d)%s │ %s │ %sSrc:%s %s\n",
+		BOLD, RESET, CYAN+BOLD+sanitizeDisplay(snap.Meta.Client)+RESET,
 		BOLD, RESET, mntCell, strings.Repeat(" ", mntPad), BOLD, s.browserSnapIdx+1, len(s.browserMountSnaps), RESET,
 		CYAN+BOLD, snap.Meta.Timestamp.Format("2006-01-02 15:04:05"), snap.Meta.Level, RESET,
 		formatGlacierBadge(snap.GlacierState), DIM, RESET, srcBadge))
-	out.WriteString(fmt.Sprintf("%sMode :%s %s │ %sTier:%s %s │ %sMarked:%s %s%s%s",
-		BOLD, RESET, modeBadge, DIM, RESET, s.restoreTier, BOLD, RESET, LIME+BOLD, markedPlain, RESET))
+	out.WriteString(fmt.Sprintf("%sDest:%s %s │ %sMode:%s %s │ %sTier:%s %s │ %sMarked:%s %s%s%s",
+		BOLD, RESET, destBadge, BOLD, RESET, modeBadge, DIM, RESET, s.restoreTier, BOLD, RESET, LIME+BOLD, markedPlain, RESET))
 	if s.filterText != "" {
 		out.WriteString(fmt.Sprintf(" │ %s[FILTER: /%s]%s", YELLOW, sanitizeDisplay(s.filterText), RESET))
 	}
@@ -2573,7 +2410,7 @@ func (s *tuiState) renderBrowser(out *strings.Builder, cfg *Config, cols int) {
 	if s.catalogTree == nil || len(s.visibleNodes) == 0 {
 		msg := "No files match filter."
 		if s.catalogTree == nil {
-			msg = "Loading catalog from target store..."
+			msg = "Loading catalog from origin / target store..."
 		}
 		out.WriteString("  " + DIM + msg + RESET + strings.Repeat("\n", treeRows))
 	} else {
@@ -2665,7 +2502,7 @@ func (s *tuiState) renderBrowser(out *strings.Builder, cfg *Config, cols int) {
 		DIM, metaSuffix, RESET))
 
 	history := s.eng.FileHistory(s.browserMountSnaps, sel.RelPath)
-	const versionsPrefixCols = 19 // display width of "[ VERSIONS ([/]) ] "
+	const versionsPrefixCols = 19
 	const maxVersionChips = 5
 
 	plainChips := make([]string, len(history))
@@ -2732,14 +2569,24 @@ func (s *tuiState) renderBrowser(out *strings.Builder, cfg *Config, cols int) {
 
 func (s *tuiState) renderJobs(out *strings.Builder, cfg *Config, cols int) {
 	maxCols := max(20, cols-1)
-	drawTUIHeader(out, "JOBS & GLACIER MONITOR", viewJobs, s.headerTargetDisplay(cfg), s.sslSummary, s.keyFP, cols)
-	jobs := s.eng.JobsSnapshot()
+	monHost := s.peers.effectiveJobsHost(s)
+	hostDisp := fmt.Sprintf("Jobs Host:%s [SELF]", monHost)
+	if monHost != cfg.EffectiveClient() {
+		hostDisp = fmt.Sprintf("Jobs Host:%s [REMOTE SSH]", monHost)
+	}
+	drawTUIHeader(out, "JOBS & GLACIER MONITOR", viewJobs, hostDisp, s.sslSummary, s.keyFP, cols)
+
+	jobs := s.peers.activeJobsList(s)
 	maxRows := s.viewportRows()
 
 	out.WriteString(fmt.Sprintf("%s  %-18s │ %-11s │ %-9s │ %-21s │ %s%s\n%s\n",
 		BOLD, "JOB ID", "STATUS", "MODE", "PROGRESS", "ARCHIVE / SPEED", RESET, strings.Repeat("─", maxCols)))
 	if len(jobs) == 0 {
-		out.WriteString(DIM + "  No active or historical restore jobs." + RESET + strings.Repeat("\n", maxRows+3))
+		emptyMsg := fmt.Sprintf("  No active or historical restore jobs on %s (press 'h' to monitor another peer).", monHost)
+		if monHost != cfg.EffectiveClient() && s.peers.remoteJobsErr != "" {
+			emptyMsg = "  Remote job query error (" + monHost + "): " + s.peers.remoteJobsErr
+		}
+		out.WriteString(DIM + trimDisplayWidth(emptyMsg, maxCols) + RESET + strings.Repeat("\n", maxRows+3))
 		return
 	}
 
@@ -2759,7 +2606,7 @@ func (s *tuiState) renderJobs(out *strings.Builder, cfg *Config, cols int) {
 			stCol = LIME + BOLD
 		case JobFailed:
 			stCol = RED_BG + BOLD
-		case JobThawing:
+		case JobThawing, JobCancelled:
 			stCol = YELLOW + BOLD
 		}
 		speed := ""
@@ -2767,17 +2614,29 @@ func (s *tuiState) renderJobs(out *strings.Builder, cfg *Config, cols int) {
 			speed = fmt.Sprintf(" (%.2f MiB/s)", j.SpeedBPS/1048576.0)
 		}
 		archDisp := trimDisplayWidth(j.Archive.BaseName, max(8, archBudget-len(speed)))
+		modeDisp := j.Mode
+		if j.SandboxConfined {
+			modeDisp = "SANDBOX"
+		}
 		out.WriteString(fmt.Sprintf("%s%s%-18s%s │ %s%-11s%s │ %-9s │ %s │ %s%s\n",
 			prefix, idCol, trimDisplayWidth(j.ID, 18), RESET, stCol, j.Status, RESET,
-			j.Mode, formatProgressBar(j.DoneBytes, j.TotalBytes, 14),
+			modeDisp, formatProgressBar(j.DoneBytes, j.TotalBytes, 14),
 			archDisp, DIM+speed+RESET))
 	}
 	out.WriteString(strings.Repeat("\n", maxRows-(end-s.jobsScroll)))
 
 	sel := jobs[s.jobsSelected]
-	dest := sel.MountPoint
+	orig := sel.OriginClient
+	if orig == "" {
+		orig = sel.Client
+	}
+	dstHost := sel.DestClient
+	if dstHost == "" {
+		dstHost = monHost
+	}
+	dest := fmt.Sprintf("[%s->%s] %s", orig, dstHost, sel.MountPoint)
 	if sel.Mode == RestoreModeNewPath {
-		dest = sel.TargetDest + " (base mount " + sel.MountPoint + ")"
+		dest = fmt.Sprintf("[%s->%s] %s", orig, dstHost, sel.TargetDest)
 	}
 	if sel.SourceURI != "" {
 		dest = sel.SourceURI + " -> " + dest
