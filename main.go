@@ -3,6 +3,7 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"flag"
@@ -11,6 +12,8 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -360,32 +363,93 @@ func cliClearStatusLine(f *os.File) {
 	_, _ = f.WriteString("\r\033[K")
 }
 
+func readCLIPassphrase(prompt string) (string, error) {
+	if runtime.GOOS != "plan9" {
+		if sess, err := openRawTTYSession(); err == nil {
+			_, _ = sess.File.WriteString(prompt)
+			var buf []byte
+			var one [1]byte
+			for {
+				n, rErr := sess.File.Read(one[:])
+				if n > 0 {
+					ch := one[0]
+					switch ch {
+					case 0x03:
+						_, _ = sess.File.WriteString("\r\n")
+						sess.Restore()
+						return "", errors.New("interrupted")
+					case '\r', '\n':
+						_, _ = sess.File.WriteString("\r\n")
+						sess.Restore()
+						out := string(buf)
+						clear(buf)
+						return out, nil
+					case 127, '\b':
+						if len(buf) > 0 {
+							buf = buf[:len(buf)-1]
+						}
+					case 0x15:
+						clear(buf)
+						buf = buf[:0]
+					default:
+						if ch >= 0x20 {
+							buf = append(buf, ch)
+						}
+					}
+				}
+				if rErr != nil {
+					_, _ = sess.File.WriteString("\r\n")
+					sess.Restore()
+					return "", rErr
+				}
+			}
+		}
+	}
+	fmt.Fprint(os.Stderr, prompt)
+	br := bufio.NewReader(os.Stdin)
+	line, err := br.ReadString('\n')
+	if err != nil && len(line) == 0 {
+		return "", err
+	}
+	return strings.TrimRight(line, "\r\n"), nil
+}
+
 func printUsage(w io.Writer, prog string) {
 	fmt.Fprintf(w, "usage: %s [-u | -J | -P | -S | -V] [-f config] [-g 1|2] [-b bucket] [-c client] [-k key] [-O openssl]\n", prog)
-	fmt.Fprintf(w, "       %*s [-m mount [-d 0..9 | -r archive [-t Standard|Bulk] [-o dest]]]\n", len(prog), "")
-	fmt.Fprintf(w, "       %*s [-q ALL|STANDARD|DEEP_ARCHIVE|LOCAL|SSH|FTPS|FTP|MULTIPART] [-D archive_or_object]\n\n", len(prog), "")
+	fmt.Fprintf(w, "       %*s [-m mount [-d 0..9 | [-H origin] [-R dest_peer] -r archive [-t Standard|Bulk] [-o dest]]]\n", len(prog), "")
+	fmt.Fprintf(w, "       %*s [-q ALL|STANDARD|DEEP_ARCHIVE|LOCAL|SSH|FTPS|FTP|MULTIPART] [-D archive_or_object]\n", len(prog), "")
+	fmt.Fprintf(w, "       %*s [--peer-list | --peer-add [user@]host[:port] | --peer-sync | --peer-passwd | --peer-remove client]\n\n", len(prog), "")
 	fmt.Fprintf(w, "modes:\n")
-	fmt.Fprintf(w, "  (no action)    launch interactive console UI when attached to an ANSI TTY\n")
-	fmt.Fprintf(w, "  -u, --ui       launch interactive console UI\n")
-	fmt.Fprintf(w, "  -d level       dump filesystem at -m (level 0..9) simultaneously to configured targets (max %d)\n", MaxTargets)
-	fmt.Fprintf(w, "                 (OpenBSD: ffs | FreeBSD: ufs,zfs | NetBSD: ffs,zfs | DragonFly: hammer2,ufs | illumos: zfs | Linux: ext2-4,xfs,btrfs,zfs | Plan 9: gefs)\n")
-	fmt.Fprintf(w, "  -r archive     restore archive into -m (prefers fastest READY target unless -g 1|2 is set)\n")
-	fmt.Fprintf(w, "  -J             poll and execute pending/thawing restore jobs (+ daily orphan sweep)\n")
-	fmt.Fprintf(w, "  -P             abort/remove stale incomplete uploads & temp files (>1h old; -c ALL for all clients)\n")
-	fmt.Fprintf(w, "  -q class       query objects (or MULTIPART incomplete uploads) across configured target(s)\n")
-	fmt.Fprintf(w, "  -D target      delete snapshot base name (all 4 objects) or single object from target(s)\n")
-	fmt.Fprintf(w, "  -S             verify ChaCha20+PBKDF2+HMAC-SHA256, host dump tools, & target access\n")
-	fmt.Fprintf(w, "  -V, --version  print kerr version and target platform, then exit\n\n")
+	fmt.Fprintf(w, "  (no action)        launch interactive 5-view console UI when attached to an ANSI TTY\n")
+	fmt.Fprintf(w, "  -u, --ui           launch interactive console UI\n")
+	fmt.Fprintf(w, "  -d level           dump filesystem at -m (level 0..9) simultaneously to configured targets (max %d)\n", MaxTargets)
+	fmt.Fprintf(w, "                     (OpenBSD: ffs | FreeBSD: ufs,zfs | NetBSD: ffs,zfs | DragonFly: hammer2,ufs | illumos: zfs | Linux: ext2-4,xfs,btrfs,zfs | Plan 9: gefs)\n")
+	fmt.Fprintf(w, "  -r archive         restore archive into -m (or onto -R dest_peer; prefers fastest READY target)\n")
+	fmt.Fprintf(w, "  -J                 poll pending/thawing restore jobs (+ orphan sweep & peer escrow sync)\n")
+	fmt.Fprintf(w, "  -P                 abort/remove stale incomplete uploads & temp files (>1h old; -c ALL for all clients)\n")
+	fmt.Fprintf(w, "  -q class           query objects (or MULTIPART incomplete uploads) across configured target(s)\n")
+	fmt.Fprintf(w, "  -D target          delete snapshot base name (all 4 objects) or single object from target(s)\n")
+	fmt.Fprintf(w, "  -S                 verify ChaCha20+PBKDF2+HMAC-SHA256, host dump tools, & target access\n")
+	fmt.Fprintf(w, "  --peer-list        list distributed SSH peer registry, capabilities, & escrow status\n")
+	fmt.Fprintf(w, "  --peer-add spec    enroll peer over SSH ([user@]host[:port], default user _kerr)\n")
+	fmt.Fprintf(w, "  --peer-sync        synchronize peer registry & encrypted .escrow bundles across pool\n")
+	fmt.Fprintf(w, "  --peer-passwd      set or rotate the Pool Escrow Passphrase across sealed .escrow bundles\n")
+	fmt.Fprintf(w, "  --peer-remove id   remove peer from local registry\n")
+	fmt.Fprintf(w, "  --cancel-job id    terminate active restore worker, clean staging, & wipe job lease\n")
+	fmt.Fprintf(w, "  -V, --version      print kerr version and target platform, then exit\n\n")
 	fmt.Fprintf(w, "options:\n")
-	fmt.Fprintf(w, "  -f path        configuration file (default %s)\n", DefaultConfigFile)
-	fmt.Fprintf(w, "  -g 1|2         select target slot 1 or 2 for -u, -r, -q, -D, -P, or -S (default: auto / all)\n")
-	fmt.Fprintf(w, "  -b bucket      override/set S3 target bucket name\n")
-	fmt.Fprintf(w, "  -c client      client identifier (default short hostname; ALL with -q MULTIPART or -P)\n")
-	fmt.Fprintf(w, "  -k path        0400 master keyfile path\n")
-	fmt.Fprintf(w, "  -O path        override openssl/libressl binary path\n")
-	fmt.Fprintf(w, "  -m mount       mounted filesystem path (e.g. /, /var, /home, /n/gefsdata)\n")
-	fmt.Fprintf(w, "  -t tier        Glacier retrieval tier: Standard (3-5h) | Bulk (5-12h)\n")
-	fmt.Fprintf(w, "  -o dest        restore to alternate filename/directory instead of overwriting\n")
+	fmt.Fprintf(w, "  -f path            configuration file (default %s)\n", DefaultConfigFile)
+	fmt.Fprintf(w, "  -g 1|2             select target slot 1 or 2 for -u, -r, -q, -D, -P, or -S (default: auto / all)\n")
+	fmt.Fprintf(w, "  -b bucket          override/set S3 target bucket name\n")
+	fmt.Fprintf(w, "  -c client          client identifier (default short hostname; ALL with -q MULTIPART or -P)\n")
+	fmt.Fprintf(w, "  -H, --origin id    snapshot origin peer client for cross-peer restore (-r)\n")
+	fmt.Fprintf(w, "  -R, --dest-peer id restore destination peer client for remote restore (-r)\n")
+	fmt.Fprintf(w, "  --peer-key path    SSH identity (-i) or Plan 9 thumbfile (-t) for peer RPC\n")
+	fmt.Fprintf(w, "  -k path            0400 master keyfile path\n")
+	fmt.Fprintf(w, "  -O path            override openssl/libressl binary path\n")
+	fmt.Fprintf(w, "  -m mount           mounted filesystem path (e.g. /, /var, /home, /n/gefsdata)\n")
+	fmt.Fprintf(w, "  -t tier            Glacier retrieval tier: Standard (3-5h) | Bulk (5-12h)\n")
+	fmt.Fprintf(w, "  -o dest            restore to alternate filename/directory instead of overwriting\n")
 }
 
 func parseCLI(prog string, args []string) (CLIOptions, bool, bool, bool, error) {
@@ -410,10 +474,26 @@ func parseCLI(prog string, args []string) (CLIOptions, bool, bool, bool, error) 
 	fs.BoolVar(&opts.PruneOrphans, "P", false, "prune incomplete uploads")
 	fs.BoolVar(&selfTest, "S", false, "self-test")
 
+	fs.BoolVar(&opts.PeerStdio, "peer-stdio", false, "SSH stdio JSON-RPC server")
+	fs.BoolVar(&opts.PeerPriv, "peer-priv", false, "privileged helper gate")
+	fs.StringVar(&opts.PeerCaller, "peer-caller", "", "peer caller ID")
+	fs.StringVar(&opts.RunJobID, "run-job", "", "detached restore worker ID")
+	fs.StringVar(&opts.CancelJobID, "cancel-job", "", "cancel restore job ID")
+	fs.BoolVar(&opts.PeerList, "peer-list", false, "list peer pool")
+	fs.StringVar(&opts.PeerAdd, "peer-add", "", "enroll peer")
+	fs.StringVar(&opts.PeerRemove, "peer-remove", "", "remove peer")
+	fs.BoolVar(&opts.PeerSync, "peer-sync", false, "sync peer pool")
+	fs.BoolVar(&opts.PeerPasswd, "peer-passwd", false, "rotate pool escrow passphrase")
+	fs.StringVar(&opts.PeerSSHKeyFlag, "peer-key", "", "peer SSH key")
+
 	fs.StringVar(&opts.ConfigPath, "f", DefaultConfigFile, "config path")
 	fs.IntVar(&opts.TargetSlot, "g", 0, "target slot (1 or 2)")
 	fs.StringVar(&opts.Bucket, "b", "", "S3 bucket")
 	fs.StringVar(&opts.Client, "c", "", "client name")
+	fs.StringVar(&opts.OriginPeer, "H", "", "origin peer")
+	fs.StringVar(&opts.OriginPeer, "origin", "", "origin peer")
+	fs.StringVar(&opts.DestPeer, "R", "", "destination peer")
+	fs.StringVar(&opts.DestPeer, "dest-peer", "", "destination peer")
 	fs.StringVar(&opts.KeyPath, "k", "", "keyfile path")
 	fs.StringVar(&opts.OpenSSLBin, "O", "", "openssl binary path")
 	fs.StringVar(&opts.OpenSSLBin, "openssl", "", "openssl binary path")
@@ -509,7 +589,6 @@ func runQuery(ctx context.Context, eng *Engine, targetSlot int, mode string) err
 			return fmt.Errorf("target %d (%s): %w", store.Slot(), store.DisplayURI(client), err)
 		}
 
-		// Probe HeadStatus on S3 archive-class dumps with bounded concurrency to report live thaw states.
 		jobs := make(chan int, len(objs))
 		for i := range objs {
 			if isArchiveStorageClass(objs[i].StorageClass) && strings.HasSuffix(objs[i].Key, ".zst.dat") {
@@ -628,6 +707,7 @@ func runSelfTest(ctx context.Context, eng *Engine, targetSlot int) error {
 	if err := EnsureDirs(cfg); err != nil {
 		return err
 	}
+	_ = ensurePeersStoragePerms(cfg)
 	client := cfg.EffectiveClient()
 	km, err := eng.EnsureKeyForClient(client, true)
 	if err != nil {
@@ -639,6 +719,8 @@ func runSelfTest(ctx context.Context, eng *Engine, targetSlot int) error {
 	if err != nil {
 		return err
 	}
+	_, _ = RefreshSelfPeerState(ctx, cfg, "")
+
 	keyAction := "verified"
 	if km.Created {
 		keyAction = "generated (0400)"
@@ -648,6 +730,8 @@ func runSelfTest(ctx context.Context, eng *Engine, targetSlot int) error {
 	fmt.Printf("%-11s: %s (dumpdates=%s)\n", "platform", PlatformName, cfg.EffectiveDumpDatesPath())
 	fmt.Printf("%-11s: PASS — %s (%s, %s + PBKDF2-100k + HMAC-SHA256)\n", "crypto", rt.Version, rt.Binary, rt.CipherFlag)
 	fmt.Printf("%-11s: %s [%s, id=%s]\n", "keyfile", km.Path, keyAction, km.Fingerprint())
+	fmt.Printf("%-11s: trust=%s access=%s escrow_creds=%v\n",
+		"peer policy", cfg.EffectivePeerTrustMode(), cfg.EffectivePeerAccess(), cfg.EffectiveEscrowTargetSecrets())
 	for _, line := range ProbeHostTools() {
 		fmt.Println(line)
 	}
@@ -691,6 +775,211 @@ func runSelfTest(ctx context.Context, eng *Engine, targetSlot int) error {
 	return nil
 }
 
+func runPeerList(ctx context.Context, eng *Engine) error {
+	cfg := eng.ConfigSnapshot()
+	if hasLocalConfigAccess(cfg) {
+		_, _ = RefreshSelfPeerState(ctx, cfg, "")
+	}
+	reg, err := LoadPeerRegistry(cfg)
+	if err != nil {
+		return err
+	}
+	selfClient := cfg.EffectiveClient()
+	var list []PeerRecord
+	for _, p := range reg.Peers {
+		list = append(list, p.Clone())
+	}
+	if _, hasSelf := reg.Peers[selfClient]; !hasSelf {
+		list = append(list, BuildSelfPeerRecord(cfg, reg))
+	}
+	sort.Slice(list, func(i, j int) bool {
+		if (list[i].Client == selfClient) != (list[j].Client == selfClient) {
+			return list[i].Client == selfClient
+		}
+		return list[i].Client < list[j].Client
+	})
+
+	epochStr := "unset"
+	if reg.PassphraseID != "" {
+		epochStr = fmt.Sprintf("%s (seq %d)", reg.PassphraseID, reg.PassphraseSeq)
+	}
+	fmt.Printf("Pool Passphrase Epoch: %s  |  Registry: %s\n\n", epochStr, cfg.PeersRegistryPath())
+	fmt.Printf("%-14s  %-22s  %-15s  %-10s  %-11s  %-12s  %s\n",
+		"CLIENT", "ENDPOINT", "OS/ARCH", "TRUST", "PEER_ACCESS", "ESCROW", "EXTRACTORS")
+	for _, p := range list {
+		ep := p.EndpointDisplay()
+		if p.Client == selfClient {
+			ep = "(self)"
+		}
+		osArch := p.Capabilities.OS + "/" + p.Capabilities.Arch
+		esc := "MISSING"
+		if p.HasEscrow {
+			esc = fmt.Sprintf("SEQ=%d", p.EscrowSeq)
+			if p.PassphraseID != "" {
+				esc += ":" + p.PassphraseID[:min(6, len(p.PassphraseID))]
+			}
+		}
+		fmt.Printf("%-14s  %-22s  %-15s  %-10s  %-11s  %-12s  %s\n",
+			p.Client, ep, osArch, p.TrustMode, p.PeerAccess, esc, p.Capabilities.Summary())
+	}
+	return nil
+}
+
+func runPeerAdd(ctx context.Context, eng *Engine, spec, sshKey string) error {
+	_, host, port, err := ParsePeerEndpointSpec(spec)
+	if err != nil {
+		return err
+	}
+	cfg := eng.ConfigSnapshot()
+	if fp, knownLine, pErr := ProbeSSHHostKey(ctx, host, port); pErr == nil && knownLine != "" {
+		if isTerminal(os.Stdin) {
+			fmt.Fprintf(os.Stderr, "SSH host key for %s:%d -> %s\nPin host key in %s? [y/N]: ",
+				host, port, fp, cfg.PeerKnownHostsPath())
+			br := bufio.NewReader(os.Stdin)
+			ans, _ := br.ReadString('\n')
+			if strings.EqualFold(strings.TrimSpace(ans), "y") || strings.EqualFold(strings.TrimSpace(ans), "yes") {
+				if err := PinSSHHostKey(cfg, knownLine); err != nil {
+					return err
+				}
+			}
+		}
+	}
+
+	var passphrase string
+	if cfg.EffectivePeerTrustMode() == PeerTrustSealed {
+		if _, lErr := LoadEscrowEnvelope(cfg, cfg.EffectiveClient()); lErr != nil && isTerminal(os.Stdin) {
+			passphrase, err = readCLIPassphrase("Enter Pool Escrow Passphrase to seal local escrow bundle (blank to skip): ")
+			if err != nil {
+				return err
+			}
+		}
+	}
+
+	opCtx, cancel := context.WithTimeout(ctx, 35*time.Second)
+	defer cancel()
+	rec, pingRes, err := eng.EnrollPeer(opCtx, spec, sshKey, "", passphrase)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("enrolled peer %s (%s, %s/%s, access=%s, priv=%v: %s)\n",
+		rec.Client, rec.EndpointDisplay(), rec.Capabilities.OS, rec.Capabilities.Arch,
+		rec.PeerAccess, pingRes.PrivCheckOK, pingRes.PrivNote)
+	return nil
+}
+
+func runPeerPasswd(ctx context.Context, eng *Engine) error {
+	cfg := eng.ConfigSnapshot()
+	needCurrent := false
+	if entries, err := os.ReadDir(cfg.PeersDir()); err == nil {
+		for _, de := range entries {
+			if !de.IsDir() && strings.HasSuffix(de.Name(), ".escrow") {
+				client := strings.TrimSuffix(de.Name(), ".escrow")
+				if env, lErr := LoadEscrowEnvelope(cfg, client); lErr == nil && NormalizePeerTrustMode(env.TrustMode) == PeerTrustSealed {
+					if client != cfg.EffectiveClient() {
+						needCurrent = true
+						break
+					}
+				}
+			}
+		}
+	}
+
+	var oldPass string
+	var err error
+	if needCurrent {
+		oldPass, err = readCLIPassphrase("Current Pool Escrow Passphrase: ")
+		if err != nil {
+			return err
+		}
+	} else if env, lErr := LoadEscrowEnvelope(cfg, cfg.EffectiveClient()); lErr == nil && NormalizePeerTrustMode(env.TrustMode) == PeerTrustSealed {
+		oldPass, err = readCLIPassphrase("Current Pool Escrow Passphrase (blank to force-mint local only): ")
+		if err != nil {
+			return err
+		}
+	}
+
+	newPass1, err := readCLIPassphrase("New Pool Escrow Passphrase (min 8 chars): ")
+	if err != nil {
+		return err
+	}
+	newPass2, err := readCLIPassphrase("Confirm New Pool Escrow Passphrase: ")
+	if err != nil {
+		return err
+	}
+	if newPass1 != newPass2 {
+		return errors.New("passphrases do not match")
+	}
+
+	rotated, pushed, passID, err := eng.RotatePoolPassphrase(ctx, oldPass, newPass1)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("rotated %d sealed escrow bundle(s) [epoch=%s]; pushed to %d online peer(s)\n",
+		len(rotated), passID, pushed)
+	return nil
+}
+
+func runRemoteCLIRestore(ctx context.Context, eng *Engine, opts CLIOptions) error {
+	cfg := eng.ConfigSnapshot()
+	selfClient := cfg.EffectiveClient()
+	originClient := strings.TrimSpace(opts.OriginPeer)
+	if originClient == "" {
+		originClient = selfClient
+	}
+	destClient := strings.TrimSpace(opts.DestPeer)
+	if destClient == "" {
+		destClient = selfClient
+	}
+
+	mounts, _ := ListMounts()
+	meta, ok := ParseArchiveBase(originClient, opts.RestoreObj, mounts)
+	if !ok {
+		return fmt.Errorf("cannot parse archive name %q", opts.RestoreObj)
+	}
+	originClient = meta.Client
+
+	if originClient != selfClient && destClient != originClient && !eng.HasUnsealedPeer(originClient) {
+		if _, kErr := eng.EnsureKeyForClient(originClient, false); kErr != nil {
+			if !isTerminal(os.Stdin) {
+				return fmt.Errorf("origin %s escrow is sealed (interactive TTY required for passphrase)", originClient)
+			}
+			pass, pErr := readCLIPassphrase(fmt.Sprintf("Pool Escrow Passphrase for %s: ", originClient))
+			if pErr != nil {
+				return pErr
+			}
+			if _, uErr := eng.UnsealPeerIntoSession(ctx, originClient, pass); uErr != nil {
+				return uErr
+			}
+		}
+	}
+
+	mnt := strings.TrimSpace(opts.Mount)
+	if mnt == "" {
+		mnt = meta.MountGuess
+	}
+	mode := RestoreModeOverwrite
+	if strings.TrimSpace(opts.RestoreDst) != "" || destClient != originClient {
+		mode = RestoreModeNewPath
+	}
+
+	job, err := eng.DispatchPoolRestore(ctx, destClient, PeerRestoreJobSpec{
+		OriginClient: originClient,
+		TargetSlot:   opts.TargetSlot,
+		Archive:      meta,
+		MountPoint:   mnt,
+		Tier:         opts.Tier,
+		Mode:         mode,
+		TargetDest:   opts.RestoreDst,
+		FullSnapshot: true,
+	})
+	if err != nil {
+		return err
+	}
+	fmt.Printf("dispatched restore job %s onto %s (origin=%s mode=%s dest=%s)\n",
+		job.ID, destClient, originClient, job.Mode, job.TargetDest)
+	return nil
+}
+
 func main() {
 	prog := filepath.Base(os.Args[0])
 	opts, showHelp, showVersion, selfTest, err := parseCLI(prog, os.Args[1:])
@@ -709,29 +998,28 @@ func main() {
 	}
 
 	actionCount := 0
-	if opts.ForceTUI {
-		actionCount++
-	}
-	if opts.DumpLevel != -1 {
-		actionCount++
-	}
-	if opts.RestoreObj != "" {
-		actionCount++
-	}
-	if opts.DeleteObj != "" {
-		actionCount++
-	}
-	if opts.QueryMode != "" {
-		actionCount++
-	}
-	if opts.RunJobs {
-		actionCount++
-	}
-	if opts.PruneOrphans {
-		actionCount++
-	}
-	if selfTest {
-		actionCount++
+	for _, active := range []bool{
+		opts.ForceTUI,
+		opts.DumpLevel != -1,
+		opts.RestoreObj != "",
+		opts.DeleteObj != "",
+		opts.QueryMode != "",
+		opts.RunJobs,
+		opts.RunJobID != "",
+		opts.CancelJobID != "",
+		opts.PruneOrphans,
+		selfTest,
+		opts.PeerStdio,
+		opts.PeerPriv,
+		opts.PeerList,
+		opts.PeerAdd != "",
+		opts.PeerRemove != "",
+		opts.PeerSync,
+		opts.PeerPasswd,
+	} {
+		if active {
+			actionCount++
+		}
 	}
 	if actionCount > 1 {
 		fmt.Fprintf(os.Stderr, "%s: conflicting action flags specified\n\n", prog)
@@ -741,20 +1029,44 @@ func main() {
 
 	cfg, err := LoadConfig(opts.ConfigPath)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "%s: %v\n", prog, err)
-		os.Exit(1)
+		if opts.PeerStdio && !isPrivilegedRuntime() && errors.Is(err, os.ErrPermission) {
+			cfg = DefaultConfig()
+		} else {
+			fmt.Fprintf(os.Stderr, "%s: %v\n", prog, err)
+			os.Exit(1)
+		}
 	}
 	cfg.ApplyCLI(opts)
 
 	eng := NewEngine(cfg, opts.ConfigPath)
+	defer eng.Close()
 
 	ctx, stopSignals := signal.NotifyContext(context.Background(), shutdownSignals()...)
 	defer stopSignals()
 
+	if opts.PeerStdio {
+		if err := ServePeerStdioStream(ctx, eng, opts.PeerCaller, os.Stdin, os.Stdout); err != nil {
+			os.Exit(1)
+		}
+		return
+	}
+	if opts.PeerPriv {
+		if err := RunPeerPrivOneShot(ctx, eng, os.Stdin, os.Stdout); err != nil {
+			fmt.Fprintf(os.Stderr, "%s: %v\n", prog, err)
+			os.Exit(1)
+		}
+		return
+	}
+	if opts.RunJobID != "" {
+		if err := eng.RunJobByID(ctx, opts.RunJobID); err != nil {
+			os.Exit(1)
+		}
+		return
+	}
+
 	ttyOut := isTerminal(os.Stderr)
 	ansiOut := isANSITerminal(os.Stderr)
 
-	// Default to TUI when invoked interactively on an ANSI terminal with no CLI action flags (or explicitly via -u/--ui).
 	if opts.ForceTUI || actionCount == 0 {
 		if !opts.ForceTUI && !isANSITerminal(os.Stdin) {
 			printUsage(os.Stderr, prog)
@@ -773,6 +1085,48 @@ func main() {
 			fmt.Fprintf(os.Stderr, "%s: self-test failed: %v\n", prog, err)
 			os.Exit(1)
 		}
+
+	case opts.PeerList:
+		if err := runPeerList(ctx, eng); err != nil {
+			fmt.Fprintf(os.Stderr, "%s: %v\n", prog, err)
+			os.Exit(1)
+		}
+
+	case opts.PeerAdd != "":
+		if err := runPeerAdd(ctx, eng, opts.PeerAdd, opts.PeerSSHKeyFlag); err != nil {
+			fmt.Fprintf(os.Stderr, "%s: peer-add failed: %v\n", prog, err)
+			os.Exit(1)
+		}
+
+	case opts.PeerRemove != "":
+		if err := eng.RemovePeer(opts.PeerRemove, false); err != nil {
+			fmt.Fprintf(os.Stderr, "%s: peer-remove failed: %v\n", prog, err)
+			os.Exit(1)
+		}
+		fmt.Printf("%s: removed peer %s from registry (kept any local .escrow backup)\n", prog, opts.PeerRemove)
+
+	case opts.PeerSync:
+		synced, errs := eng.SyncAllPeers(ctx)
+		fmt.Printf("%s: synchronized with %d peer(s)\n", prog, synced)
+		if len(errs) > 0 {
+			for _, eStr := range errs {
+				fmt.Fprintf(os.Stderr, "  sync error: %s\n", eStr)
+			}
+			os.Exit(1)
+		}
+
+	case opts.PeerPasswd:
+		if err := runPeerPasswd(ctx, eng); err != nil {
+			fmt.Fprintf(os.Stderr, "%s: peer-passwd failed: %v\n", prog, err)
+			os.Exit(1)
+		}
+
+	case opts.CancelJobID != "":
+		if err := eng.CancelPeerJob(ctx, opts.DestPeer, opts.CancelJobID); err != nil {
+			fmt.Fprintf(os.Stderr, "%s: cancel-job failed: %v\n", prog, err)
+			os.Exit(1)
+		}
+		fmt.Printf("%s: cancelled restore job %s\n", prog, opts.CancelJobID)
 
 	case opts.DumpLevel != -1:
 		if opts.TargetSlot != 0 {
@@ -824,7 +1178,29 @@ func main() {
 		}
 
 	case opts.RestoreObj != "":
-		if strings.TrimSpace(opts.Mount) == "" {
+		if strings.TrimSpace(opts.DestPeer) != "" && strings.TrimSpace(opts.DestPeer) != cfg.EffectiveClient() {
+			if err := runRemoteCLIRestore(ctx, eng, opts); err != nil {
+				fmt.Fprintf(os.Stderr, "%s: remote restore failed: %v\n", prog, err)
+				os.Exit(1)
+			}
+			return
+		}
+		if strings.TrimSpace(opts.OriginPeer) != "" && strings.TrimSpace(opts.OriginPeer) != cfg.EffectiveClient() {
+			if !eng.HasUnsealedPeer(opts.OriginPeer) {
+				if _, kErr := eng.EnsureKeyForClient(opts.OriginPeer, false); kErr != nil && isTerminal(os.Stdin) {
+					pass, pErr := readCLIPassphrase(fmt.Sprintf("Pool Escrow Passphrase for %s: ", opts.OriginPeer))
+					if pErr != nil {
+						fmt.Fprintf(os.Stderr, "%s: %v\n", prog, pErr)
+						os.Exit(1)
+					}
+					if _, uErr := eng.UnsealPeerIntoSession(ctx, opts.OriginPeer, pass); uErr != nil {
+						fmt.Fprintf(os.Stderr, "%s: %v\n", prog, uErr)
+						os.Exit(1)
+					}
+				}
+			}
+		}
+		if strings.TrimSpace(opts.Mount) == "" && !filepath.IsAbs(strings.TrimSpace(opts.RestoreDst)) {
 			fmt.Fprintf(os.Stderr, "%s: -m missing argument\n\n", prog)
 			printUsage(os.Stderr, prog)
 			os.Exit(1)
@@ -855,7 +1231,11 @@ func main() {
 				cliWriteStatusLine(os.Stderr, line)
 			}
 		}
-		err := eng.RunCLIRestore(ctx, opts.TargetSlot, opts.RestoreObj, opts.Mount, opts.Tier, opts.RestoreDst, onProg)
+		archiveArg := opts.RestoreObj
+		if strings.TrimSpace(opts.OriginPeer) != "" && !strings.Contains(archiveArg, "/") {
+			archiveArg = strings.TrimSpace(opts.OriginPeer) + "/" + archiveArg
+		}
+		err := eng.RunCLIRestore(ctx, opts.TargetSlot, archiveArg, opts.Mount, opts.Tier, opts.RestoreDst, onProg)
 		if ansiOut {
 			cliClearStatusLine(os.Stderr)
 		}
@@ -864,7 +1244,11 @@ func main() {
 			os.Exit(1)
 		}
 		if ttyOut {
-			fmt.Printf("%s: restore verified and committed to %s\n", prog, opts.Mount)
+			destDisp := opts.Mount
+			if opts.RestoreDst != "" {
+				destDisp = opts.RestoreDst
+			}
+			fmt.Printf("%s: restore verified and committed to %s\n", prog, destDisp)
 		}
 
 	case opts.RunJobs:

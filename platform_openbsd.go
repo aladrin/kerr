@@ -319,13 +319,14 @@ func BuildDumpPipeline(ctx context.Context, _ *Config, mnt *MountInfo, _ Archive
 	}, nil
 }
 
-// BuildRestoreCmd constructs the OpenBSD `/sbin/restore` command inside stageDir.
+// BuildRestoreCmd constructs the OpenBSD `/sbin/restore` command inside stageDir for FFS dumps,
+// or returns (nil, nil) on PAX/ustar streams so Engine extracts cross-OS PAX archives in-process.
 func BuildRestoreCmd(ctx context.Context, magicHeader []byte, stageDir string, _ string, markedPaths []string, fullSnapshot bool) (*exec.Cmd, error) {
 	if len(magicHeader) >= 8 && string(magicHeader[:8]) == "xFSdump0" {
 		return nil, errors.New("archive is a Linux xfsdump stream; restore on a Linux host with xfsrestore")
 	}
-	if len(magicHeader) >= 262 && string(magicHeader[257:262]) == "ustar" {
-		return nil, errors.New("archive is a ZFS/Btrfs POSIX tar stream; restore on a FreeBSD or Linux host with tar")
+	if isPAXTarStream(magicHeader) {
+		return nil, nil
 	}
 	if _, err := os.Stat(openbsdRestoreBin); err != nil {
 		return nil, fmt.Errorf("missing %s: %w", openbsdRestoreBin, err)
@@ -352,7 +353,7 @@ func IsBenignRestoreExit(_ *exec.Cmd, _ error, _ string, _ []string, _ bool) boo
 	return false
 }
 
-// ProbeHostTools reports OpenBSD backup binaries for `kerr -S`.
+// ProbeHostTools reports OpenBSD backup and cross-OS PAX binaries for `kerr -S`.
 func ProbeHostTools() []string {
 	var lines []string
 	for _, item := range [][2]string{
@@ -365,5 +366,6 @@ func ProbeHostTools() []string {
 			lines = append(lines, fmt.Sprintf("%-11s: READY — %s", item[0], item[1]))
 		}
 	}
+	lines = append(lines, fmt.Sprintf("%-11s: READY — builtin archive/tar (cross-OS PAX)", "pax engine"))
 	return lines
 }

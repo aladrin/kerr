@@ -15,12 +15,43 @@ import (
 	"time"
 )
 
-const ArchiveTimeLayout = "2006-01-02_15:04:05"
+const (
+	ArchiveTimeLayout = "2006-01-02_15:04:05"
+
+	PeerTrustSealed   = "sealed"
+	PeerTrustUnlocked = "unlocked"
+
+	PeerAccessEscrowOnly = "escrow_only"
+	PeerAccessSandbox    = "sandbox"
+	PeerAccessFull       = "full"
+)
 
 // BoolPtr returns a pointer to b for tri-state JSON boolean fields.
 func BoolPtr(b bool) *bool {
 	v := b
 	return &v
+}
+
+// NormalizePeerTrustMode canonicalizes peer key/credential export trust modes ("sealed" or "unlocked").
+func NormalizePeerTrustMode(mode string) string {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case PeerTrustUnlocked:
+		return PeerTrustUnlocked
+	default:
+		return PeerTrustSealed
+	}
+}
+
+// NormalizePeerAccess canonicalizes local inbound peer authorization tiers ("escrow_only", "sandbox", or "full").
+func NormalizePeerAccess(mode string) string {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case PeerAccessEscrowOnly:
+		return PeerAccessEscrowOnly
+	case PeerAccessFull:
+		return PeerAccessFull
+	default:
+		return PeerAccessSandbox
+	}
 }
 
 // TargetConfig defines a single backup/restore destination (maximum 2 active targets per process).
@@ -36,6 +67,7 @@ type TargetConfig struct {
 	SecretAccessKey    string `json:"secret_access_key,omitempty"`    // s3
 	Path               string `json:"path,omitempty"`                 // local / ssh / ftps directory path
 	RequireMount       bool   `json:"require_mount,omitempty"`        // local: require non-root mountpoint (NFS/CIFS/USB safety)
+	SharedMount        bool   `json:"shared_mount,omitempty"`         // local: true when path is a cluster-shared NFS/CIFS/9P mount
 	Host               string `json:"host,omitempty"`                 // ssh / ftps
 	Port               int    `json:"port,omitempty"`                 // ssh (default 22) / ftps (default 21)
 	User               string `json:"user,omitempty"`                 // ssh / ftps
@@ -52,6 +84,19 @@ func (t TargetConfig) Clone() TargetConfig {
 		cp.TLS = BoolPtr(*t.TLS)
 	}
 	return cp
+}
+
+// SanitizedCopy returns a copy of TargetConfig with secret credentials stripped for cleartext peer metadata.
+func (t TargetConfig) SanitizedCopy() TargetConfig {
+	cp := t.Clone()
+	cp.SecretAccessKey = ""
+	cp.Password = ""
+	return cp
+}
+
+// HasStaticSecrets reports whether TargetConfig holds exportable S3 or FTPS/FTP secret credentials.
+func (t TargetConfig) HasStaticSecrets() bool {
+	return strings.TrimSpace(t.SecretAccessKey) != "" || t.Password != ""
 }
 
 // IsEnabled reports whether this target slot is active.
@@ -270,47 +315,65 @@ func (t TargetConfig) DisplayURI(client string) string {
 	}
 }
 
-// Config holds persistent target definitions (max 2), SSL/cryptographic settings, and local OS paths.
+// Config holds persistent target definitions (max 2), SSL/cryptographic settings, peer escrow policy, and local OS paths.
 // Legacy top-level S3 fields remain supported and auto-migrate into Targets[0] when "targets" is omitted.
 type Config struct {
-	Targets         []TargetConfig `json:"targets,omitempty"`
-	Bucket          string         `json:"bucket,omitempty"`
-	Region          string         `json:"region,omitempty"`
-	Endpoint        string         `json:"endpoint,omitempty"`
-	ForcePathStyle  bool           `json:"force_path_style,omitempty"`
-	AWSProfile      string         `json:"aws_profile,omitempty"`
-	AccessKeyID     string         `json:"access_key_id,omitempty"`
-	SecretAccessKey string         `json:"secret_access_key,omitempty"`
-	Client          string         `json:"client"`
-	KeyPath         string         `json:"key_path"`
-	DefaultTier     string         `json:"default_tier"`
-	OpenSSLBin      string         `json:"openssl_bin,omitempty"`
-	LDLibraryPath   string         `json:"ld_library_path,omitempty"`
-	DumpDatesFile   string         `json:"dumpdates_file,omitempty"`
-	ConfigDir       string         `json:"config_dir"`
-	DBDir           string         `json:"db_dir"`
-	LockFile        string         `json:"lock_file"`
-	LogFile         string         `json:"log_file"`
+	Targets             []TargetConfig `json:"targets,omitempty"`
+	Bucket              string         `json:"bucket,omitempty"`
+	Region              string         `json:"region,omitempty"`
+	Endpoint            string         `json:"endpoint,omitempty"`
+	ForcePathStyle      bool           `json:"force_path_style,omitempty"`
+	AWSProfile          string         `json:"aws_profile,omitempty"`
+	AccessKeyID         string         `json:"access_key_id,omitempty"`
+	SecretAccessKey     string         `json:"secret_access_key,omitempty"`
+	Client              string         `json:"client"`
+	KeyPath             string         `json:"key_path"`
+	DefaultTier         string         `json:"default_tier"`
+	OpenSSLBin          string         `json:"openssl_bin,omitempty"`
+	LDLibraryPath       string         `json:"ld_library_path,omitempty"`
+	DumpDatesFile       string         `json:"dumpdates_file,omitempty"`
+	PeerTrustMode       string         `json:"peer_trust_mode,omitempty"`       // sealed (default) | unlocked
+	EscrowTargetSecrets *bool          `json:"escrow_target_secrets,omitempty"` // nil or true = bundle S3/FTPS secrets in .escrow
+	PeerAccess          string         `json:"peer_access,omitempty"`           // escrow_only | sandbox (default) | full
+	PeerRestoreRoot     string         `json:"peer_restore_root,omitempty"`     // sandbox restore root (default <db_dir>/restores)
+	PeerSSHKey          string         `json:"peer_ssh_key,omitempty"`          // optional SSH key for peer RPC
+	ConfigDir           string         `json:"config_dir"`
+	DBDir               string         `json:"db_dir"`
+	LockFile            string         `json:"lock_file"`
+	LogFile             string         `json:"log_file"`
 }
 
 // CLIOptions represents command-line flag overrides and execution modes.
 type CLIOptions struct {
-	ConfigPath   string
-	TargetSlot   int    // -g 1|2 optional target selector (0 = automatic / all configured targets)
-	Bucket       string // -b S3 bucket override
-	Client       string
-	KeyPath      string
-	OpenSSLBin   string
-	Tier         string
-	Mount        string
-	DumpLevel    int    // -1 when unset
-	RestoreObj   string // -r archive name
-	RestoreDst   string // -o optional alternate destination path
-	DeleteObj    string // -D object or snapshot base name
-	QueryMode    string // -q ALL|STANDARD|DEEP_ARCHIVE|LOCAL|SSH|FTPS|FTP|MULTIPART
-	RunJobs      bool   // -J poll and execute pending restore jobs (+ daily orphan sweep)
-	PruneOrphans bool   // -P abort/remove stale incomplete uploads & temp files
-	ForceTUI     bool   // -u force interactive TUI
+	ConfigPath     string
+	TargetSlot     int    // -g 1|2 optional target selector (0 = automatic / all configured targets)
+	Bucket         string // -b S3 bucket override
+	Client         string
+	KeyPath        string
+	OpenSSLBin     string
+	Tier           string
+	Mount          string
+	DumpLevel      int    // -1 when unset
+	RestoreObj     string // -r archive name
+	RestoreDst     string // -o optional alternate destination path
+	OriginPeer     string // -H / --origin snapshot origin peer client
+	DestPeer       string // -R / --dest-peer restore destination peer client
+	DeleteObj      string // -D object or snapshot base name
+	QueryMode      string // -q ALL|STANDARD|DEEP_ARCHIVE|LOCAL|SSH|FTPS|FTP|MULTIPART
+	RunJobs        bool   // -J poll and execute pending restore jobs (+ daily orphan & peer sweep)
+	RunJobID       string // --run-job <id> detached background restore worker
+	CancelJobID    string // --cancel-job <id> terminate active restore worker & clean staging
+	PruneOrphans   bool   // -P abort/remove stale incomplete uploads & temp files
+	ForceTUI       bool   // -u force interactive TUI
+	PeerStdio      bool   // --peer-stdio SSH stdio JSON-RPC server
+	PeerPriv       bool   // --peer-priv single-entrypoint privileged helper
+	PeerCaller     string // --peer-caller optional authorized_keys peer label
+	PeerList       bool   // --peer-list display peer pool status
+	PeerAdd        string // --peer-add [user@]host[:port]
+	PeerRemove     string // --peer-remove <client>
+	PeerSync       bool   // --peer-sync synchronize peer registry and escrow bundles
+	PeerPasswd     bool   // --peer-passwd set or rotate Pool Escrow Passphrase
+	PeerSSHKeyFlag string // --peer-key SSH identity path for --peer-add
 }
 
 // DefaultHostnameShort returns the short local hostname without domain suffix.
@@ -347,16 +410,19 @@ func NormalizeTier(tier string) string {
 // DefaultConfig returns a baseline configuration populated with OS-appropriate defaults.
 func DefaultConfig() *Config {
 	return &Config{
-		Region:        defaultAWSRegion(),
-		AWSProfile:    os.Getenv("AWS_PROFILE"),
-		Client:        DefaultHostnameShort(),
-		DefaultTier:   "Bulk",
-		OpenSSLBin:    DefaultOpenSSLBin,
-		DumpDatesFile: DefaultDumpDatesPath,
-		ConfigDir:     DefaultConfigDir,
-		DBDir:         DefaultDBDir,
-		LockFile:      DefaultLockFile,
-		LogFile:       DefaultLogFile,
+		Region:              defaultAWSRegion(),
+		AWSProfile:          os.Getenv("AWS_PROFILE"),
+		Client:              DefaultHostnameShort(),
+		DefaultTier:         "Bulk",
+		OpenSSLBin:          DefaultOpenSSLBin,
+		DumpDatesFile:       DefaultDumpDatesPath,
+		PeerTrustMode:       PeerTrustSealed,
+		EscrowTargetSecrets: BoolPtr(true),
+		PeerAccess:          PeerAccessSandbox,
+		ConfigDir:           DefaultConfigDir,
+		DBDir:               DefaultDBDir,
+		LockFile:            DefaultLockFile,
+		LogFile:             DefaultLogFile,
 	}
 }
 
@@ -366,6 +432,9 @@ func (c *Config) Clone() *Config {
 		return DefaultConfig()
 	}
 	cp := *c
+	if c.EscrowTargetSecrets != nil {
+		cp.EscrowTargetSecrets = BoolPtr(*c.EscrowTargetSecrets)
+	}
 	if len(c.Targets) > 0 {
 		cp.Targets = make([]TargetConfig, len(c.Targets))
 		for i := range c.Targets {
@@ -414,6 +483,17 @@ func (c *Config) Normalize() {
 		c.Client = DefaultHostnameShort()
 	}
 	c.DefaultTier = NormalizeTier(c.DefaultTier)
+	c.PeerTrustMode = NormalizePeerTrustMode(c.PeerTrustMode)
+	if c.EscrowTargetSecrets == nil {
+		c.EscrowTargetSecrets = BoolPtr(true)
+	}
+	c.PeerAccess = NormalizePeerAccess(c.PeerAccess)
+	c.PeerRestoreRoot = strings.TrimSpace(c.PeerRestoreRoot)
+	if c.PeerRestoreRoot != "" {
+		c.PeerRestoreRoot = filepath.Clean(c.PeerRestoreRoot)
+	}
+	c.PeerSSHKey = strings.TrimSpace(c.PeerSSHKey)
+
 	if strings.TrimSpace(c.ConfigDir) == "" {
 		c.ConfigDir = DefaultConfigDir
 	}
@@ -591,6 +671,77 @@ func (c *Config) EffectiveTier(override string) string {
 	return "Bulk"
 }
 
+func (c *Config) EffectivePeerTrustMode() string {
+	if c == nil {
+		return PeerTrustSealed
+	}
+	return NormalizePeerTrustMode(c.PeerTrustMode)
+}
+
+func (c *Config) EffectiveEscrowTargetSecrets() bool {
+	if c == nil || c.EscrowTargetSecrets == nil {
+		return true
+	}
+	return *c.EscrowTargetSecrets
+}
+
+func (c *Config) EffectivePeerAccess() string {
+	if c == nil {
+		return PeerAccessSandbox
+	}
+	return NormalizePeerAccess(c.PeerAccess)
+}
+
+func (c *Config) EffectivePeerRestoreRoot() string {
+	if c != nil && strings.TrimSpace(c.PeerRestoreRoot) != "" {
+		clean := filepath.Clean(strings.TrimSpace(c.PeerRestoreRoot))
+		if filepath.IsAbs(clean) && clean != "/" {
+			return clean
+		}
+	}
+	return filepath.Join(c.EffectiveDBDir(), "restores")
+}
+
+func (c *Config) DefaultPeerSSHKeyPath() string {
+	return filepath.Join(c.EffectiveConfigDir(), "id_ed25519_peer")
+}
+
+func (c *Config) EffectivePeerSSHKey() string {
+	if c != nil && strings.TrimSpace(c.PeerSSHKey) != "" {
+		return strings.TrimSpace(c.PeerSSHKey)
+	}
+	defKey := c.DefaultPeerSSHKeyPath()
+	if st, err := os.Stat(defKey); err == nil && !st.IsDir() {
+		return defKey
+	}
+	return ""
+}
+
+func (c *Config) PoolKeyPath() string {
+	return filepath.Join(c.EffectiveConfigDir(), "pool.key")
+}
+
+func (c *Config) PeerKnownHostsPath() string {
+	return filepath.Join(c.EffectiveConfigDir(), "peer_known_hosts")
+}
+
+func (c *Config) PeersDir() string {
+	return filepath.Join(c.EffectiveDBDir(), "peers")
+}
+
+func (c *Config) PeersRegistryPath() string {
+	return filepath.Join(c.PeersDir(), "peers.json")
+}
+
+func (c *Config) PeerEscrowPath(client string) string {
+	clean := strings.Trim(strings.TrimSpace(client), "/")
+	return filepath.Join(c.PeersDir(), clean+".escrow")
+}
+
+func (c *Config) PeerSyncStampFile() string {
+	return filepath.Join(c.EffectiveDBDir(), ".peer_sync_last")
+}
+
 func (c *Config) JobsDir() string {
 	return filepath.Join(c.EffectiveDBDir(), "jobs")
 }
@@ -644,6 +795,9 @@ func (c *Config) ApplyCLI(opts CLIOptions) {
 	if strings.TrimSpace(opts.Tier) != "" {
 		c.DefaultTier = NormalizeTier(opts.Tier)
 	}
+	if strings.TrimSpace(opts.PeerSSHKeyFlag) != "" {
+		c.PeerSSHKey = strings.TrimSpace(opts.PeerSSHKeyFlag)
+	}
 	c.Normalize()
 }
 
@@ -670,12 +824,13 @@ func applyLDLibraryPath(baseEnv []string, ldPath string) []string {
 	return out
 }
 
-// EnsureDirs creates required configuration, cache, and job directories with 0700 permissions.
+// EnsureDirs creates required configuration, cache, peer, and job directories with 0700 permissions.
 func EnsureDirs(cfg *Config) error {
 	dirs := []string{
 		cfg.EffectiveConfigDir(),
 		cfg.EffectiveDBDir(),
 		cfg.JobsDir(),
+		cfg.PeersDir(),
 		cfg.CatalogCacheDir(cfg.EffectiveClient()),
 	}
 	for _, d := range dirs {

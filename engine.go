@@ -37,6 +37,7 @@ const (
 	JobCommitting  = "COMMITTING"
 	JobCompleted   = "COMPLETED"
 	JobFailed      = "FAILED"
+	JobCancelled   = "CANCELLED"
 
 	MaxCatalogBytes = 256 * 1024 * 1024
 
@@ -487,28 +488,52 @@ type DumpProgress struct {
 	CatalogCount int
 }
 
-// RestoreJob tracks persistent and live progress for local, SSH, FTPS/FTP, or S3 Glacier restore operations.
+// RestoreJob tracks persistent and live progress for local, SSH, FTPS/FTP, S3 Glacier, and cross-peer restore operations.
 type RestoreJob struct {
-	ID            string      `json:"id"`
-	CreatedAt     time.Time   `json:"created_at"`
-	UpdatedAt     time.Time   `json:"updated_at"`
-	Client        string      `json:"client"`
-	TargetSlot    int         `json:"target_slot,omitempty"` // 0 = auto fastest READY target; 1..2 = explicit target slot
-	SourceURI     string      `json:"source_uri,omitempty"`
-	Archive       ArchiveMeta `json:"archive"`
-	MountPoint    string      `json:"mount_point"`
-	Tier          string      `json:"tier"`
-	Mode          string      `json:"mode"`        // OVERWRITE | NEW_PATH
-	TargetDest    string      `json:"target_dest"` // Destination file/dir/suffix when Mode == NEW_PATH
-	MarkedPaths   []string    `json:"marked_paths"`
-	FullSnapshot  bool        `json:"full_snapshot"`
-	Status        string      `json:"status"`
-	TotalBytes    int64       `json:"total_bytes"`
-	DoneBytes     int64       `json:"done_bytes"`
-	SpeedBPS      float64     `json:"speed_bps"`
-	Message       string      `json:"message"`
-	Error         string      `json:"error,omitempty"`
-	RestoredCount int         `json:"restored_count"`
+	ID              string      `json:"id"`
+	CreatedAt       time.Time   `json:"created_at"`
+	UpdatedAt       time.Time   `json:"updated_at"`
+	Client          string      `json:"client"`
+	OriginClient    string      `json:"origin_client,omitempty"`
+	DestClient      string      `json:"dest_client,omitempty"`
+	Controller      string      `json:"controller,omitempty"`
+	TargetSlot      int         `json:"target_slot,omitempty"` // 0 = auto fastest READY target; 1..2 = explicit target slot
+	SourceURI       string      `json:"source_uri,omitempty"`
+	Archive         ArchiveMeta `json:"archive"`
+	MountPoint      string      `json:"mount_point"`
+	Tier            string      `json:"tier"`
+	Mode            string      `json:"mode"`        // OVERWRITE | NEW_PATH
+	TargetDest      string      `json:"target_dest"` // Destination file/dir/suffix when Mode == NEW_PATH
+	SandboxConfined bool        `json:"sandbox_confined,omitempty"`
+	HasForeignLease bool        `json:"has_foreign_lease,omitempty"`
+	WorkerPID       int         `json:"worker_pid,omitempty"`
+	StagePath       string      `json:"stage_path,omitempty"`
+	MarkedPaths     []string    `json:"marked_paths"`
+	FullSnapshot    bool        `json:"full_snapshot"`
+	Status          string      `json:"status"`
+	TotalBytes      int64       `json:"total_bytes"`
+	DoneBytes       int64       `json:"done_bytes"`
+	SpeedBPS        float64     `json:"speed_bps"`
+	Message         string      `json:"message"`
+	Error           string      `json:"error,omitempty"`
+	RestoredCount   int         `json:"restored_count"`
+}
+
+// PeerRestoreJobSpec defines parameters for queuing a local, sandboxed, or cross-peer restore job.
+type PeerRestoreJobSpec struct {
+	OriginClient    string
+	Controller      string
+	TargetSlot      int
+	Archive         ArchiveMeta
+	MountPoint      string
+	Tier            string
+	Mode            string
+	TargetDest      string
+	MarkedPaths     []string
+	FullSnapshot    bool
+	SandboxConfined bool
+	ForeignKeyHex   string
+	ForeignTargets  []TargetConfig
 }
 
 func (j *RestoreJob) Clone() RestoreJob {
@@ -520,14 +545,18 @@ func (j *RestoreJob) Clone() RestoreJob {
 }
 
 func (j RestoreJob) IsTerminal() bool {
-	return j.Status == JobCompleted || j.Status == JobFailed
+	return j.Status == JobCompleted || j.Status == JobFailed || j.Status == JobCancelled
 }
 
-// Engine coordinates configuration, SSL/ChaCha20 cryptography, multi-target stores, catalogs, dumps, and staged restores.
+// Engine coordinates configuration, SSL/ChaCha20 cryptography, multi-target stores, peer sessions, catalogs, dumps, and staged restores.
 type Engine struct {
 	cfgMu      sync.RWMutex
 	cfg        *Config
 	configPath string
+
+	peerMu        sync.RWMutex
+	unsealedPeers map[string]*UnsealedPeerSession
+	rpcClients    map[string]io.Closer
 
 	catMu        sync.RWMutex
 	catalogCache map[string]map[string]CatalogEntry // baseName -> relPath -> entry
@@ -536,6 +565,7 @@ type Engine struct {
 	jobMu      sync.Mutex
 	jobs       map[string]*RestoreJob
 	runningIDs map[string]bool
+	cancelFns  map[string]context.CancelFunc
 	execMu     sync.Mutex // Serializes local staging/extraction executions
 }
 
@@ -549,13 +579,29 @@ func NewEngine(cfg *Config, configPath string) *Engine {
 		configPath = DefaultConfigFile
 	}
 	return &Engine{
-		cfg:          cfg.Clone(),
-		configPath:   configPath,
-		catalogCache: make(map[string]map[string]CatalogEntry),
-		catalogOrder: make(map[string][]CatalogEntry),
-		jobs:         make(map[string]*RestoreJob),
-		runningIDs:   make(map[string]bool),
+		cfg:           cfg.Clone(),
+		configPath:    configPath,
+		unsealedPeers: make(map[string]*UnsealedPeerSession),
+		rpcClients:    make(map[string]io.Closer),
+		catalogCache:  make(map[string]map[string]CatalogEntry),
+		catalogOrder:  make(map[string][]CatalogEntry),
+		jobs:          make(map[string]*RestoreJob),
+		runningIDs:    make(map[string]bool),
+		cancelFns:     make(map[string]context.CancelFunc),
 	}
+}
+
+// Close releases any cached SSH peer RPC pipes and wipes unsealed foreign keys from RAM.
+func (e *Engine) Close() {
+	e.ClearUnsealedPeers("")
+	e.peerMu.Lock()
+	for k, c := range e.rpcClients {
+		if c != nil {
+			_ = c.Close()
+		}
+		delete(e.rpcClients, k)
+	}
+	e.peerMu.Unlock()
 }
 
 // ConfigSnapshot returns a safe copy of the active Config.
@@ -584,7 +630,7 @@ func (e *Engine) ApplyRuntimeConfig(newCfg *Config) {
 	e.cfgMu.Unlock()
 }
 
-// UpdateAndSaveConfig validates, saves to disk (0600), and activates newCfg.
+// UpdateAndSaveConfig validates, saves to disk (0600), activates newCfg, and refreshes local peer registry metadata.
 func (e *Engine) UpdateAndSaveConfig(newCfg *Config) error {
 	if newCfg == nil {
 		return errors.New("nil config")
@@ -598,15 +644,269 @@ func (e *Engine) UpdateAndSaveConfig(newCfg *Config) error {
 	if err := EnsureDirs(cp); err != nil {
 		return err
 	}
+	_ = ensurePeersStoragePerms(cp)
 	e.cfgMu.Lock()
 	e.cfg = cp
 	e.cfgMu.Unlock()
+
+	_, _ = RefreshSelfPeerState(context.Background(), cp, "")
 	return nil
+}
+
+// SetUnsealedPeer caches a foreign peer's unsealed key and target configuration in controller RAM only.
+func (e *Engine) SetUnsealedPeer(client string, km *KeyMaterial, targets []TargetConfig, trustMode string) {
+	clean := strings.TrimSpace(client)
+	if clean == "" || km == nil {
+		return
+	}
+	clonedTargets := make([]TargetConfig, 0, len(targets))
+	for _, t := range targets {
+		clonedTargets = append(clonedTargets, t.Clone())
+	}
+	e.peerMu.Lock()
+	if prev, ok := e.unsealedPeers[clean]; ok && prev != nil {
+		prev.Wipe()
+	}
+	e.unsealedPeers[clean] = &UnsealedPeerSession{
+		Client:    clean,
+		Key:       km.Clone(),
+		Targets:   clonedTargets,
+		UnsealAt:  time.Now(),
+		TrustMode: NormalizePeerTrustMode(trustMode),
+	}
+	e.peerMu.Unlock()
+}
+
+// HasUnsealedPeer reports whether a foreign peer's key is currently unsealed in controller RAM.
+func (e *Engine) HasUnsealedPeer(client string) bool {
+	clean := strings.TrimSpace(client)
+	e.peerMu.RLock()
+	sess, ok := e.unsealedPeers[clean]
+	has := ok && sess != nil && sess.Key != nil
+	e.peerMu.RUnlock()
+	return has
+}
+
+// ExportOriginCredentials returns a peer's hex master key and active TargetConfigs from RAM or unlocked pool escrow.
+func (e *Engine) ExportOriginCredentials(ctx context.Context, originClient string) (string, []TargetConfig, error) {
+	cfg := e.ConfigSnapshot()
+	clean := strings.TrimSpace(originClient)
+	if clean == "" || clean == cfg.EffectiveClient() {
+		km, err := e.EnsureKeyForClient(cfg.EffectiveClient(), false)
+		if err != nil {
+			return "", nil, err
+		}
+		defer km.Wipe()
+		hexBytes, err := km.EncodeHex()
+		if err != nil {
+			return "", nil, err
+		}
+		defer clear(hexBytes)
+		targets, err := cfg.ConfiguredTargets()
+		return strings.TrimSpace(string(hexBytes)), targets, err
+	}
+
+	e.peerMu.RLock()
+	if sess, ok := e.unsealedPeers[clean]; ok && sess != nil && sess.Key != nil {
+		kmCopy := sess.Key.Clone()
+		tCopy := make([]TargetConfig, len(sess.Targets))
+		for i := range sess.Targets {
+			tCopy[i] = sess.Targets[i].Clone()
+		}
+		e.peerMu.RUnlock()
+		defer kmCopy.Wipe()
+		hexBytes, err := kmCopy.EncodeHex()
+		if err != nil {
+			return "", nil, err
+		}
+		defer clear(hexBytes)
+		targets, _ := e.ResolveTargetConfigsForOrigin(clean, tCopy)
+		return strings.TrimSpace(string(hexBytes)), targets, nil
+	}
+	e.peerMu.RUnlock()
+
+	km, err := e.EnsureKeyForClient(clean, false)
+	if err != nil {
+		return "", nil, fmt.Errorf("origin %s key is sealed or unavailable (unseal peer first): %w", clean, err)
+	}
+	defer km.Wipe()
+	hexBytes, err := km.EncodeHex()
+	if err != nil {
+		return "", nil, err
+	}
+	defer clear(hexBytes)
+	targets, tErr := e.ResolveTargetConfigsForOrigin(clean, nil)
+	return strings.TrimSpace(string(hexBytes)), targets, tErr
+}
+
+// ClearUnsealedPeers wipes and drops one (or all when client == "") unsealed peer sessions from RAM.
+func (e *Engine) ClearUnsealedPeers(client string) {
+	clean := strings.TrimSpace(client)
+	e.peerMu.Lock()
+	defer e.peerMu.Unlock()
+	if clean == "" {
+		for k, sess := range e.unsealedPeers {
+			if sess != nil {
+				sess.Wipe()
+			}
+			delete(e.unsealedPeers, k)
+		}
+		return
+	}
+	if sess, ok := e.unsealedPeers[clean]; ok {
+		if sess != nil {
+			sess.Wipe()
+		}
+		delete(e.unsealedPeers, clean)
+	}
+}
+
+// UnsealPeerIntoSession unseals `<db_dir>/peers/<client>.escrow` using `passphrase` (or `pool.key` when unlocked)
+// and caches the key + target credentials in controller RAM.
+func (e *Engine) UnsealPeerIntoSession(ctx context.Context, client, passphrase string) (string, error) {
+	cfg := e.ConfigSnapshot()
+	env, err := LoadEscrowEnvelope(cfg, client)
+	if err != nil {
+		return "", err
+	}
+	var poolKM *KeyMaterial
+	if NormalizePeerTrustMode(env.TrustMode) == PeerTrustUnlocked {
+		poolKM, err = EnsurePoolKey(cfg, false)
+		if err != nil {
+			return "", err
+		}
+		defer poolKM.Wipe()
+	}
+	payload, km, err := UnsealEscrowBundle(ctx, env, passphrase, poolKM)
+	if err != nil {
+		return "", err
+	}
+	fp := km.Fingerprint()
+	e.SetUnsealedPeer(env.Client, km, payload.Targets, env.TrustMode)
+	payload.Wipe()
+	km.Wipe()
+	return fp, nil
 }
 
 // NewStores builds all active TargetStores (1 or 2) from the current engine configuration.
 func (e *Engine) NewStores(ctx context.Context) ([]TargetStore, error) {
 	return NewTargetStores(ctx, e.ConfigSnapshot())
+}
+
+// ResolveTargetConfigsForOrigin resolves usable TargetConfigs for originClient using the 3-step fallback:
+//  1. Explicit job lease / RAM-unsealed session / unlocked pool.key escrow targets (skipping non-shared `local`).
+//  2. Sanitized `peers.json` targets enriched with matching local S3 credentials when `SecretAccessKey` is empty.
+//  3. Local `cfg.ActiveTargets()` fallback for unmanaged prefixes sharing this host's own target.
+func (e *Engine) ResolveTargetConfigsForOrigin(originClient string, leaseTargets []TargetConfig) ([]TargetConfig, error) {
+	cfg := e.ConfigSnapshot()
+	cleanOrigin := strings.TrimSpace(originClient)
+	if cleanOrigin == "" || cleanOrigin == cfg.EffectiveClient() {
+		return cfg.ActiveTargets()
+	}
+
+	var rawTargets []TargetConfig
+	if len(leaseTargets) > 0 {
+		for _, t := range leaseTargets {
+			rawTargets = append(rawTargets, t.Clone())
+		}
+	}
+	if len(rawTargets) == 0 {
+		e.peerMu.RLock()
+		if sess, ok := e.unsealedPeers[cleanOrigin]; ok && sess != nil && len(sess.Targets) > 0 {
+			for _, t := range sess.Targets {
+				rawTargets = append(rawTargets, t.Clone())
+			}
+		}
+		e.peerMu.RUnlock()
+	}
+	if len(rawTargets) == 0 {
+		if env, err := LoadEscrowEnvelope(cfg, cleanOrigin); err == nil && env != nil && NormalizePeerTrustMode(env.TrustMode) == PeerTrustUnlocked {
+			if poolKM, pErr := EnsurePoolKey(cfg, false); pErr == nil {
+				if payload, km, uErr := UnsealEscrowBundle(context.Background(), env, "", poolKM); uErr == nil {
+					for _, t := range payload.Targets {
+						rawTargets = append(rawTargets, t.Clone())
+					}
+					payload.Wipe()
+					km.Wipe()
+				}
+				poolKM.Wipe()
+			}
+		}
+	}
+	if len(rawTargets) == 0 {
+		if reg, err := LoadPeerRegistry(cfg); err == nil && reg != nil {
+			if peer, ok := reg.Peers[cleanOrigin]; ok && len(peer.Targets) > 0 {
+				for _, t := range peer.Targets {
+					rawTargets = append(rawTargets, t.Clone())
+				}
+			}
+		}
+	}
+
+	localTargets, _ := cfg.ConfiguredTargets()
+	var usable []TargetConfig
+	for _, tc := range rawTargets {
+		if !tc.IsEnabled() {
+			continue
+		}
+		cp := tc.Clone()
+		cp.Normalize(defaultAWSRegion(), os.Getenv("AWS_PROFILE"))
+		if cp.DriverKind() == TargetTypeLocal && !cp.SharedMount {
+			continue
+		}
+		if cp.DriverKind() == TargetTypeS3 && cp.SecretAccessKey == "" {
+			for _, lt := range localTargets {
+				if lt.DriverKind() == TargetTypeS3 &&
+					strings.EqualFold(lt.Bucket, cp.Bucket) &&
+					strings.EqualFold(lt.Endpoint, cp.Endpoint) {
+					if cp.AccessKeyID == "" || cp.AccessKeyID == lt.AccessKeyID {
+						cp.AccessKeyID = lt.AccessKeyID
+						cp.SecretAccessKey = lt.SecretAccessKey
+						if cp.AWSProfile == "" {
+							cp.AWSProfile = lt.AWSProfile
+						}
+						break
+					}
+				}
+			}
+		}
+		if cp.Validate() == nil {
+			usable = append(usable, cp)
+		}
+		if len(usable) == MaxTargets {
+			break
+		}
+	}
+
+	if len(usable) > 0 {
+		return usable, nil
+	}
+	return cfg.ActiveTargets()
+}
+
+// StoresForOrigin builds TargetStores for originClient and optional targetSlot (0 = all, 1..2 = specific slot).
+func (e *Engine) StoresForOrigin(ctx context.Context, originClient string, targetSlot int, leaseTargets []TargetConfig) ([]TargetStore, error) {
+	tCfgs, err := e.ResolveTargetConfigsForOrigin(originClient, leaseTargets)
+	if err != nil {
+		return nil, err
+	}
+	stores := make([]TargetStore, 0, len(tCfgs))
+	for i, tc := range tCfgs {
+		st, sErr := NewTargetStore(ctx, i+1, tc)
+		if sErr != nil {
+			return nil, sErr
+		}
+		stores = append(stores, st)
+	}
+	if targetSlot == 0 {
+		return stores, nil
+	}
+	for _, st := range stores {
+		if st.Slot() == targetSlot {
+			return []TargetStore{st}, nil
+		}
+	}
+	return nil, fmt.Errorf("target slot %d is not enabled for %s (available targets: %d)", targetSlot, originClient, len(stores))
 }
 
 // SelectStores returns all active stores when targetSlot == 0, or the single requested slot (1 or 2).
@@ -649,17 +949,48 @@ func (e *Engine) ResolveSSL() (*SSLRuntime, error) {
 	return ResolveSSLRuntime(e.ConfigSnapshot())
 }
 
-// EnsureKeyForClient loads or atomically creates the 0400 master keyfile for client.
+// EnsureKeyForClient resolves a client's KeyMaterial from RAM session cache, local 0400 keyfile, or unlocked pool.key escrow.
 func (e *Engine) EnsureKeyForClient(client string, createIfMissing bool) (*KeyMaterial, error) {
 	cfg := e.ConfigSnapshot()
-	keyPath := cfg.EffectiveKeyPath()
-	if strings.TrimSpace(client) != "" && client != cfg.EffectiveClient() && strings.TrimSpace(cfg.KeyPath) == "" {
-		keyPath = filepath.Join(cfg.EffectiveConfigDir(), strings.TrimSpace(client)+".key")
+	selfClient := cfg.EffectiveClient()
+	cleanClient := strings.TrimSpace(client)
+	if cleanClient == "" {
+		cleanClient = selfClient
 	}
-	if createIfMissing {
+
+	e.peerMu.RLock()
+	if sess, ok := e.unsealedPeers[cleanClient]; ok && sess != nil && sess.Key != nil {
+		cp := sess.Key.Clone()
+		e.peerMu.RUnlock()
+		return cp, nil
+	}
+	e.peerMu.RUnlock()
+
+	keyPath := cfg.EffectiveKeyPath()
+	if cleanClient != selfClient && strings.TrimSpace(cfg.KeyPath) == "" {
+		keyPath = filepath.Join(cfg.EffectiveConfigDir(), cleanClient+".key")
+	}
+	if createIfMissing && cleanClient == selfClient {
 		return LoadOrCreateKey(keyPath)
 	}
-	return LoadKey(keyPath)
+	km, err := LoadKey(keyPath)
+	if err == nil {
+		return km, nil
+	}
+
+	if cleanClient != selfClient {
+		if env, eErr := LoadEscrowEnvelope(cfg, cleanClient); eErr == nil && env != nil && NormalizePeerTrustMode(env.TrustMode) == PeerTrustUnlocked {
+			if poolKM, pErr := EnsurePoolKey(cfg, false); pErr == nil {
+				payload, uKM, uErr := UnsealEscrowBundle(context.Background(), env, "", poolKM)
+				poolKM.Wipe()
+				if uErr == nil {
+					payload.Wipe()
+					return uKM, nil
+				}
+			}
+		}
+	}
+	return nil, err
 }
 
 type byteCounterWriter struct {
@@ -901,12 +1232,7 @@ type baselineResolution struct {
 	note           string
 }
 
-// resolveCommonTargetBaseline silently enforces cross-target incremental consistency across all active targets:
-//  1. Explicit full (-d 0) -> new L0 on all targets.
-//  2. Incremental (-d 1..9) -> newest matching incremental (< requestedLevel) complete on all targets with an
-//     unbroken shared chain back to L0 and valid local driver state.
-//  3. Fallback -> newest matching full (L0) complete on all targets with valid local driver state.
-//  4. Remediation -> promote to new full (L0) when no shared baseline exists across all targets.
+// resolveCommonTargetBaseline silently enforces cross-target incremental consistency across all active targets.
 func resolveCommonTargetBaseline(
 	ctx context.Context,
 	cfg *Config,
@@ -996,7 +1322,6 @@ func resolveCommonTargetBaseline(
 			return baselineResolution{}, false
 		}
 
-		// Verify every target resolves the exact same unbroken L0..cand chain and has no newer unshared L0.
 		for i := range stores {
 			tChain := SnapshotChainForTarget(perTargetSnaps[i], cand)
 			if !sameSnapshotChain(chain, tChain) {
@@ -1019,8 +1344,6 @@ func resolveCommonTargetBaseline(
 		if localCap > baseLevel && localCap < effLevel {
 			effLevel = localCap
 		}
-		// If any target holds an unshared intermediate incremental newer than cand at < effLevel,
-		// clamp effLevel down so the new shared dump cleanly supersedes that orphaned branch on all targets.
 		for i := range stores {
 			for _, s := range perTargetSnaps[i] {
 				if s.Meta.BaseName != cand.Meta.BaseName &&
@@ -1045,7 +1368,6 @@ func resolveCommonTargetBaseline(
 		}, true
 	}
 
-	// Step 1: Newest matching incremental (1 <= level < requestedLevel) valid across all targets + local driver.
 	for _, cand := range commonSnaps {
 		if cand.Meta.Level >= 1 && cand.Meta.Level < requestedLevel {
 			if res, ok := tryCandidate(cand); ok {
@@ -1054,7 +1376,6 @@ func resolveCommonTargetBaseline(
 		}
 	}
 
-	// Step 2: Newest matching full (L0) valid across all targets + local driver.
 	for _, cand := range commonSnaps {
 		if cand.Meta.Level == 0 {
 			if res, ok := tryCandidate(cand); ok {
@@ -1063,7 +1384,6 @@ func resolveCommonTargetBaseline(
 		}
 	}
 
-	// Step 3: No shared baseline valid across all targets + local state -> silently promote to new full (L0).
 	return baselineResolution{
 		effectiveLevel: 0,
 		fullDump:       true,
@@ -1071,9 +1391,6 @@ func resolveCommonTargetBaseline(
 	}
 }
 
-// alignDumpSecondBoundary advances past the next whole-second wall-clock tick (+20ms coarse-clock guard)
-// before taking a snapshot or launching dump(8), ensuring pre-existing sub-second mtimes are strictly < dumpStartTime
-// while post-snapshot writes in the new second are >= dumpStartTime.
 func alignDumpSecondBoundary(ctx context.Context) (time.Time, error) {
 	now := time.Now()
 	nextSecUnix := now.Unix() + 1
@@ -1109,6 +1426,7 @@ func (e *Engine) RunDump(ctx context.Context, mountPoint string, level int, onPr
 	if err := EnsureDirs(cfg); err != nil {
 		return nil, false, err
 	}
+	_ = ensurePeersStoragePerms(cfg)
 	sslRT, err := ResolveSSLRuntime(cfg)
 	if err != nil {
 		return nil, false, err
@@ -1133,6 +1451,9 @@ func (e *Engine) RunDump(ctx context.Context, mountPoint string, level int, onPr
 		return nil, false, err
 	}
 	defer km.Wipe()
+	if km.Created {
+		_, _ = RefreshSelfPeerState(ctx, cfg, "")
+	}
 
 	stores, err := NewTargetStores(ctx, cfg)
 	if err != nil {
@@ -1140,7 +1461,6 @@ func (e *Engine) RunDump(ctx context.Context, mountPoint string, level int, onPr
 	}
 
 	client := cfg.EffectiveClient()
-	// Preflight all configured targets before resolving shared baselines or starting dump pipelines.
 	for _, st := range stores {
 		if onProgress != nil {
 			onProgress(DumpProgress{Phase: fmt.Sprintf("Checking target %d (%s)", st.Slot(), st.Driver())})
@@ -1345,7 +1665,6 @@ func (e *Engine) RunDump(ctx context.Context, mountPoint string, level int, onPr
 			restoreOrigDumpDates()
 			return nil, true, fmt.Errorf("start TOC reader (%s): %w", pipe.TocCmd.Path, err)
 		}
-		// Hand sole ownership of the read descriptor to TocCmd; os/exec spawns zero stdin-copier goroutine.
 		_ = catPipeR.Close()
 
 		go func() {
@@ -1515,7 +1834,6 @@ func (e *Engine) RunDump(ctx context.Context, mountPoint string, level int, onPr
 		return nil, true, catRes.err
 	}
 
-	// Upload domain-bound HMAC-SHA256 for the archive across all active targets.
 	_, dataHMACRec, err := encStream.SumHMAC()
 	if err != nil {
 		rollbackRemoteBundle()
@@ -1528,7 +1846,6 @@ func (e *Engine) RunDump(ctx context.Context, mountPoint string, level int, onPr
 		return nil, true, err
 	}
 
-	// Compress, cache locally (0600), encrypt, sign, and upload catalog to all active targets.
 	if onProgress != nil {
 		onProgress(DumpProgress{
 			Phase:        fmt.Sprintf("Uploading authenticated catalog (%s)", targetsLabel),
@@ -1590,6 +1907,11 @@ func (e *Engine) cacheCatalogInMemory(baseName string, entries []CatalogEntry) {
 	e.catMu.Unlock()
 }
 
+// CacheCatalogEntries inserts verified catalog entries into the in-memory cache (used for live peer SSH delegation).
+func (e *Engine) CacheCatalogEntries(baseName string, entries []CatalogEntry) {
+	e.cacheCatalogInMemory(baseName, entries)
+}
+
 // CachedCatalogEntries returns an already-loaded snapshot catalog from memory without network or disk I/O.
 func (e *Engine) CachedCatalogEntries(baseName string) ([]CatalogEntry, bool) {
 	e.catMu.RLock()
@@ -1599,7 +1921,7 @@ func (e *Engine) CachedCatalogEntries(baseName string) ([]CatalogEntry, bool) {
 }
 
 // LoadCatalog loads a snapshot's file catalog from memory, local 0600 cache, or the highest-priority target store
-// (verifying domain-bound HMAC-SHA256 before caching).
+// (verifying domain-bound HMAC-SHA256 and automatically handling cross-OS ChaCha20 dialect differences).
 func (e *Engine) LoadCatalog(ctx context.Context, meta ArchiveMeta, preferredSlot int) ([]CatalogEntry, error) {
 	if entries, ok := e.CachedCatalogEntries(meta.BaseName); ok {
 		return entries, nil
@@ -1616,7 +1938,7 @@ func (e *Engine) LoadCatalog(ctx context.Context, meta ArchiveMeta, preferredSlo
 
 	sslRT, err := ResolveSSLRuntime(cfg)
 	if err != nil {
-		return nil, err
+		sslRT = BuiltinSSLRuntime()
 	}
 	km, err := e.EnsureKeyForClient(meta.Client, false)
 	if err != nil {
@@ -1624,7 +1946,7 @@ func (e *Engine) LoadCatalog(ctx context.Context, meta ArchiveMeta, preferredSlo
 	}
 	defer km.Wipe()
 
-	stores, err := NewTargetStores(ctx, cfg)
+	stores, err := e.StoresForOrigin(ctx, meta.Client, 0, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -1642,7 +1964,7 @@ func (e *Engine) LoadCatalog(ctx context.Context, meta ArchiveMeta, preferredSlo
 			lastErr = fmt.Errorf("fetch catalog HMAC (%s) from target %d: %w", meta.ListHMAC, store.Slot(), hErr)
 			continue
 		}
-		compressedCat, vErr := VerifyAndDecryptBytes(ctx, sslRT, km, meta.ListKey, cipherCat, hmacRec)
+		compressedCat, vErr := VerifyAndDecryptZstdBytes(ctx, sslRT, km, meta.ListKey, cipherCat, hmacRec)
 		if vErr != nil {
 			return nil, vErr
 		}
@@ -1710,7 +2032,71 @@ func (e *Engine) saveJobLocked(job *RestoreJob) error {
 	return writeAtomic0600(path, payload)
 }
 
-// LoadJobs loads persisted RestoreJob records from `/var/db/kerr/jobs/*.json`.
+func parseStageDirPID(name string) (int, bool) {
+	if !strings.HasPrefix(name, ".kerr_stage_") {
+		return 0, false
+	}
+	rem := strings.TrimPrefix(name, ".kerr_stage_")
+	sep := strings.IndexByte(rem, '_')
+	if sep <= 0 {
+		return 0, false
+	}
+	pid, err := strconv.Atoi(rem[:sep])
+	if err != nil || pid <= 0 {
+		return 0, false
+	}
+	return pid, true
+}
+
+func isLocalStageSweepFS(fsType string) bool {
+	switch strings.ToLower(strings.TrimSpace(fsType)) {
+	case "ffs", "ufs", "hammer2", "zfs", "ext2", "ext3", "ext4", "xfs", "btrfs", "gefs":
+		return true
+	default:
+		return false
+	}
+}
+
+func sweepOrphanStageDirs(cfg *Config, activeStagePaths map[string]bool) {
+	if cfg == nil || !isPrivilegedRuntime() {
+		return
+	}
+	roots := map[string]bool{
+		cfg.EffectivePeerRestoreRoot():               true,
+		filepath.Dir(cfg.EffectivePeerRestoreRoot()): true,
+	}
+	if mounts, err := ListMounts(); err == nil {
+		for _, m := range mounts {
+			if isLocalStageSweepFS(m.FSType) {
+				roots[m.MountPoint] = true
+			}
+		}
+	}
+	for root := range roots {
+		entries, err := os.ReadDir(root)
+		if err != nil {
+			continue
+		}
+		for _, de := range entries {
+			name := de.Name()
+			if !de.IsDir() || !strings.HasPrefix(name, ".kerr_stage_") {
+				continue
+			}
+			full := filepath.Clean(filepath.Join(root, name))
+			if activeStagePaths[full] {
+				continue
+			}
+			if pid, ok := parseStageDirPID(name); ok && isProcessAliveKerr(pid) {
+				continue
+			}
+			removeStageDirAll(full)
+			Logf(cfg, "reaped orphaned restore staging directory %s", full)
+		}
+	}
+}
+
+// LoadJobs loads persisted RestoreJob records from `<db_dir>/jobs/*.json`, reaping dead worker staging trees
+// and wiping completed, cancelled, or expired (>72h failed) `.lease` files.
 func (e *Engine) LoadJobs() error {
 	cfg := e.ConfigSnapshot()
 	if err := EnsureDirs(cfg); err != nil {
@@ -1724,14 +2110,16 @@ func (e *Engine) LoadJobs() error {
 		return err
 	}
 
-	e.jobMu.Lock()
-	defer e.jobMu.Unlock()
+	activeStages := make(map[string]bool)
+	knownJobIDs := make(map[string]bool)
 
+	e.jobMu.Lock()
 	for _, de := range entries {
-		if de.IsDir() || !strings.HasSuffix(de.Name(), ".json") || strings.HasPrefix(de.Name(), ".") {
+		name := de.Name()
+		if de.IsDir() || strings.HasPrefix(name, ".") || !strings.HasSuffix(name, ".json") {
 			continue
 		}
-		full := filepath.Join(cfg.JobsDir(), de.Name())
+		full := filepath.Join(cfg.JobsDir(), name)
 		raw, err := os.ReadFile(full)
 		if err != nil {
 			continue
@@ -1740,14 +2128,57 @@ func (e *Engine) LoadJobs() error {
 		if err := json.Unmarshal(raw, &job); err != nil || job.ID == "" {
 			continue
 		}
-		if !e.runningIDs[job.ID] && (job.Status == JobDownloading || job.Status == JobVerifying || job.Status == JobCommitting) {
-			job.Status = JobQueued
+		knownJobIDs[job.ID] = true
+
+		inFlightStatus := job.Status == JobDownloading || job.Status == JobVerifying || job.Status == JobCommitting
+		workerAlive := e.runningIDs[job.ID] || (job.WorkerPID > 0 && isProcessAliveKerr(job.WorkerPID))
+
+		if inFlightStatus && workerAlive {
+			if job.StagePath != "" {
+				activeStages[filepath.Clean(job.StagePath)] = true
+			}
+		} else if inFlightStatus && !workerAlive {
+			if job.StagePath != "" {
+				removeStageDirAll(job.StagePath)
+				job.StagePath = ""
+			}
+			job.WorkerPID = 0
 			job.SpeedBPS = 0
-			job.Message = "Interrupted previously; queued to retry"
+			job.Status = JobFailed
+			job.Error = "interrupted: restore worker exited unexpectedly"
+			job.Message = "Interrupted mid-restore; staging cleaned (press R to retry)"
 			_ = e.saveJobLocked(&job)
 		}
+
+		if job.Status == JobCompleted || job.Status == JobCancelled {
+			if job.HasForeignLease {
+				WipeJobLease(cfg, job.ID)
+				job.HasForeignLease = false
+				_ = e.saveJobLocked(&job)
+			} else {
+				WipeJobLease(cfg, job.ID)
+			}
+		} else if job.Status == JobFailed && job.HasForeignLease && time.Since(job.UpdatedAt) > StaleLeaseMaxAge {
+			WipeJobLease(cfg, job.ID)
+			job.HasForeignLease = false
+			_ = e.saveJobLocked(&job)
+		}
+
 		e.jobs[job.ID] = &job
 	}
+	e.jobMu.Unlock()
+
+	for _, de := range entries {
+		name := de.Name()
+		if de.IsDir() || !strings.HasSuffix(name, ".lease") {
+			continue
+		}
+		id := strings.TrimSuffix(name, ".lease")
+		if !knownJobIDs[id] {
+			WipeJobLease(cfg, id)
+		}
+	}
+	sweepOrphanStageDirs(cfg, activeStages)
 	return nil
 }
 
@@ -1767,7 +2198,6 @@ func (e *Engine) JobsSnapshot() []RestoreJob {
 }
 
 // EnqueueRestoreJob creates, persists, and returns a new RestoreJob ready for execution or Glacier thaw.
-// When targetSlot == 0, stepJob automatically selects the fastest READY target holding the archive.
 func (e *Engine) EnqueueRestoreJob(
 	client string,
 	targetSlot int,
@@ -1779,37 +2209,101 @@ func (e *Engine) EnqueueRestoreJob(
 	markedPaths []string,
 	fullSnapshot bool,
 ) (*RestoreJob, error) {
+	return e.EnqueuePeerRestoreJob(PeerRestoreJobSpec{
+		OriginClient: client,
+		TargetSlot:   targetSlot,
+		Archive:      archive,
+		MountPoint:   mountPoint,
+		Tier:         tier,
+		Mode:         mode,
+		TargetDest:   targetDest,
+		MarkedPaths:  markedPaths,
+		FullSnapshot: fullSnapshot,
+	})
+}
+
+// EnqueuePeerRestoreJob validates cross-peer `NEW_PATH` and `sandbox` confinement rules, writes an optional
+// self-wiping `.lease` file when restoring a foreign origin, and persists the RestoreJob.
+func (e *Engine) EnqueuePeerRestoreJob(spec PeerRestoreJobSpec) (*RestoreJob, error) {
 	cfg := e.ConfigSnapshot()
 	if err := EnsureDirs(cfg); err != nil {
 		return nil, err
 	}
-	cleanMount := filepath.Clean(mountPoint)
-	if cleanMount == "" || cleanMount == "." {
-		cleanMount = archive.MountGuess
+	selfClient := cfg.EffectiveClient()
+	originClient := strings.TrimSpace(spec.OriginClient)
+	if originClient == "" {
+		originClient = strings.TrimSpace(spec.Archive.Client)
 	}
+	if originClient == "" {
+		originClient = selfClient
+	}
+
+	cleanMount := filepath.Clean(spec.MountPoint)
+	if cleanMount == "" || cleanMount == "." {
+		cleanMount = spec.Archive.MountGuess
+	}
+	if cleanMount == "" || cleanMount == "." {
+		cleanMount = "/"
+	}
+
+	mode := spec.Mode
 	if mode != RestoreModeOverwrite {
 		mode = RestoreModeNewPath
 	}
-	if mode == RestoreModeNewPath && strings.TrimSpace(targetDest) == "" {
+
+	targetDest := strings.TrimSpace(spec.TargetDest)
+	isForeign := originClient != selfClient
+	if isForeign && mode == RestoreModeOverwrite {
+		mode = RestoreModeNewPath
+	}
+	if spec.SandboxConfined {
+		mode = RestoreModeNewPath
+		confined, sErr := SanitizeSandboxDest(cfg.EffectivePeerRestoreRoot(), originClient, targetDest)
+		if sErr != nil {
+			return nil, sErr
+		}
+		targetDest = confined
+	}
+	if mode == RestoreModeNewPath && targetDest == "" {
 		return nil, errors.New("NEW_PATH restore mode requires a non-empty target filename/path/suffix")
+	}
+
+	id := newJobID()
+	hasLease := false
+	if strings.TrimSpace(spec.ForeignKeyHex) != "" {
+		err := WriteJobLease(context.Background(), cfg, ForeignJobLease{
+			JobID:        id,
+			OriginClient: originClient,
+			MasterKeyHex: strings.TrimSpace(spec.ForeignKeyHex),
+			Targets:      spec.ForeignTargets,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("create job credential lease: %w", err)
+		}
+		hasLease = true
 	}
 
 	now := time.Now()
 	job := &RestoreJob{
-		ID:           newJobID(),
-		CreatedAt:    now,
-		UpdatedAt:    now,
-		Client:       client,
-		TargetSlot:   targetSlot,
-		Archive:      archive,
-		MountPoint:   cleanMount,
-		Tier:         cfg.EffectiveTier(tier),
-		Mode:         mode,
-		TargetDest:   strings.TrimSpace(targetDest),
-		MarkedPaths:  append([]string(nil), markedPaths...),
-		FullSnapshot: fullSnapshot || len(markedPaths) == 0,
-		Status:       JobQueued,
-		Message:      "Queued — checking target archive availability",
+		ID:              id,
+		CreatedAt:       now,
+		UpdatedAt:       now,
+		Client:          originClient,
+		OriginClient:    originClient,
+		DestClient:      selfClient,
+		Controller:      strings.TrimSpace(spec.Controller),
+		TargetSlot:      spec.TargetSlot,
+		Archive:         spec.Archive,
+		MountPoint:      cleanMount,
+		Tier:            cfg.EffectiveTier(spec.Tier),
+		Mode:            mode,
+		TargetDest:      targetDest,
+		SandboxConfined: spec.SandboxConfined,
+		HasForeignLease: hasLease,
+		MarkedPaths:     append([]string(nil), spec.MarkedPaths...),
+		FullSnapshot:    spec.FullSnapshot || len(spec.MarkedPaths) == 0,
+		Status:          JobQueued,
+		Message:         "Queued — checking target archive availability",
 	}
 
 	e.jobMu.Lock()
@@ -1818,21 +2312,138 @@ func (e *Engine) EnqueueRestoreJob(
 	cp := job.Clone()
 	e.jobMu.Unlock()
 	if err != nil {
+		if hasLease {
+			WipeJobLease(cfg, id)
+		}
 		return nil, err
 	}
 	return &cp, nil
 }
 
-// DeleteJob removes a non-running job record from memory and `/var/db/kerr/jobs/`.
+func isGoTestBinary(exePath string) bool {
+	base := filepath.Base(exePath)
+	return strings.HasSuffix(base, ".test") || strings.HasSuffix(base, ".test.exe")
+}
+
+// DispatchJobWorker launches a detached `kerr --run-job <id>` worker process so dropped SSH sessions
+// never interrupt an active restore, falling back to StartJobAsync inside unit-test binaries.
+func (e *Engine) DispatchJobWorker(ctx context.Context, id string) error {
+	exe, err := os.Executable()
+	if err != nil || isGoTestBinary(exe) {
+		e.StartJobAsync(ctx, id)
+		return nil
+	}
+	pid, sErr := spawnDetachedJobWorker(exe, e.ConfigPath(), id)
+	if sErr != nil {
+		e.StartJobAsync(ctx, id)
+		return nil
+	}
+	e.updateJob(id, true, func(j *RestoreJob) {
+		j.WorkerPID = pid
+	})
+	return nil
+}
+
+// RunJobByID executes a single RestoreJob in a detached `--run-job` worker process.
+func (e *Engine) RunJobByID(ctx context.Context, id string) error {
+	ignoreHangupSignal()
+	if err := e.LoadJobs(); err != nil {
+		return err
+	}
+	jobCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	e.jobMu.Lock()
+	job, ok := e.jobs[id]
+	if !ok {
+		e.jobMu.Unlock()
+		return fmt.Errorf("restore job %q not found", id)
+	}
+	if job.Status == JobCancelled {
+		e.jobMu.Unlock()
+		return nil
+	}
+	e.runningIDs[id] = true
+	e.cancelFns[id] = cancel
+	job.WorkerPID = os.Getpid()
+	_ = e.saveJobLocked(job)
+	e.jobMu.Unlock()
+
+	defer func() {
+		e.jobMu.Lock()
+		delete(e.runningIDs, id)
+		delete(e.cancelFns, id)
+		if j, exists := e.jobs[id]; exists && j.WorkerPID == os.Getpid() {
+			j.WorkerPID = 0
+			_ = e.saveJobLocked(j)
+		}
+		e.jobMu.Unlock()
+	}()
+
+	return e.stepJob(jobCtx, id, nil)
+}
+
+// CancelJob terminates any active restore worker process group, deletes its staging directory,
+// wipes any foreign `.lease` file, and marks the job `CANCELLED`.
+func (e *Engine) CancelJob(id string) error {
+	_ = e.LoadJobs()
+	cfg := e.ConfigSnapshot()
+
+	e.jobMu.Lock()
+	job, ok := e.jobs[id]
+	if !ok {
+		e.jobMu.Unlock()
+		return errors.New("job not found")
+	}
+	if job.IsTerminal() {
+		e.jobMu.Unlock()
+		return fmt.Errorf("job %s is already %s", id, job.Status)
+	}
+	pid := job.WorkerPID
+	stagePath := job.StagePath
+	cancelFn := e.cancelFns[id]
+	job.Status = JobCancelled
+	job.WorkerPID = 0
+	job.StagePath = ""
+	job.HasForeignLease = false
+	job.SpeedBPS = 0
+	job.Error = ""
+	job.UpdatedAt = time.Now()
+	job.Message = "Cancelled by operator; staging & lease cleaned"
+	_ = e.saveJobLocked(job)
+	e.jobMu.Unlock()
+
+	if cancelFn != nil {
+		cancelFn()
+	}
+	if pid > 0 && pid != os.Getpid() {
+		_ = terminateWorkerProcessGroup(pid)
+	}
+	if stagePath != "" {
+		removeStageDirAll(stagePath)
+	}
+	WipeJobLease(cfg, id)
+	Logf(cfg, "cancelled restore job %s (pid=%d stage=%s)", id, pid, stagePath)
+	return nil
+}
+
+// DeleteJob removes a non-running job record and wipes any associated `.lease` file.
 func (e *Engine) DeleteJob(id string) error {
+	_ = e.LoadJobs()
 	cfg := e.ConfigSnapshot()
 	e.jobMu.Lock()
 	defer e.jobMu.Unlock()
 
-	if e.runningIDs[id] {
-		return errors.New("cannot delete an actively running job")
+	if job, ok := e.jobs[id]; ok {
+		if e.runningIDs[id] || (job.WorkerPID > 0 && isProcessAliveKerr(job.WorkerPID)) {
+			return errors.New("cannot delete an actively running job (cancel it first)")
+		}
+		if job.StagePath != "" {
+			removeStageDirAll(job.StagePath)
+		}
 	}
 	delete(e.jobs, id)
+	WipeJobLease(cfg, id)
 	path := filepath.Join(cfg.JobsDir(), id+".json")
 	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
@@ -1840,15 +2451,16 @@ func (e *Engine) DeleteJob(id string) error {
 	return nil
 }
 
-// RetryJob resets a FAILED job back to QUEUED and triggers background processing.
+// RetryJob resets a FAILED job back to QUEUED and dispatches a worker.
 func (e *Engine) RetryJob(ctx context.Context, id string) error {
+	_ = e.LoadJobs()
 	e.jobMu.Lock()
 	job, ok := e.jobs[id]
 	if !ok {
 		e.jobMu.Unlock()
 		return errors.New("job not found")
 	}
-	if e.runningIDs[id] {
+	if e.runningIDs[id] || (job.WorkerPID > 0 && isProcessAliveKerr(job.WorkerPID)) {
 		e.jobMu.Unlock()
 		return errors.New("job is already running")
 	}
@@ -1861,11 +2473,10 @@ func (e *Engine) RetryJob(ctx context.Context, id string) error {
 	_ = e.saveJobLocked(job)
 	e.jobMu.Unlock()
 
-	e.StartJobAsync(ctx, id)
-	return nil
+	return e.DispatchJobWorker(ctx, id)
 }
 
-// StartJobAsync launches background processing for a specific RestoreJob if not already active.
+// StartJobAsync launches background in-process processing for a specific RestoreJob if not already active.
 func (e *Engine) StartJobAsync(ctx context.Context, id string) {
 	e.jobMu.Lock()
 	if e.runningIDs[id] {
@@ -1876,21 +2487,24 @@ func (e *Engine) StartJobAsync(ctx context.Context, id string) {
 		e.jobMu.Unlock()
 		return
 	}
+	jobCtx, cancel := context.WithCancel(ctx)
 	e.runningIDs[id] = true
+	e.cancelFns[id] = cancel
 	e.jobMu.Unlock()
 
 	go func() {
 		defer func() {
 			e.jobMu.Lock()
 			delete(e.runningIDs, id)
+			delete(e.cancelFns, id)
 			e.jobMu.Unlock()
 		}()
-		_ = e.stepJob(ctx, id, nil)
+		_ = e.stepJob(jobCtx, id, nil)
 	}()
 }
 
-// PollAndRunPendingJobs checks all QUEUED and THAWING jobs synchronously (used by `-J` cron mode and TUI poll),
-// and runs a lock-guarded once-daily sweep for stale incomplete multipart uploads and orphaned temp files.
+// PollAndRunPendingJobs checks all QUEUED and THAWING jobs synchronously (`kerr -J`),
+// sweeps stale multipart/temp orphans, and performs periodic peer registry/escrow sync.
 func (e *Engine) PollAndRunPendingJobs(ctx context.Context) error {
 	if err := e.LoadJobs(); err != nil {
 		return err
@@ -1903,17 +2517,21 @@ func (e *Engine) PollAndRunPendingJobs(ctx context.Context) error {
 			continue
 		}
 		e.jobMu.Lock()
-		if e.runningIDs[j.ID] {
+		if e.runningIDs[j.ID] || (j.WorkerPID > 0 && isProcessAliveKerr(j.WorkerPID)) {
 			e.jobMu.Unlock()
 			continue
 		}
+		jobCtx, cancel := context.WithCancel(ctx)
 		e.runningIDs[j.ID] = true
+		e.cancelFns[j.ID] = cancel
 		e.jobMu.Unlock()
 
-		err := e.stepJob(ctx, j.ID, nil)
+		err := e.stepJob(jobCtx, j.ID, nil)
+		cancel()
 
 		e.jobMu.Lock()
 		delete(e.runningIDs, j.ID)
+		delete(e.cancelFns, j.ID)
 		e.jobMu.Unlock()
 
 		if err != nil && firstErr == nil {
@@ -1923,12 +2541,13 @@ func (e *Engine) PollAndRunPendingJobs(ctx context.Context) error {
 
 	if ctx.Err() == nil {
 		e.maybeSweepStaleOrphans(ctx)
+		if peerCronSyncFn != nil {
+			peerCronSyncFn(ctx, e)
+		}
 	}
 	return firstErr
 }
 
-// maybeSweepStaleOrphans performs a best-effort 24-hour-throttled sweep of incomplete S3 multipart uploads
-// and stranded target temporary files strictly under `<client>/` when no local backup or restore holds kerr.lock.
 func (e *Engine) maybeSweepStaleOrphans(ctx context.Context) {
 	cfg := e.ConfigSnapshot()
 	targets, err := cfg.ConfiguredTargets()
@@ -2012,7 +2631,6 @@ func (e *Engine) maybeSweepStaleOrphans(ctx context.Context) {
 
 // PruneTargetOrphans acquires the local kerr lock and aborts/removes incomplete S3 multipart uploads
 // and stranded temporary files at least minAge old across the selected target(s).
-// Pass scopeClient == "" (via `-c ALL`) to sweep across all client prefixes on the target.
 func (e *Engine) PruneTargetOrphans(ctx context.Context, targetSlot int, scopeClient string, minAge time.Duration) ([]TargetOrphanResult, error) {
 	cfg := e.ConfigSnapshot()
 	if err := cfg.ValidateTargets(); err != nil {
@@ -2062,12 +2680,22 @@ func (e *Engine) PruneTargetOrphans(ctx context.Context, targetSlot int, scopeCl
 	return results, firstErr
 }
 
+func (e *Engine) isJobCancelled(id string) bool {
+	e.jobMu.Lock()
+	defer e.jobMu.Unlock()
+	j, ok := e.jobs[id]
+	return ok && j.Status == JobCancelled
+}
+
 func (e *Engine) updateJob(id string, persist bool, fn func(j *RestoreJob)) RestoreJob {
 	e.jobMu.Lock()
 	defer e.jobMu.Unlock()
 	j, ok := e.jobs[id]
 	if !ok {
 		return RestoreJob{}
+	}
+	if j.Status == JobCancelled {
+		return j.Clone()
 	}
 	fn(j)
 	j.UpdatedAt = time.Now()
@@ -2122,8 +2750,8 @@ func resolveNewPathTarget(mountPoint, relPath, rawDest string, multiItem bool) s
 	return dest
 }
 
-func (e *Engine) resolveJobStore(ctx context.Context, cfg *Config, jobSnap RestoreJob) (TargetStore, *ObjectStatus, error) {
-	stores, err := NewTargetStores(ctx, cfg)
+func (e *Engine) resolveJobStore(ctx context.Context, originClient string, jobSnap RestoreJob, leaseTargets []TargetConfig) (TargetStore, *ObjectStatus, error) {
+	stores, err := e.StoresForOrigin(ctx, originClient, 0, leaseTargets)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -2171,12 +2799,33 @@ func (e *Engine) resolveJobStore(ctx context.Context, cfg *Config, jobSnap Resto
 	return nil, nil, errors.New("archive not found on any configured target")
 }
 
+func (e *Engine) selectJobSSLRuntime(cfg *Config, originClient string) *SSLRuntime {
+	rt, err := ResolveSSLRuntime(cfg)
+	if err != nil {
+		return BuiltinSSLRuntime()
+	}
+	if originClient != "" && originClient != cfg.EffectiveClient() {
+		if reg, rErr := LoadPeerRegistry(cfg); rErr == nil && reg != nil {
+			if peer, ok := reg.Peers[originClient]; ok {
+				if peer.Capabilities.CipherFlag != "" && peer.Capabilities.CipherFlag != rt.CipherFlag {
+					return BuiltinSSLRuntime()
+				}
+			}
+		}
+	}
+	return rt
+}
+
 func (e *Engine) stepJob(ctx context.Context, id string, onProgress func(RestoreJob)) error {
 	e.jobMu.Lock()
 	jobPtr, exists := e.jobs[id]
 	if !exists {
 		e.jobMu.Unlock()
 		return errors.New("job not found")
+	}
+	if jobPtr.Status == JobCancelled {
+		e.jobMu.Unlock()
+		return nil
 	}
 	jobSnap := jobPtr.Clone()
 	e.jobMu.Unlock()
@@ -2188,9 +2837,36 @@ func (e *Engine) stepJob(ctx context.Context, id string, onProgress func(Restore
 	}
 
 	cfg := e.ConfigSnapshot()
+	selfClient := cfg.EffectiveClient()
+	originClient := strings.TrimSpace(jobSnap.OriginClient)
+	if originClient == "" {
+		originClient = strings.TrimSpace(jobSnap.Client)
+	}
+	if originClient == "" {
+		originClient = strings.TrimSpace(jobSnap.Archive.Client)
+	}
+	if originClient == "" {
+		originClient = selfClient
+	}
+
+	if originClient != selfClient && jobSnap.Mode == RestoreModeOverwrite {
+		jobSnap.Mode = RestoreModeNewPath
+	}
+
+	var leaseTargets []TargetConfig
+	var leaseKM *KeyMaterial
+	if lData, lKM, lErr := ReadJobLease(ctx, cfg, id); lErr == nil && lData != nil {
+		leaseTargets = lData.Targets
+		leaseKM = lKM
+	}
+	defer func() {
+		if leaseKM != nil {
+			leaseKM.Wipe()
+		}
+	}()
 
 	// 1. Resolve target store & archive readiness before acquiring local execution lock.
-	store, headSt, err := e.resolveJobStore(ctx, cfg, jobSnap)
+	store, headSt, err := e.resolveJobStore(ctx, originClient, jobSnap, leaseTargets)
 	if err != nil {
 		snap := e.updateJob(id, true, func(j *RestoreJob) {
 			j.Status = JobFailed
@@ -2201,7 +2877,7 @@ func (e *Engine) stepJob(ctx context.Context, id string, onProgress func(Restore
 		return err
 	}
 
-	srcURI := store.DisplayURI(jobSnap.Client)
+	srcURI := store.DisplayURI(originClient)
 	if headSt.GlacierState != GlacierReady {
 		thawState, thawErr := store.RequestThaw(ctx, jobSnap.Archive.DataKey, jobSnap.Tier, DefaultRestoreDays)
 		if thawErr != nil {
@@ -2241,28 +2917,27 @@ func (e *Engine) stepJob(ctx context.Context, id string, onProgress func(Restore
 	}
 	defer lock.Release()
 
-	sslRT, err := ResolveSSLRuntime(cfg)
-	if err != nil {
-		snap := e.updateJob(id, true, func(j *RestoreJob) {
-			j.Status = JobFailed
-			j.SourceURI = srcURI
-			j.Error = err.Error()
-			j.Message = "SSL runtime resolution failed"
-		})
-		notify(snap)
-		return err
+	if e.isJobCancelled(id) || ctx.Err() != nil {
+		return ctx.Err()
 	}
 
-	km, err := e.EnsureKeyForClient(jobSnap.Client, false)
-	if err != nil {
-		snap := e.updateJob(id, true, func(j *RestoreJob) {
-			j.Status = JobFailed
-			j.SourceURI = srcURI
-			j.Error = err.Error()
-			j.Message = "Keyfile load failed"
-		})
-		notify(snap)
-		return err
+	sslRT := e.selectJobSSLRuntime(cfg, originClient)
+
+	var km *KeyMaterial
+	if leaseKM != nil {
+		km = leaseKM.Clone()
+	} else {
+		km, err = e.EnsureKeyForClient(originClient, false)
+		if err != nil {
+			snap := e.updateJob(id, true, func(j *RestoreJob) {
+				j.Status = JobFailed
+				j.SourceURI = srcURI
+				j.Error = err.Error()
+				j.Message = "Keyfile / escrow load failed"
+			})
+			notify(snap)
+			return err
+		}
 	}
 	defer km.Wipe()
 
@@ -2289,24 +2964,78 @@ func (e *Engine) stepJob(ctx context.Context, id string, onProgress func(Restore
 		return err
 	}
 
-	if st, statErr := os.Stat(jobSnap.MountPoint); statErr != nil || !st.IsDir() {
-		mErr := fmt.Errorf("target mountpoint %s does not exist or is not a directory", jobSnap.MountPoint)
-		snap := e.updateJob(id, true, func(j *RestoreJob) {
-			j.Status = JobFailed
-			j.SourceURI = srcURI
-			j.Error = mErr.Error()
-			j.Message = mErr.Error()
-		})
-		notify(snap)
-		return mErr
+	if jobSnap.SandboxConfined {
+		confined, sErr := SanitizeSandboxDest(cfg.EffectivePeerRestoreRoot(), originClient, jobSnap.TargetDest)
+		if sErr != nil {
+			snap := e.updateJob(id, true, func(j *RestoreJob) {
+				j.Status = JobFailed
+				j.SourceURI = srcURI
+				j.Error = sErr.Error()
+				j.Message = sErr.Error()
+			})
+			notify(snap)
+			return sErr
+		}
+		jobSnap.Mode = RestoreModeNewPath
+		jobSnap.TargetDest = confined
 	}
 
-	stageDir := filepath.Join(jobSnap.MountPoint, ".kerr_stage_"+jobSnap.ID)
+	stageBaseDir := jobSnap.MountPoint
+	if jobSnap.SandboxConfined {
+		stageBaseDir = cfg.EffectivePeerRestoreRoot()
+		if err := os.MkdirAll(stageBaseDir, 0700); err != nil {
+			snap := e.updateJob(id, true, func(j *RestoreJob) {
+				j.Status = JobFailed
+				j.SourceURI = srcURI
+				j.Error = err.Error()
+				j.Message = "Failed to create sandbox restore root"
+			})
+			notify(snap)
+			return err
+		}
+	} else if jobSnap.Mode == RestoreModeNewPath && filepath.IsAbs(strings.TrimSpace(jobSnap.TargetDest)) {
+		absDest := filepath.Clean(strings.TrimSpace(jobSnap.TargetDest))
+		parentDir := filepath.Dir(absDest)
+		if err := os.MkdirAll(parentDir, 0755); err != nil {
+			snap := e.updateJob(id, true, func(j *RestoreJob) {
+				j.Status = JobFailed
+				j.SourceURI = srcURI
+				j.Error = err.Error()
+				j.Message = "Failed to create destination parent directory"
+			})
+			notify(snap)
+			return err
+		}
+		stageBaseDir = parentDir
+	} else {
+		if st, statErr := os.Stat(jobSnap.MountPoint); statErr != nil || !st.IsDir() {
+			mErr := fmt.Errorf("target mountpoint %s does not exist or is not a directory", jobSnap.MountPoint)
+			snap := e.updateJob(id, true, func(j *RestoreJob) {
+				j.Status = JobFailed
+				j.SourceURI = srcURI
+				j.Error = mErr.Error()
+				j.Message = mErr.Error()
+			})
+			notify(snap)
+			return mErr
+		}
+	}
+
+	stageDir := filepath.Join(stageBaseDir, fmt.Sprintf(".kerr_stage_%d_%s", os.Getpid(), jobSnap.ID))
+	e.updateJob(id, true, func(j *RestoreJob) {
+		j.WorkerPID = os.Getpid()
+		j.StagePath = stageDir
+		if jobSnap.SandboxConfined {
+			j.Mode = RestoreModeNewPath
+			j.TargetDest = jobSnap.TargetDest
+		}
+	})
 	removeStageDirAll(stageDir)
 	if err := os.MkdirAll(stageDir, 0700); err != nil {
 		snap := e.updateJob(id, true, func(j *RestoreJob) {
 			j.Status = JobFailed
 			j.SourceURI = srcURI
+			j.StagePath = ""
 			j.Error = err.Error()
 			j.Message = "Failed to create 0700 staging directory"
 		})
@@ -2315,23 +3044,72 @@ func (e *Engine) stepJob(ctx context.Context, id string, onProgress func(Restore
 	}
 	defer func() {
 		removeStageDirAll(stageDir)
+		e.jobMu.Lock()
+		if j, ok := e.jobs[id]; ok {
+			j.StagePath = ""
+			if j.WorkerPID == os.Getpid() {
+				j.WorkerPID = 0
+			}
+			_ = e.saveJobLocked(j)
+		}
+		e.jobMu.Unlock()
 	}()
 
-	srcBody, contentLen, err := store.OpenStream(ctx, jobSnap.Archive.DataKey)
+	openArchivePipeline := func(activeRT *SSLRuntime) (io.ReadCloser, *DecryptStream, *zstd.Decoder, *bufio.Reader, []byte, int64, error) {
+		body, cLen, oErr := store.OpenStream(ctx, jobSnap.Archive.DataKey)
+		if oErr != nil {
+			return nil, nil, nil, nil, nil, 0, oErr
+		}
+		if cLen <= 0 && headSt.Size > 0 {
+			cLen = headSt.Size
+		}
+		ds, dErr := NewDecryptStream(ctx, activeRT, km, jobSnap.Archive.DataKey, expectedMAC, body)
+		if dErr != nil {
+			_ = body.Close()
+			return nil, nil, nil, nil, nil, 0, dErr
+		}
+		zd, zErr := zstd.NewReader(ds, zstd.WithDecoderConcurrency(1))
+		if zErr != nil {
+			_ = ds.Close()
+			_ = body.Close()
+			return nil, nil, nil, nil, nil, 0, zErr
+		}
+		pr := bufio.NewReaderSize(zd, 64*1024)
+		magic, pErr := pr.Peek(512)
+		if len(magic) == 0 && pErr != nil && pErr != io.EOF {
+			zd.Close()
+			_ = ds.Close()
+			_ = body.Close()
+			return nil, nil, nil, nil, nil, 0, pErr
+		}
+		return body, ds, zd, pr, magic, cLen, nil
+	}
+
+	srcBody, decStream, zstdDec, peekReader, magicHeader, contentLen, err := openArchivePipeline(sslRT)
+	if err != nil && sslRT.Provider != BuiltinCryptoProvider && ctx.Err() == nil {
+		sslRT = BuiltinSSLRuntime()
+		srcBody, decStream, zstdDec, peekReader, magicHeader, contentLen, err = openArchivePipeline(sslRT)
+	}
 	if err != nil {
 		snap := e.updateJob(id, true, func(j *RestoreJob) {
 			j.Status = JobFailed
 			j.SourceURI = srcURI
 			j.Error = err.Error()
-			j.Message = "Failed to open target archive stream"
+			j.Message = "Failed to open/decrypt archive stream"
 		})
 		notify(snap)
 		return err
 	}
 	defer srcBody.Close()
-	if contentLen <= 0 && headSt.Size > 0 {
-		contentLen = headSt.Size
+	defer decStream.Close()
+
+	var closeZstdOnce sync.Once
+	closeZstd := func() {
+		closeZstdOnce.Do(func() {
+			zstdDec.Close()
+		})
 	}
+	defer closeZstd()
 
 	snap := e.updateJob(id, true, func(j *RestoreJob) {
 		j.Status = JobDownloading
@@ -2341,49 +3119,6 @@ func (e *Engine) stepJob(ctx context.Context, id string, onProgress func(Restore
 		j.Message = fmt.Sprintf("Streaming %s -> HMAC-SHA256 -> %s -> zstd -> staging", strings.ToUpper(store.Driver()), sslRT.Provider)
 	})
 	notify(snap)
-
-	decStream, err := NewDecryptStream(ctx, sslRT, km, jobSnap.Archive.DataKey, expectedMAC, srcBody)
-	if err != nil {
-		snap = e.updateJob(id, true, func(j *RestoreJob) {
-			j.Status = JobFailed
-			j.Error = err.Error()
-			j.Message = "Failed to start decryption stream"
-		})
-		notify(snap)
-		return err
-	}
-	defer decStream.Close()
-
-	zstdDec, err := zstd.NewReader(decStream, zstd.WithDecoderConcurrency(1))
-	if err != nil {
-		snap = e.updateJob(id, true, func(j *RestoreJob) {
-			j.Status = JobFailed
-			j.Error = err.Error()
-			j.Message = "Failed to initialize zstd decoder"
-		})
-		notify(snap)
-		return err
-	}
-	var closeZstdOnce sync.Once
-	closeZstd := func() {
-		closeZstdOnce.Do(func() {
-			zstdDec.Close()
-		})
-	}
-	defer closeZstd()
-
-	// Peek 512-byte decompressed header (without consuming bytes) so each OS auto-selects restore, xfsrestore, or PAX tar.
-	peekReader := bufio.NewReaderSize(zstdDec, 64*1024)
-	magicHeader, peekErr := peekReader.Peek(512)
-	if len(magicHeader) == 0 && peekErr != nil && peekErr != io.EOF {
-		snap = e.updateJob(id, true, func(j *RestoreJob) {
-			j.Status = JobFailed
-			j.Error = peekErr.Error()
-			j.Message = "Stream decryption/decompression failed on archive header"
-		})
-		notify(snap)
-		return peekErr
-	}
 
 	restoreCmd, err := BuildRestoreCmd(ctx, magicHeader, stageDir, jobSnap.MountPoint, jobSnap.MarkedPaths, jobSnap.FullSnapshot)
 	if err != nil {
@@ -2515,6 +3250,12 @@ func (e *Engine) stepJob(ctx context.Context, id string, onProgress func(Restore
 		}
 	}
 
+	if e.isJobCancelled(id) || ctx.Err() != nil {
+		close(stopProg)
+		progWG.Wait()
+		return ctx.Err()
+	}
+
 	// 3. Enforce full-object HMAC-SHA256 authenticity BEFORE moving any staged file into place.
 	snap = e.updateJob(id, false, func(j *RestoreJob) {
 		j.Status = JobVerifying
@@ -2537,6 +3278,10 @@ func (e *Engine) stepJob(ctx context.Context, id string, onProgress func(Restore
 		return verifyErr
 	}
 
+	if e.isJobCancelled(id) || ctx.Err() != nil {
+		return ctx.Err()
+	}
+
 	// 4. Authenticated commit from staging directory to target paths.
 	snap = e.updateJob(id, false, func(j *RestoreJob) {
 		j.Status = JobCommitting
@@ -2546,6 +3291,7 @@ func (e *Engine) stepJob(ctx context.Context, id string, onProgress func(Restore
 	notify(snap)
 
 	restoredCount := 0
+	sandboxSafe := jobSnap.SandboxConfined
 	if jobSnap.FullSnapshot || len(jobSnap.MarkedPaths) == 0 {
 		dstRoot := jobSnap.MountPoint
 		if jobSnap.Mode == RestoreModeNewPath {
@@ -2554,7 +3300,7 @@ func (e *Engine) stepJob(ctx context.Context, id string, onProgress func(Restore
 				dstRoot = filepath.Join(jobSnap.MountPoint, dstRoot)
 			}
 		}
-		if err := commitNode(stageDir, dstRoot, &restoredCount); err != nil {
+		if err := commitNodeOpts(stageDir, dstRoot, sandboxSafe, &restoredCount); err != nil {
 			snap = e.updateJob(id, true, func(j *RestoreJob) {
 				j.Status = JobFailed
 				j.Error = err.Error()
@@ -2565,6 +3311,11 @@ func (e *Engine) stepJob(ctx context.Context, id string, onProgress func(Restore
 		}
 	} else {
 		multiItem := len(jobSnap.MarkedPaths) > 1
+		baseMount := jobSnap.MountPoint
+		if sandboxSafe {
+			multiItem = true
+			baseMount = jobSnap.TargetDest
+		}
 		for _, rel := range jobSnap.MarkedPaths {
 			cleanRel := strings.Trim(strings.TrimPrefix(rel, "./"), "/")
 			if cleanRel == "" {
@@ -2572,12 +3323,14 @@ func (e *Engine) stepJob(ctx context.Context, id string, onProgress func(Restore
 			}
 			src := filepath.Join(stageDir, cleanRel)
 			var dst string
-			if jobSnap.Mode == RestoreModeNewPath {
-				dst = resolveNewPathTarget(jobSnap.MountPoint, cleanRel, jobSnap.TargetDest, multiItem)
+			if sandboxSafe {
+				dst = filepath.Join(jobSnap.TargetDest, cleanRel)
+			} else if jobSnap.Mode == RestoreModeNewPath {
+				dst = resolveNewPathTarget(baseMount, cleanRel, jobSnap.TargetDest, multiItem)
 			} else {
-				dst = filepath.Join(jobSnap.MountPoint, cleanRel)
+				dst = filepath.Join(baseMount, cleanRel)
 			}
-			if err := commitNode(src, dst, &restoredCount); err != nil {
+			if err := commitNodeOpts(src, dst, sandboxSafe, &restoredCount); err != nil {
 				snap = e.updateJob(id, true, func(j *RestoreJob) {
 					j.Status = JobFailed
 					j.Error = err.Error()
@@ -2589,21 +3342,24 @@ func (e *Engine) stepJob(ctx context.Context, id string, onProgress func(Restore
 		}
 	}
 
+	WipeJobLease(cfg, id)
 	snap = e.updateJob(id, true, func(j *RestoreJob) {
 		j.Status = JobCompleted
+		j.HasForeignLease = false
+		j.StagePath = ""
+		j.WorkerPID = 0
 		j.DoneBytes = j.TotalBytes
 		j.SpeedBPS = 0
 		j.RestoredCount = restoredCount
 		j.Message = fmt.Sprintf("Verified & restored from %s (%s mode, %d file items)", strings.ToUpper(store.Driver()), j.Mode, restoredCount)
 	})
 	notify(snap)
-	Logf(cfg, "restore complete: job=%s source=%s archive=%s mode=%s items=%d",
-		id, srcURI, jobSnap.Archive.BaseName, jobSnap.Mode, restoredCount)
+	Logf(cfg, "restore complete: job=%s origin=%s source=%s archive=%s mode=%s sandbox=%v items=%d",
+		id, originClient, srcURI, jobSnap.Archive.BaseName, jobSnap.Mode, sandboxSafe, restoredCount)
 	return nil
 }
 
-// RunCLIRestore executes a CLI restore (`kerr [-g 1|2] -r <archive> -m <mount> [-t Standard|Bulk] [-o <dest>]`),
-// automatically preferring READY local/SSH/FTPS targets unless targetSlot > 0 is specified, and polling Glacier thaws when needed.
+// RunCLIRestore executes a CLI restore (`kerr [-g 1|2] [-H origin] -r <archive> -m <mount> [-t Standard|Bulk] [-o <dest>]`).
 func (e *Engine) RunCLIRestore(
 	ctx context.Context,
 	targetSlot int,
@@ -2614,11 +3370,11 @@ func (e *Engine) RunCLIRestore(
 	onProgress func(RestoreJob),
 ) error {
 	cfg := e.ConfigSnapshot()
-	if err := cfg.ValidateTargets(); err != nil {
-		return err
+	if strings.TrimSpace(mountPoint) == "" && !filepath.IsAbs(strings.TrimSpace(targetDest)) {
+		return errors.New("mountpoint (-m) is required for restore")
 	}
 	if strings.TrimSpace(mountPoint) == "" {
-		return errors.New("mountpoint (-m) is required for restore")
+		mountPoint = filepath.Dir(filepath.Clean(strings.TrimSpace(targetDest)))
 	}
 
 	mounts, _ := ListMounts()
@@ -2626,10 +3382,16 @@ func (e *Engine) RunCLIRestore(
 	if !ok {
 		return fmt.Errorf("cannot parse archive name %q", archiveArg)
 	}
+	if _, err := e.ResolveTargetConfigsForOrigin(meta.Client, nil); err != nil {
+		return err
+	}
 
 	mode := RestoreModeOverwrite
-	if strings.TrimSpace(targetDest) != "" {
+	if strings.TrimSpace(targetDest) != "" || meta.Client != cfg.EffectiveClient() {
 		mode = RestoreModeNewPath
+		if strings.TrimSpace(targetDest) == "" {
+			return fmt.Errorf("restoring foreign origin %q onto %q requires -o <dest_path> (NEW_PATH)", meta.Client, cfg.EffectiveClient())
+		}
 	}
 
 	job, err := e.EnqueueRestoreJob(meta.Client, targetSlot, meta, mountPoint, tier, mode, targetDest, nil, true)
@@ -2653,6 +3415,9 @@ func (e *Engine) RunCLIRestore(
 		}
 		if latest.Status == JobFailed {
 			return errors.New(latest.Error)
+		}
+		if latest.Status == JobCancelled {
+			return errors.New("restore job cancelled")
 		}
 		if onProgress != nil {
 			onProgress(latest)

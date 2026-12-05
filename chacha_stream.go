@@ -23,6 +23,24 @@ const (
 	pbkdf2IterCount  = 100000
 )
 
+type chaChaVariant int
+
+const (
+	chaChaVariantAutoZstd chaChaVariant = iota
+	chaChaVariantEVP16
+	chaChaVariantDJB8
+)
+
+func isZstdFrameMagic(b []byte) bool {
+	if len(b) < 4 {
+		return false
+	}
+	if b[0] == 0x28 && b[1] == 0xb5 && b[2] == 0x2f && b[3] == 0xfd {
+		return true
+	}
+	return (b[0]&0xf0) == 0x50 && b[1] == 0x2a && b[2] == 0x4d && b[3] == 0x18
+}
+
 // deriveOpenSSLChaChaKeyIV derives the 32-byte ChaCha20 key and 16-byte IV matching
 // `openssl enc -chacha20 -pbkdf2 -iter 100000 -salt` and LibreSSL `-chacha`.
 func deriveOpenSSLChaChaKeyIV(secret, salt []byte) ([32]byte, [16]byte, error) {
@@ -43,6 +61,7 @@ func deriveOpenSSLChaChaKeyIV(secret, salt []byte) ([32]byte, [16]byte, error) {
 
 // chacha20State implements OpenSSL EVP_chacha20 / LibreSSL EVP_chacha20 stream state:
 // iv[0:8] forms the 64-bit little-endian block counter (words 12..13) and iv[8:16] forms words 14..15.
+// Legacy 8-byte DJB ChaCha (`chaChaVariantDJB8`) initializes ctr=0 and words 14..15 from iv[0:8].
 type chacha20State struct {
 	key   [8]uint32
 	ctr   uint64
@@ -57,6 +76,21 @@ func newChaCha20State(key [32]byte, iv [16]byte) *chacha20State {
 		nonce: [2]uint32{
 			binary.LittleEndian.Uint32(iv[8:12]),
 			binary.LittleEndian.Uint32(iv[12:16]),
+		},
+		ksOff: 64,
+	}
+	for i := 0; i < 8; i++ {
+		s.key[i] = binary.LittleEndian.Uint32(key[i*4 : (i+1)*4])
+	}
+	return s
+}
+
+func newChaCha20DJB8State(key [32]byte, nonce8 [8]byte) *chacha20State {
+	s := &chacha20State{
+		ctr: 0,
+		nonce: [2]uint32{
+			binary.LittleEndian.Uint32(nonce8[0:4]),
+			binary.LittleEndian.Uint32(nonce8[4:8]),
 		},
 		ksOff: 64,
 	}
@@ -231,6 +265,10 @@ type chachaEncryptReader struct {
 }
 
 func newChaChaEncryptReader(ctx context.Context, encSecret []byte, plain io.Reader) (io.ReadCloser, error) {
+	return newChaChaEncryptReaderVariant(ctx, encSecret, plain, chaChaVariantEVP16)
+}
+
+func newChaChaEncryptReaderVariant(ctx context.Context, encSecret []byte, plain io.Reader, variant chaChaVariant) (io.ReadCloser, error) {
 	var salt [opensslSaltLen]byte
 	if _, err := io.ReadFull(rand.Reader, salt[:]); err != nil {
 		return nil, fmt.Errorf("read CSPRNG salt: %w", err)
@@ -239,7 +277,15 @@ func newChaChaEncryptReader(ctx context.Context, encSecret []byte, plain io.Read
 	if err != nil {
 		return nil, err
 	}
-	st := newChaCha20State(key, iv)
+	var st *chacha20State
+	if variant == chaChaVariantDJB8 {
+		var n8 [8]byte
+		copy(n8[:], iv[0:8])
+		st = newChaCha20DJB8State(key, n8)
+		clear(n8[:])
+	} else {
+		st = newChaCha20State(key, iv)
+	}
 	clear(key[:])
 	clear(iv[:])
 
@@ -303,22 +349,32 @@ func (r *chachaEncryptReader) Close() error {
 }
 
 type chachaDecryptReader struct {
-	ctx    context.Context
-	cipher io.Reader
-	secret []byte
-	state  *chacha20State
-	inited bool
-	closed bool
-	done   bool
+	ctx          context.Context
+	cipher       io.Reader
+	secret       []byte
+	variant      chaChaVariant
+	state        *chacha20State
+	preDec       [4]byte
+	preOff       int
+	preLen       int
+	sawCipherEOF bool
+	inited       bool
+	closed       bool
+	done         bool
 }
 
 func newChaChaDecryptReader(ctx context.Context, encSecret []byte, cipher io.Reader) (io.ReadCloser, error) {
+	return newChaChaDecryptReaderVariant(ctx, encSecret, cipher, chaChaVariantAutoZstd)
+}
+
+func newChaChaDecryptReaderVariant(ctx context.Context, encSecret []byte, cipher io.Reader, variant chaChaVariant) (io.ReadCloser, error) {
 	sec := make([]byte, len(encSecret))
 	copy(sec, encSecret)
 	return &chachaDecryptReader{
-		ctx:    ctx,
-		cipher: cipher,
-		secret: sec,
+		ctx:     ctx,
+		cipher:  cipher,
+		secret:  sec,
+		variant: variant,
 	}, nil
 }
 
@@ -337,7 +393,70 @@ func (r *chachaDecryptReader) initHeader() error {
 	if err != nil {
 		return err
 	}
-	r.state = newChaCha20State(key, iv)
+
+	switch r.variant {
+	case chaChaVariantDJB8:
+		var n8 [8]byte
+		copy(n8[:], iv[0:8])
+		r.state = newChaCha20DJB8State(key, n8)
+		clear(n8[:])
+
+	case chaChaVariantEVP16:
+		r.state = newChaCha20State(key, iv)
+
+	default:
+		var probe [4]byte
+		nProbe, pErr := io.ReadFull(r.cipher, probe[:])
+		if pErr != nil && pErr != io.EOF && pErr != io.ErrUnexpectedEOF {
+			clear(key[:])
+			clear(iv[:])
+			clear(probe[:])
+			return fmt.Errorf("read ChaCha20 stream prefix: %w", pErr)
+		}
+		if pErr == io.EOF || pErr == io.ErrUnexpectedEOF {
+			r.sawCipherEOF = true
+		}
+
+		evpSt := newChaCha20State(key, iv)
+		switch {
+		case nProbe == 0:
+			r.state = evpSt
+		case nProbe < 4:
+			evpSt.xorKeyStream(r.preDec[:nProbe], probe[:nProbe])
+			r.preLen = nProbe
+			r.state = evpSt
+		default:
+			var evpOut [4]byte
+			evpSt.xorKeyStream(evpOut[:], probe[:4])
+			if isZstdFrameMagic(evpOut[:]) {
+				copy(r.preDec[:4], evpOut[:])
+				r.preLen = 4
+				r.state = evpSt
+			} else {
+				var n8 [8]byte
+				copy(n8[:], iv[0:8])
+				djbSt := newChaCha20DJB8State(key, n8)
+				clear(n8[:])
+				var djbOut [4]byte
+				djbSt.xorKeyStream(djbOut[:], probe[:4])
+				if isZstdFrameMagic(djbOut[:]) {
+					evpSt.wipe()
+					copy(r.preDec[:4], djbOut[:])
+					r.preLen = 4
+					r.state = djbSt
+				} else {
+					djbSt.wipe()
+					copy(r.preDec[:4], evpOut[:])
+					r.preLen = 4
+					r.state = evpSt
+				}
+				clear(djbOut[:])
+			}
+			clear(evpOut[:])
+		}
+		clear(probe[:])
+	}
+
 	clear(key[:])
 	clear(iv[:])
 	r.inited = true
@@ -363,24 +482,51 @@ func (r *chachaDecryptReader) Read(p []byte) (int, error) {
 	if len(p) == 0 {
 		return 0, nil
 	}
-	n, err := r.cipher.Read(p)
+
+	written := 0
+	if r.preOff < r.preLen {
+		nPre := copy(p, r.preDec[r.preOff:r.preLen])
+		r.preOff += nPre
+		written += nPre
+		if r.preOff >= r.preLen {
+			clear(r.preDec[:])
+		}
+		if written == len(p) {
+			if r.sawCipherEOF && r.preOff >= r.preLen {
+				r.done = true
+				r.wipe()
+				return written, io.EOF
+			}
+			return written, nil
+		}
+	}
+	if r.sawCipherEOF {
+		r.done = true
+		r.wipe()
+		return written, io.EOF
+	}
+
+	n, err := r.cipher.Read(p[written:])
 	if n > 0 {
-		r.state.xorKeyStream(p[:n], p[:n])
+		sub := p[written : written+n]
+		r.state.xorKeyStream(sub, sub)
+		written += n
 	}
 	if err == io.EOF {
 		r.done = true
 		r.wipe()
-		return n, io.EOF
+		return written, io.EOF
 	}
 	if err != nil {
 		r.wipe()
-		return n, err
+		return written, err
 	}
-	return n, nil
+	return written, nil
 }
 
 func (r *chachaDecryptReader) wipe() {
 	clear(r.secret)
+	clear(r.preDec[:])
 	if r.state != nil {
 		r.state.wipe()
 	}

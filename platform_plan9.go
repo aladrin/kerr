@@ -43,6 +43,74 @@ func nextPlan9Seq() uint64 {
 	return plan9TempSeq.Add(1)
 }
 
+func isPrivilegedRuntime() bool {
+	return true
+}
+
+func hasLocalConfigAccess(_ *Config) bool {
+	return true
+}
+
+func ensurePeersStoragePerms(cfg *Config) error {
+	return os.MkdirAll(cfg.PeersDir(), 0700)
+}
+
+func fixPeerArtifactOwner(path string) {
+	_ = chmodPlan9(path, 0600)
+}
+
+func buildPrivHelperCmds(_ context.Context, _, _ string) ([]*exec.Cmd, error) {
+	return nil, errors.New("external privilege escalation is unused on Plan 9")
+}
+
+func ignoreHangupSignal() {
+	signal.Ignore(syscall.Note("hangup"))
+}
+
+func spawnDetachedJobWorker(selfBin, configPath, jobID string) (int, error) {
+	if strings.TrimSpace(selfBin) == "" {
+		exe, err := os.Executable()
+		if err != nil {
+			return 0, fmt.Errorf("resolve kerr executable: %w", err)
+		}
+		selfBin = exe
+	}
+	devNull, err := os.OpenFile(os.DevNull, os.O_RDWR, 0)
+	if err != nil {
+		return 0, fmt.Errorf("open %s: %w", os.DevNull, err)
+	}
+	defer devNull.Close()
+
+	var args []string
+	cleanCfg := strings.TrimSpace(configPath)
+	if cleanCfg != "" && filepath.Clean(cleanCfg) != DefaultConfigFile {
+		args = append(args, "-f", cleanCfg)
+	}
+	args = append(args, "--run-job", jobID)
+
+	cmd := exec.Command(selfBin, args...)
+	cmd.Stdin = devNull
+	cmd.Stdout = devNull
+	cmd.Stderr = devNull
+	if err := cmd.Start(); err != nil {
+		return 0, fmt.Errorf("spawn Plan 9 restore worker: %w", err)
+	}
+	pid := cmd.Process.Pid
+	go func() {
+		_ = cmd.Wait()
+	}()
+	return pid, nil
+}
+
+func terminateWorkerProcessGroup(pid int) error {
+	if pid <= 0 || !isProcessAliveKerr(pid) {
+		return nil
+	}
+	_ = os.WriteFile(fmt.Sprintf("/proc/%d/notepg", pid), []byte("kill"), 0)
+	_ = os.WriteFile(fmt.Sprintf("/proc/%d/ctl", pid), []byte("kill"), 0)
+	return nil
+}
+
 func plan9DevID(d *syscall.Dir) uint64 {
 	if d == nil {
 		return 0
@@ -105,7 +173,7 @@ func ensurePlan9Writable(path string) {
 	}
 }
 
-func applyPlan9DirMeta(path string, src *syscall.Dir) {
+func applyPlan9DirMetaOpts(path string, src *syscall.Dir, sandboxSafe bool) {
 	if src == nil {
 		return
 	}
@@ -118,9 +186,16 @@ func applyPlan9DirMeta(path string, src *syscall.Dir) {
 	var d syscall.Dir
 	d.Null()
 	d.Mode = src.Mode
+	if sandboxSafe {
+		d.Mode &^= syscall.DMAPPEND | syscall.DMEXCL
+	}
 	d.Mtime = src.Mtime
 	d.Atime = src.Atime
 	_ = wstatPlan9Dir(path, &d)
+}
+
+func applyPlan9DirMeta(path string, src *syscall.Dir) {
+	applyPlan9DirMetaOpts(path, src, false)
 }
 
 // FileLock wraps a Plan 9 DMEXCL exclusive-open lockfile handle.
@@ -330,6 +405,10 @@ func resolvePlatformSSHBinary() (string, error) {
 // buildPlatformSSHCmd invokes native 9front /bin/ssh (-R -T 0 [-u user] [-t thumbfile] tcp!host!port cmd).
 // Client key authentication uses Plan 9 factotum(4); optional sshKey maps to -t thumbfile (default ~/lib/sshthumbs).
 func buildPlatformSSHCmd(ctx context.Context, sshBin, host string, port int, user, sshKey, remoteCmd string) *exec.Cmd {
+	return buildPlatformPeerSSHCmd(ctx, sshBin, host, port, user, sshKey, "", remoteCmd)
+}
+
+func buildPlatformPeerSSHCmd(ctx context.Context, sshBin, host string, port int, user, sshKey, knownHostsPath, remoteCmd string) *exec.Cmd {
 	if port <= 0 {
 		port = 22
 	}
@@ -341,11 +420,47 @@ func buildPlatformSSHCmd(ctx context.Context, sshBin, host string, port int, use
 	if user != "" {
 		args = append(args, "-u", user)
 	}
-	if sshKey != "" {
-		args = append(args, "-t", sshKey)
+	thumb := strings.TrimSpace(sshKey)
+	if thumb == "" && strings.TrimSpace(knownHostsPath) != "" {
+		if st, err := os.Stat(knownHostsPath); err == nil && !st.IsDir() {
+			thumb = knownHostsPath
+		}
+	}
+	if thumb != "" {
+		args = append(args, "-t", thumb)
 	}
 	args = append(args, dialAddr, remoteCmd)
 	return exec.CommandContext(ctx, sshBin, args...)
+}
+
+func probeSSHHostKeyPlatform(ctx context.Context, host string, port int) (string, string, error) {
+	sshBin, err := resolvePlatformSSHBinary()
+	if err != nil {
+		return "", "", err
+	}
+	if port <= 0 {
+		port = 22
+	}
+	dialAddr := host
+	if !strings.HasPrefix(dialAddr, "tcp!") {
+		dialAddr = fmt.Sprintf("tcp!%s!%d", host, port)
+	}
+	cmd := exec.CommandContext(ctx, sshBin, "-R", "-T", "0", dialAddr, "true")
+	out, err := cmd.CombinedOutput()
+	if err == nil {
+		return "verified via Plan 9 sshthumbs", "", nil
+	}
+	msg := strings.TrimSpace(string(out))
+	for _, line := range strings.Split(msg, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "ssh ") {
+			return trimmed, trimmed, nil
+		}
+	}
+	if msg != "" {
+		return "", "", fmt.Errorf("Plan 9 ssh probe %s: %s", dialAddr, msg)
+	}
+	return "", "", fmt.Errorf("Plan 9 ssh probe %s: %w", dialAddr, err)
 }
 
 func parseStatToCatalogEntry(mntPath, relPath, fallbackType string, fallbackIno uint64) CatalogEntry {
@@ -394,7 +509,7 @@ func mkdirAllPlan9Writable(dir string) error {
 	return os.MkdirAll(clean, 0755)
 }
 
-func commitSinglePlan9File(src, dst string, srcDir *syscall.Dir) error {
+func commitSinglePlan9FileOpts(src, dst string, srcDir *syscall.Dir, sandboxSafe bool) error {
 	ensurePlan9Writable(src)
 	parentDir := filepath.Dir(dst)
 	origParent, origParentErr := statPlan9Dir(parentDir)
@@ -402,7 +517,7 @@ func commitSinglePlan9File(src, dst string, srcDir *syscall.Dir) error {
 		return err
 	}
 	if origParentErr == nil && (origParent.Mode&0200) == 0 {
-		defer applyPlan9DirMeta(parentDir, origParent)
+		defer applyPlan9DirMetaOpts(parentDir, origParent, sandboxSafe)
 	}
 
 	in, err := os.Open(src)
@@ -448,13 +563,17 @@ func commitSinglePlan9File(src, dst string, srcDir *syscall.Dir) error {
 		_ = os.Remove(tmpDst)
 		return fmt.Errorf("commit rename %s -> %s: %w", tmpDst, dst, err)
 	}
-	applyPlan9DirMeta(dst, srcDir)
+	applyPlan9DirMetaOpts(dst, srcDir, sandboxSafe)
 	return nil
 }
 
 // commitNode merges verified staged files and directories onto dst on Plan 9,
 // clearing 0400/0500/DMAPPEND/DMEXCL before overwrite and restoring exact syscall.Dir metadata via Wstat.
 func commitNode(src, dst string, count *int) error {
+	return commitNodeOpts(src, dst, false, count)
+}
+
+func commitNodeOpts(src, dst string, sandboxSafe bool, count *int) error {
 	srcDir, err := statPlan9Dir(src)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -464,7 +583,7 @@ func commitNode(src, dst string, count *int) error {
 	}
 
 	if (srcDir.Mode & syscall.DMDIR) == 0 {
-		if err := commitSinglePlan9File(src, dst, srcDir); err != nil {
+		if err := commitSinglePlan9FileOpts(src, dst, srcDir, sandboxSafe); err != nil {
 			return err
 		}
 		ensurePlan9Writable(filepath.Dir(src))
@@ -507,13 +626,13 @@ func commitNode(src, dst string, count *int) error {
 		if isExcludedSnapshotEntry(name) {
 			continue
 		}
-		if err := commitNode(filepath.Join(src, name), filepath.Join(dst, name), count); err != nil {
+		if err := commitNodeOpts(filepath.Join(src, name), filepath.Join(dst, name), sandboxSafe, count); err != nil {
 			return err
 		}
 	}
 
 	if !isStageRoot {
-		applyPlan9DirMeta(dst, srcDir)
+		applyPlan9DirMetaOpts(dst, srcDir, sandboxSafe)
 	}
 	return nil
 }

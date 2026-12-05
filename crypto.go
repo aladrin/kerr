@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/hmac"
+	"crypto/pbkdf2"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
@@ -24,6 +25,8 @@ import (
 const (
 	KerrDomainTag    = "KERR-V2\x00"
 	KerrKeyIDTag     = "KERR-KEY-ID\x00"
+	KerrPassKDFTag   = "KERR-PASS-KDF\x00"
+	KerrPassIDTag    = "KERR-PASS-ID\x00"
 	PBKDF2Iterations = "100000"
 	KeyHexTotalLen   = 128 // 64 hex chars (256-bit enc secret) + 64 hex chars (256-bit MAC key)
 )
@@ -40,6 +43,16 @@ type SSLRuntime struct {
 	Provider      string // "LibreSSL", "OpenSSL", or BuiltinCryptoProvider ("GoChaCha20")
 	CipherFlag    string // "-chacha" (LibreSSL) or "-chacha20" (OpenSSL / GoChaCha20)
 	LDLibraryPath string
+}
+
+// BuiltinSSLRuntime returns the pure-Go ChaCha20+PBKDF2 runtime capable of universal cross-OS decryption.
+func BuiltinSSLRuntime() *SSLRuntime {
+	return &SSLRuntime{
+		Binary:     "builtin",
+		Version:    "GoChaCha20 (stdlib PBKDF2-SHA256 + ChaCha20)",
+		Provider:   BuiltinCryptoProvider,
+		CipherFlag: "-chacha20",
+	}
 }
 
 // Summary returns a concise display label for headers and logs.
@@ -61,12 +74,45 @@ func probeCipherSupport(bin, ldPath, cipherFlag string) bool {
 	return cmd.Run() == nil
 }
 
-// KeyMaterial holds domain-separated encryption and authentication secrets loaded from a 0400 keyfile.
+// KeyMaterial holds domain-separated encryption and authentication secrets loaded from a 0400 keyfile or escrow envelope.
 type KeyMaterial struct {
 	Path      string
 	EncSecret []byte // 64 ASCII hex bytes passed via fd:3 or PBKDF2 (zero NUL/LF truncation risk)
 	MACKey    []byte // 32 raw bytes used for domain-bound HMAC-SHA256
 	Created   bool
+}
+
+// Clone returns an independent deep copy of KeyMaterial.
+func (k *KeyMaterial) Clone() *KeyMaterial {
+	if k == nil {
+		return nil
+	}
+	return &KeyMaterial{
+		Path:      k.Path,
+		EncSecret: bytes.Clone(k.EncSecret),
+		MACKey:    bytes.Clone(k.MACKey),
+		Created:   k.Created,
+	}
+}
+
+// EncodeHex serializes KeyMaterial into its canonical 128-char ASCII hex + newline representation.
+// Callers must clear() the returned slice when finished.
+func (k *KeyMaterial) EncodeHex() ([]byte, error) {
+	if k == nil || len(k.EncSecret) != 64 || len(k.MACKey) != 32 {
+		return nil, errors.New("invalid key material for hex encoding")
+	}
+	var chk [32]byte
+	if _, err := hex.Decode(chk[:], k.EncSecret); err != nil {
+		clear(chk[:])
+		return nil, fmt.Errorf("invalid EncSecret hex: %w", err)
+	}
+	clear(chk[:])
+
+	out := make([]byte, KeyHexTotalLen+1)
+	copy(out[:64], bytes.ToLower(k.EncSecret))
+	hex.Encode(out[64:KeyHexTotalLen], k.MACKey)
+	out[KeyHexTotalLen] = '\n'
+	return out, nil
 }
 
 // Fingerprint returns a short non-secret identifier suitable for UI/log display.
@@ -89,24 +135,17 @@ func (k *KeyMaterial) Wipe() {
 	clear(k.MACKey)
 }
 
-// LoadKey reads and validates an existing 0400/0600-restricted Kerr keyfile without following symlinks.
-func LoadKey(path string) (*KeyMaterial, error) {
-	if strings.TrimSpace(path) == "" {
-		return nil, errors.New("key path is empty")
-	}
-	raw, err := readRestrictedKeyFile(path)
-	if err != nil {
-		return nil, err
-	}
+// ParseKeyHex parses and validates a 128-hex-character Kerr master key in memory.
+func ParseKeyHex(raw []byte, sourceLabel string) (*KeyMaterial, error) {
 	trimmed := bytes.TrimRight(raw, "\r\n")
 	if len(trimmed) != KeyHexTotalLen {
-		return nil, fmt.Errorf("invalid keyfile %s: expected %d hex chars, got %d", path, KeyHexTotalLen, len(trimmed))
+		return nil, fmt.Errorf("invalid keyfile %s: expected %d hex chars, got %d", sourceLabel, KeyHexTotalLen, len(trimmed))
 	}
 
 	decoded := make([]byte, 64)
 	if _, err := hex.Decode(decoded, trimmed); err != nil {
 		clear(decoded)
-		return nil, fmt.Errorf("invalid hex in keyfile %s: %w", path, err)
+		return nil, fmt.Errorf("invalid hex in keyfile %s: %w", sourceLabel, err)
 	}
 	defer clear(decoded)
 
@@ -118,10 +157,74 @@ func LoadKey(path string) (*KeyMaterial, error) {
 	copy(macKey, decoded[32:64])
 
 	return &KeyMaterial{
-		Path:      path,
+		Path:      sourceLabel,
 		EncSecret: encSecret,
 		MACKey:    macKey,
 	}, nil
+}
+
+// DerivePassphraseKey derives domain-separated encryption and HMAC keys from an operator passphrase and salt.
+func DerivePassphraseKey(passphrase string, salt []byte) (*KeyMaterial, error) {
+	if passphrase == "" {
+		return nil, errors.New("escrow passphrase is empty")
+	}
+	if len(salt) < 16 {
+		return nil, fmt.Errorf("invalid passphrase KDF salt length %d", len(salt))
+	}
+	domainSalt := make([]byte, 0, len(KerrPassKDFTag)+len(salt))
+	domainSalt = append(domainSalt, KerrPassKDFTag...)
+	domainSalt = append(domainSalt, salt...)
+
+	dk, err := pbkdf2.Key(sha256.New, passphrase, domainSalt, pbkdf2IterCount, 64)
+	if err != nil {
+		return nil, fmt.Errorf("derive passphrase key: %w", err)
+	}
+	defer clear(dk)
+
+	encHex := make([]byte, 64)
+	hex.Encode(encHex, dk[:32])
+
+	macKey := make([]byte, 32)
+	copy(macKey, dk[32:64])
+
+	return &KeyMaterial{
+		Path:      "memory:passphrase",
+		EncSecret: encHex,
+		MACKey:    macKey,
+	}, nil
+}
+
+// ComputePassphraseID derives a 12-hex-character epoch fingerprint bound to a random pool passphrase salt.
+func ComputePassphraseID(passphrase string, salt []byte) (string, error) {
+	if passphrase == "" {
+		return "", errors.New("escrow passphrase is empty")
+	}
+	if len(salt) < 16 {
+		return "", fmt.Errorf("invalid passphrase ID salt length %d", len(salt))
+	}
+	domainSalt := make([]byte, 0, len(KerrPassIDTag)+len(salt))
+	domainSalt = append(domainSalt, KerrPassIDTag...)
+	domainSalt = append(domainSalt, salt...)
+
+	dk, err := pbkdf2.Key(sha256.New, passphrase, domainSalt, pbkdf2IterCount, 6)
+	if err != nil {
+		return "", fmt.Errorf("derive passphrase ID: %w", err)
+	}
+	defer clear(dk)
+	return hex.EncodeToString(dk), nil
+}
+
+// LoadKey reads and validates an existing 0400/0600-restricted Kerr keyfile without following symlinks.
+func LoadKey(path string) (*KeyMaterial, error) {
+	if strings.TrimSpace(path) == "" {
+		return nil, errors.New("key path is empty")
+	}
+	raw, err := readRestrictedKeyFile(path)
+	if err != nil {
+		return nil, err
+	}
+	defer clear(raw)
+	return ParseKeyHex(raw, path)
 }
 
 // LoadOrCreateKey loads an existing keyfile or atomically generates a new 0400 keyfile.
@@ -392,7 +495,8 @@ type DecryptStream struct {
 	finishErr  error
 }
 
-// NewDecryptStream starts either the pure-Go ChaCha20+PBKDF2 decryptor or `<openssl> enc <cipher> -pbkdf2 -iter 100000 -salt -d -pass fd:3`.
+// NewDecryptStream starts either the pure-Go ChaCha20+PBKDF2 decryptor or `<openssl> enc <cipher> -pbkdf2 -iter 100000 -salt -d -pass fd:3`,
+// automatically switching to pure-Go ChaCha20 when a foreign peer's `.zst.dat` stream uses the opposite ChaCha20 IV/counter dialect.
 func NewDecryptStream(ctx context.Context, rt *SSLRuntime, km *KeyMaterial, objectKey string, expectedMAC []byte, cipher io.Reader) (*DecryptStream, error) {
 	if rt == nil || strings.TrimSpace(rt.Binary) == "" || strings.TrimSpace(rt.CipherFlag) == "" {
 		return nil, errors.New("unresolved SSL runtime")
@@ -423,7 +527,52 @@ func NewDecryptStream(ctx context.Context, rt *SSLRuntime, km *KeyMaterial, obje
 		}, nil
 	}
 
-	cmd, stdout, stderrBuf, err := startSSLSubprocess(ctx, rt, "-d", km.EncSecret, mr)
+	var cipherStream io.Reader = mr
+	if strings.HasSuffix(objectKey, ".zst.dat") || strings.HasSuffix(objectKey, ".zst") {
+		var hdr [20]byte
+		n, rErr := io.ReadFull(mr, hdr[:])
+		if rErr != nil && !errors.Is(rErr, io.EOF) && !errors.Is(rErr, io.ErrUnexpectedEOF) {
+			return nil, fmt.Errorf("read cipher header (%s): %w", objectKey, rErr)
+		}
+		cipherStream = io.MultiReader(bytes.NewReader(hdr[:n]), mr)
+		if n == 20 && string(hdr[:8]) == opensslSaltMagic {
+			hostVariant := chaChaVariantEVP16
+			altVariant := chaChaVariantDJB8
+			if rt.CipherFlag == "-chacha" {
+				hostVariant = chaChaVariantDJB8
+				altVariant = chaChaVariantEVP16
+			}
+			matchedHost := false
+			if probeHost, pErr := newChaChaDecryptReaderVariant(ctx, km.EncSecret, bytes.NewReader(hdr[:20]), hostVariant); pErr == nil {
+				dec4, dErr := io.ReadAll(probeHost)
+				_ = probeHost.Close()
+				if dErr == nil && len(dec4) == 4 && isZstdFrameMagic(dec4) {
+					matchedHost = true
+				}
+			}
+			if !matchedHost {
+				if probeAlt, pErr := newChaChaDecryptReaderVariant(ctx, km.EncSecret, bytes.NewReader(hdr[:20]), altVariant); pErr == nil {
+					dec4, dErr := io.ReadAll(probeAlt)
+					_ = probeAlt.Close()
+					if dErr == nil && len(dec4) == 4 && isZstdFrameMagic(dec4) {
+						rc, bErr := newChaChaDecryptReaderVariant(ctx, km.EncSecret, cipherStream, altVariant)
+						if bErr != nil {
+							return nil, bErr
+						}
+						return &DecryptStream{
+							stdout:      rc,
+							macReader:   mr,
+							expectedMAC: bytes.Clone(expectedMAC),
+							provider:    BuiltinCryptoProvider,
+							objectKey:   objectKey,
+						}, nil
+					}
+				}
+			}
+		}
+	}
+
+	cmd, stdout, stderrBuf, err := startSSLSubprocess(ctx, rt, "-d", km.EncSecret, cipherStream)
 	if err != nil {
 		return nil, err
 	}
@@ -525,6 +674,9 @@ func (d *DecryptStream) Close() error {
 
 // EncryptAndSignBytes encrypts an in-memory buffer and returns ciphertext plus formatted `.hmac` record.
 func EncryptAndSignBytes(ctx context.Context, rt *SSLRuntime, km *KeyMaterial, objectKey string, plain []byte) ([]byte, []byte, error) {
+	if rt == nil {
+		rt = BuiltinSSLRuntime()
+	}
 	enc, err := NewEncryptStream(ctx, rt, km, objectKey, bytes.NewReader(plain))
 	if err != nil {
 		return nil, nil, err
@@ -542,18 +694,7 @@ func EncryptAndSignBytes(ctx context.Context, rt *SSLRuntime, km *KeyMaterial, o
 	return cipher, hmacRec, nil
 }
 
-// VerifyAndDecryptBytes verifies `.hmac` authenticity before and after decrypting an in-memory ciphertext buffer.
-func VerifyAndDecryptBytes(ctx context.Context, rt *SSLRuntime, km *KeyMaterial, objectKey string, cipher []byte, hmacRecord []byte) ([]byte, error) {
-	expectedMAC, err := ParseHMACRecord(hmacRecord, objectKey)
-	if err != nil {
-		return nil, err
-	}
-	actualMAC := NewObjectMAC(km.MACKey, objectKey)
-	_, _ = actualMAC.Write(cipher)
-	if !hmac.Equal(actualMAC.Sum(nil), expectedMAC) {
-		return nil, fmt.Errorf("%w (%s)", ErrHMACMismatch, objectKey)
-	}
-
+func decryptVerifiedMemory(ctx context.Context, rt *SSLRuntime, km *KeyMaterial, objectKey string, expectedMAC, cipher []byte) ([]byte, error) {
 	dec, err := NewDecryptStream(ctx, rt, km, objectKey, expectedMAC, bytes.NewReader(cipher))
 	if err != nil {
 		return nil, err
@@ -566,6 +707,41 @@ func VerifyAndDecryptBytes(ctx context.Context, rt *SSLRuntime, km *KeyMaterial,
 	}
 	if err := dec.VerifyComplete(); err != nil {
 		return nil, err
+	}
+	return plain, nil
+}
+
+// VerifyAndDecryptBytes verifies `.hmac` authenticity before and after decrypting an in-memory ciphertext buffer.
+func VerifyAndDecryptBytes(ctx context.Context, rt *SSLRuntime, km *KeyMaterial, objectKey string, cipher []byte, hmacRecord []byte) ([]byte, error) {
+	if rt == nil {
+		rt = BuiltinSSLRuntime()
+	}
+	expectedMAC, err := ParseHMACRecord(hmacRecord, objectKey)
+	if err != nil {
+		return nil, err
+	}
+	actualMAC := NewObjectMAC(km.MACKey, objectKey)
+	_, _ = actualMAC.Write(cipher)
+	if !hmac.Equal(actualMAC.Sum(nil), expectedMAC) {
+		return nil, fmt.Errorf("%w (%s)", ErrHMACMismatch, objectKey)
+	}
+
+	plain, err := decryptVerifiedMemory(ctx, rt, km, objectKey, expectedMAC, cipher)
+	if err != nil && rt.Provider != BuiltinCryptoProvider {
+		return decryptVerifiedMemory(ctx, BuiltinSSLRuntime(), km, objectKey, expectedMAC, cipher)
+	}
+	return plain, err
+}
+
+// VerifyAndDecryptZstdBytes verifies `.hmac` authenticity and decrypts a zstd-compressed payload,
+// automatically falling back to BuiltinSSLRuntime (`EVP16` / `DJB8` auto-detect) on cross-OS cipher dialect mismatches.
+func VerifyAndDecryptZstdBytes(ctx context.Context, rt *SSLRuntime, km *KeyMaterial, objectKey string, cipher []byte, hmacRecord []byte) ([]byte, error) {
+	plain, err := VerifyAndDecryptBytes(ctx, rt, km, objectKey, cipher, hmacRecord)
+	if err != nil {
+		return nil, err
+	}
+	if len(plain) >= 4 && !isZstdFrameMagic(plain) && rt != nil && rt.Provider != BuiltinCryptoProvider {
+		return VerifyAndDecryptBytes(ctx, BuiltinSSLRuntime(), km, objectKey, cipher, hmacRecord)
 	}
 	return plain, nil
 }
