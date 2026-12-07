@@ -20,7 +20,8 @@ import (
 )
 
 // FTPStore implements pure-Go streaming backups and restores over Explicit FTPS (RFC 4217, default)
-// or plain FTP (only when explicitly configured with "tls": false), using EPSV/PASV and atomic RNFR/RNTO.
+// or plain FTP (only when explicitly configured with "tls": false) under "<basePath>/kerr/<client>/",
+// using EPSV/PASV and atomic RNFR/RNTO.
 type FTPStore struct {
 	slot               int
 	host               string
@@ -102,13 +103,13 @@ func (f *FTPStore) DisplayURI(client string) string {
 	c := strings.Trim(strings.TrimSpace(client), "/")
 	switch {
 	case bp != "" && c != "":
-		return fmt.Sprintf("%s://%s/%s/%s/", scheme, hostPart, bp, c)
+		return fmt.Sprintf("%s://%s/%s/%s/%s/", scheme, hostPart, bp, TargetStorageNamespace, c)
 	case bp != "":
-		return fmt.Sprintf("%s://%s/%s/", scheme, hostPart, bp)
+		return fmt.Sprintf("%s://%s/%s/%s/", scheme, hostPart, bp, TargetStorageNamespace)
 	case c != "":
-		return fmt.Sprintf("%s://%s/%s/", scheme, hostPart, c)
+		return fmt.Sprintf("%s://%s/%s/%s/", scheme, hostPart, TargetStorageNamespace, c)
 	default:
-		return fmt.Sprintf("%s://%s/", scheme, hostPart)
+		return fmt.Sprintf("%s://%s/%s/", scheme, hostPart, TargetStorageNamespace)
 	}
 }
 
@@ -412,12 +413,16 @@ func (c *ftpSession) resolveBaseDir() string {
 	return path.Join(c.homeDir, bp)
 }
 
+func (c *ftpSession) resolveNamespaceDir() string {
+	return path.Join(c.resolveBaseDir(), TargetStorageNamespace)
+}
+
 func (c *ftpSession) resolveObjectPath(key string) (string, string, error) {
 	parts, _, err := cleanStoreRelKey(key)
 	if err != nil {
 		return "", "", err
 	}
-	base := c.resolveBaseDir()
+	base := c.resolveNamespaceDir()
 	elems := append([]string{base}, parts...)
 	full := path.Join(elems...)
 	return path.Dir(full), full, nil
@@ -515,7 +520,7 @@ func (f *FTPStore) TestConnection(ctx context.Context, clientPrefix string) erro
 	}
 	defer sess.close()
 
-	dir := sess.resolveBaseDir()
+	dir := sess.resolveNamespaceDir()
 	c := strings.Trim(strings.TrimSpace(clientPrefix), "/")
 	if c != "" {
 		if strings.ContainsAny(c, "/\\\r\n\x00") || c == "." || c == ".." {
@@ -900,7 +905,7 @@ func (c *ftpSession) readListingLines(ctx context.Context, cmdLine string) ([]st
 }
 
 func (f *FTPStore) listClientsInSession(ctx context.Context, sess *ftpSession) ([]string, error) {
-	base := sess.resolveBaseDir()
+	base := sess.resolveNamespaceDir()
 	code, _, err := sess.cmd("CWD " + base)
 	if err != nil {
 		return nil, err
@@ -908,6 +913,7 @@ func (f *FTPStore) listClientsInSession(ctx context.Context, sess *ftpSession) (
 	if code != 250 {
 		return nil, nil
 	}
+	defer func() { _, _, _ = sess.cmd("CWD " + sess.homeDir) }()
 
 	var clients []string
 	if lines, mErr := sess.readListingLines(ctx, "MLSD"); mErr == nil {
@@ -964,7 +970,7 @@ func (f *FTPStore) ListObjects(ctx context.Context, client string, storageClassF
 	}
 	defer sess.close()
 
-	clientDir := path.Join(sess.resolveBaseDir(), cleanClient)
+	clientDir := path.Join(sess.resolveNamespaceDir(), cleanClient)
 	code, _, err := sess.cmd("CWD " + clientDir)
 	if err != nil {
 		return nil, err
@@ -1031,7 +1037,7 @@ func (f *FTPStore) ListSnapshots(ctx context.Context, client string, knownMounts
 }
 
 func (f *FTPStore) scanClientIncompleteInSession(ctx context.Context, sess *ftpSession, cleanClient string) ([]IncompleteUpload, error) {
-	clientDir := path.Join(sess.resolveBaseDir(), cleanClient)
+	clientDir := path.Join(sess.resolveNamespaceDir(), cleanClient)
 	code, _, err := sess.cmd("CWD " + clientDir)
 	if err != nil {
 		return nil, err

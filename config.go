@@ -16,7 +16,8 @@ import (
 )
 
 const (
-	ArchiveTimeLayout = "2006-01-02_15:04:05"
+	ArchiveTimeLayout      = "2006-01-02_15:04:05"
+	TargetStorageNamespace = "kerr"
 
 	PeerTrustSealed   = "sealed"
 	PeerTrustUnlocked = "unlocked"
@@ -239,7 +240,7 @@ func (t TargetConfig) Validate() error {
 	}
 }
 
-// DisplayURI renders a concise URI label for headers, logs, and TUI views.
+// DisplayURI renders a concise URI label (including the canonical kerr/ target namespace) for headers, logs, and TUI views.
 func (t TargetConfig) DisplayURI(client string) string {
 	c := strings.Trim(strings.TrimSpace(client), "/")
 	switch t.DriverKind() {
@@ -249,19 +250,20 @@ func (t TargetConfig) DisplayURI(client string) string {
 			b = "(unset-bucket)"
 		}
 		if c != "" {
-			return fmt.Sprintf("s3://%s/%s/", b, c)
+			return fmt.Sprintf("s3://%s/%s/%s/", b, TargetStorageNamespace, c)
 		}
-		return fmt.Sprintf("s3://%s/", b)
+		return fmt.Sprintf("s3://%s/%s/", b, TargetStorageNamespace)
 
 	case TargetTypeLocal:
 		p := t.Path
 		if p == "" {
 			p = "(unset-path)"
 		}
+		base := strings.TrimRight(p, "/")
 		if c != "" {
-			return fmt.Sprintf("local:%s/%s/", strings.TrimRight(p, "/"), c)
+			return fmt.Sprintf("local:%s/%s/%s/", base, TargetStorageNamespace, c)
 		}
-		return fmt.Sprintf("local:%s/", strings.TrimRight(p, "/"))
+		return fmt.Sprintf("local:%s/%s/", base, TargetStorageNamespace)
 
 	case TargetTypeSSH:
 		h := t.Host
@@ -274,14 +276,17 @@ func (t TargetConfig) DisplayURI(client string) string {
 		if p := t.EffectivePort(); p != 22 {
 			h = fmt.Sprintf("%s:%d", h, p)
 		}
-		rp := strings.TrimLeft(strings.TrimRight(t.Path, "/"), "/")
-		if c != "" && rp != "" {
-			return fmt.Sprintf("ssh://%s/%s/%s/", h, rp, c)
+		rp := strings.Trim(t.Path, "/")
+		switch {
+		case rp != "" && c != "":
+			return fmt.Sprintf("ssh://%s/%s/%s/%s/", h, rp, TargetStorageNamespace, c)
+		case rp != "":
+			return fmt.Sprintf("ssh://%s/%s/%s/", h, rp, TargetStorageNamespace)
+		case c != "":
+			return fmt.Sprintf("ssh://%s/%s/%s/", h, TargetStorageNamespace, c)
+		default:
+			return fmt.Sprintf("ssh://%s/%s/", h, TargetStorageNamespace)
 		}
-		if rp != "" {
-			return fmt.Sprintf("ssh://%s/%s/", h, rp)
-		}
-		return fmt.Sprintf("ssh://%s/", h)
 
 	case TargetTypeFTP:
 		scheme := "ftps"
@@ -301,13 +306,13 @@ func (t TargetConfig) DisplayURI(client string) string {
 		rp := strings.Trim(t.Path, "/")
 		switch {
 		case rp != "" && c != "":
-			return fmt.Sprintf("%s://%s/%s/%s/", scheme, h, rp, c)
+			return fmt.Sprintf("%s://%s/%s/%s/%s/", scheme, h, rp, TargetStorageNamespace, c)
 		case rp != "":
-			return fmt.Sprintf("%s://%s/%s/", scheme, h, rp)
+			return fmt.Sprintf("%s://%s/%s/%s/", scheme, h, rp, TargetStorageNamespace)
 		case c != "":
-			return fmt.Sprintf("%s://%s/%s/", scheme, h, c)
+			return fmt.Sprintf("%s://%s/%s/%s/", scheme, h, TargetStorageNamespace, c)
 		default:
-			return fmt.Sprintf("%s://%s/", scheme, h)
+			return fmt.Sprintf("%s://%s/%s/", scheme, h, TargetStorageNamespace)
 		}
 
 	default:
@@ -1338,9 +1343,12 @@ func buildArchiveMeta(base, client, mountSlug, mountGuess string, level int, ts 
 	}
 }
 
-// ParseArchiveBase extracts snapshot metadata from an object key or archive filename.
+// ParseArchiveBase extracts snapshot metadata from a logical object key, physical kerr/-prefixed key, or archive filename.
 func ParseArchiveBase(expectedClient, keyOrName string, knownMounts []MountInfo) (ArchiveMeta, bool) {
-	s := strings.TrimSpace(keyOrName)
+	s := strings.TrimLeft(strings.TrimSpace(keyOrName), "/")
+	if strings.HasPrefix(s, TargetStorageNamespace+"/") && strings.Count(s, "/") >= 2 {
+		s = strings.TrimPrefix(s, TargetStorageNamespace+"/")
+	}
 	var prefixClient string
 	if idx := strings.LastIndexByte(s, '/'); idx != -1 {
 		prefixClient = s[:idx]
