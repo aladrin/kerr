@@ -32,7 +32,7 @@ See [ROADMAP.md](ROADMAP.md) for more details (including explicit non-goals such
 - **Security First:** Applies end-to-end encryption using pure-Go `zstd`, `ChaCha20` (`PBKDF2-HMAC-SHA256` with 100,000 iterations via `fd:3` on POSIX SSL hosts, plus universal built-in `GoChaCha20` cross-dialect decryption across all 7 OSes), and domain-bound `HMAC-SHA256` authentication records (`KERR-V2`). Everything is encrypted and authenticated before leaving the host, and full-archive `HMAC-SHA256` is verified in staging before any restored file touches live paths.
 - **Distributed SSH Peer Pool & Hybrid Escrow (`sealed` / `unlocked`):** Peers synchronize host capabilities and encrypted `.escrow` bundles (`{client}.key` + optional S3/FTPS target secrets) over on-demand `ssh <peer> kerr --peer-stdio` with **zero listening daemons**. Each host chooses `"sealed"` (PBKDF2-100k Pool Escrow Passphrase with live rotation via `--peer-passwd` / TUI View 5) or `"unlocked"` (`0400` `pool.key`), and bounds inbound remote access via 3-tier `peer_access` (`"escrow_only"`, `"sandbox"` default, or `"full"`).
 - **3-Role Cross-Peer Recovery (`Controller -> Origin -> Destination`):** Browse any online or offline Origin (`O`) from any Controller (`C`) and dispatch restores back to `O`, locally to `self`, or onto any compatible standby peer (`D`), with automatic cross-OS extractor grouping, distro-specific missing-package hints, detached `--run-job` workers (surviving dropped SSH sessions), and self-wiping `0600` `{job_id}.lease` wrappers for multi-hour cron (`kerr -J`) Glacier thaws.
-- **Simultaneous Dual-Target Fan-Out (Max 2 Targets):** Compresses and encrypts the dump stream **once**, fanning ciphertext out concurrently across up to **2 configured targets** (`s3`, `local` / NFS / CIFS / 9P, `ssh`, `ftps`/`ftp`) with strict atomic rollback so partial uploads never commit.
+- **Simultaneous Dual-Target Fan-Out (Max 2 Targets):** Compresses and encrypts the dump stream **once**, fanning ciphertext out concurrently across up to **2 configured targets** (`s3`, `local` / NFS / CIFS / 9P, `ssh`, `ftps`/`ftp`) under a dedicated `kerr/<client>/` target namespace with strict atomic rollback so partial uploads never commit.
 - **Self-Healing Multi-Target Baseline Sync:** Before any incremental dump runs, Kerr audits snapshot chains across all configured targets and silently aligns on the newest shared incremental, falls back to the newest shared `L0` full, or promotes the run to a fresh `L0` full—so adding a second target mid-month converges automatically with zero manual intervention.
 - **Automatic Stale Multipart, Stage, & Lease Sweeping:** `kerr -J` automatically runs a lock-guarded sweep that aborts stranded S3 multipart uploads, removes orphaned `.tmp.kerr.*` target files, cleans crashed `.kerr_stage_*` trees, wipes completed/expired `.lease` files, and gossips peer `.escrow` updates.
 - **Fast Restores + Deep Cloud Archival:** Pair a fast on-site/LAN target (`local`, NFS/CIFS/9P, `ssh`, or `ftps`) with off-site S3 Glacier `DEEP_ARCHIVE`. Restores automatically pull from the fastest `READY` target with zero thaw wait while keeping encrypted off-site disaster copies in Glacier.
@@ -308,7 +308,7 @@ Kerr automatically probes `/opt/kerr/bin/openssl` and injects `LD_LIBRARY_PATH=/
 
 ## 5. Backup Target Drivers & Multi-Target Baseline Sync
 
-Every snapshot writes four identical files under `{client}/` on each configured target:
+Every snapshot writes four identical files inside the canonical `kerr/{client}/` namespace on each configured target (while domain-binding `KERR-V2` `HMAC-SHA256` records to the logical `{client}/{filename}` key):
 - `{timestamp}_{client}{mount}_{level}.zst.dat` — Compressed, encrypted `dump` / `xfsdump` / `pax` (`bsdtar`, GNU `tar`, or Plan 9 built-in `PAX`) stream
 - `{timestamp}_{client}{mount}_{level}.hmac` — Domain-bound `HMAC-SHA256` authentication record for the archive
 - `{timestamp}_{client}{mount}_{level}_list.zst.dat` — Compressed, encrypted JSONL file/inode catalog
@@ -326,26 +326,40 @@ For an incremental archive to restore cleanly on any target independently, every
 ### Supported Target Types
 
 1. **`s3` (Amazon S3 `DEEP_ARCHIVE` + `STANDARD`):**
-  - Streams `.zst.dat` archives directly to S3 Glacier `DEEP_ARCHIVE` and stores `.hmac` + `_list.zst.dat` catalogs in S3 `STANDARD`.
-  - Automatically aborts failed multipart streams in-process and sweeps crash-orphaned multipart uploads older than 24 hours under `<client>/` during daily `kerr -J` maintenance (with bucket-wide stale-upload warnings in `kerr -S`).
-  - Supports both shared buckets and per-host prefix-isolated IAM buckets across peers via encrypted target credential escrow (Section 7).
+  - Streams `.zst.dat` archives directly to S3 Glacier `DEEP_ARCHIVE` and stores `.hmac` + `_list.zst.dat` catalogs in S3 `STANDARD` under `s3://<bucket>/kerr/<client>/`.
+  - Automatically aborts failed multipart streams in-process and sweeps crash-orphaned multipart uploads older than 24 hours under `kerr/<client>/` during daily `kerr -J` maintenance (with `s3://<bucket>/kerr/` stale-upload warnings in `kerr -S`).
+  - Supports dedicated or shared buckets and prefix-jailed IAM credentials across peers via encrypted target credential escrow (Section 7).
 
 ```json
 {
   "Version": "2012-10-17",
   "Statement": [
     {
-      "Sid": "KerrBucketList",
+      "Sid": "KerrListNamespaceOnly",
+      "Effect": "Allow",
+      "Action": "s3:ListBucket",
+      "Resource": "arn:aws:s3:::YOUR-BUCKET-NAME",
+      "Condition": {
+        "StringLike": {
+          "s3:prefix": [
+            "kerr",
+            "kerr/",
+            "kerr/*"
+          ]
+        }
+      }
+    },
+    {
+      "Sid": "KerrBucketMetadataAndMultipartList",
       "Effect": "Allow",
       "Action": [
-        "s3:ListBucket",
-        "s3:ListBucketMultipartUploads",
-        "s3:GetBucketLocation"
+        "s3:GetBucketLocation",
+        "s3:ListBucketMultipartUploads"
       ],
       "Resource": "arn:aws:s3:::YOUR-BUCKET-NAME"
     },
     {
-      "Sid": "KerrObjectOperations",
+      "Sid": "KerrNamespaceObjectOperations",
       "Effect": "Allow",
       "Action": [
         "s3:GetObject",
@@ -355,22 +369,22 @@ For an incremental archive to restore cleanly on any target independently, every
         "s3:AbortMultipartUpload",
         "s3:ListMultipartUploadParts"
       ],
-      "Resource": "arn:aws:s3:::YOUR-BUCKET-NAME/*"
+      "Resource": "arn:aws:s3:::YOUR-BUCKET-NAME/kerr/*"
     }
   ]
 }
 ```
 
 2. **`local` (Local Disk, USB, or OS-Mounted NFS / CIFS / 9P):**
-  - Writes atomically via same-directory `.tmp` + `fsync` + `rename` under `<path>/<client>/`.
-  - Set `"require_mount": true` when pointing `<path>` at an **NFS**, **CIFS/SMB**, **9P**, or removable disk mountpoint so Kerr verifies the live OS mount table and aborts immediately if unmounted instead of filling `/`.
+  - Writes atomically via same-directory `.tmp` + `fsync` + `rename` under `<path>/kerr/<client>/` (isolating Kerr archives from `lost+found` or other directories at the mount root).
+  - Set `"require_mount": true` when pointing `<path>` at an **NFS**, **CIFS/SMB**, **9P**, or removable disk mountpoint so Kerr verifies `<path>` in the live OS mount table and aborts immediately if unmounted instead of filling `/`.
   - Set `"shared_mount": true` when `<path>` is a cluster-shared NFS/CIFS/9P mount accessible across multiple pool peers for cross-peer restores.
 
 3. **`ssh` (Remote POSIX SSH Host):**
-  - Streams over system `/usr/bin/ssh` (`-o BatchMode=yes`, TCP keepalives, optional `user`, `port`, and `ssh_key`) on POSIX—or 9front `/bin/ssh` (`-R -T 0`, authenticating via `factotum(4)` with optional `-u user`, `tcp!host!port`, and `-t thumbfile` via `ssh_key`) on Plan 9—into a `0600` `.tmp` file on the remote POSIX host, verifies exact byte count, and commits atomically via `mv -f`.
+  - Streams over system `/usr/bin/ssh` (`-o BatchMode=yes`, TCP keepalives, optional `user`, `port`, and `ssh_key`) on POSIX—or 9front `/bin/ssh` (`-R -T 0`, authenticating via `factotum(4)` with optional `-u user`, `tcp!host!port`, and `-t thumbfile` via `ssh_key`) on Plan 9—into a `0600` `.tmp` file under `<path>/kerr/<client>/` on the remote POSIX host, verifies exact byte count, and commits atomically via `mv -f`.
 
 4. **`ftps` / `ftp` (Pure-Go Explicit FTPS Default):**
-  - Connects via Explicit FTPS (`AUTH TLS` + `PBSZ 0` + `PROT P` with TLS 1.2+ session reuse across control and passive `EPSV`/`PASV` data channels), streams `STOR` to a `.tmp` file, verifies `SIZE`, and commits via `RNFR`/`RNTO`.
+  - Connects via Explicit FTPS (`AUTH TLS` + `PBSZ 0` + `PROT P` with TLS 1.2+ session reuse across control and passive `EPSV`/`PASV` data channels), streams `STOR` under `<path>/kerr/<client>/` to a `.tmp` file, verifies `SIZE`, and commits via `RNFR`/`RNTO`.
   - `"tls"` defaults to **`true`** (`ftps`); set `"tls": false` (`ftp`) only if unencrypted FTP transport on an isolated LAN is explicitly desired.
 
 ---
@@ -409,7 +423,7 @@ Open **View 4 (`TARGETS & SYSTEM CONFIG`)**:
       "host": "nas.example.lan",
       "port": 22,
       "user": "backup",
-      "path": "/srv/backups/kerr",
+      "path": "/srv/backups",
       "ssh_key": "/root/.ssh/id_ed25519_kerr"
     },
     {
@@ -609,7 +623,7 @@ Every archive on S3, local disk / NFS / CIFS / 9P, SSH, or FTPS can be manually 
 
 ### Step 1: Stage & Verify Domain-Bound `HMAC-SHA256` Before Touching Disk
 
-Copy `.zst.dat` and `.hmac` from your local/NFS/CIFS/9P path, SSH host (`scp`), FTPS server (`curl --ssl-reqd`), or S3 bucket into `/tmp`, then verify `KERR-V2` `HMAC-SHA256`:
+Copy `.zst.dat` and `.hmac` from `kerr/${CLIENT}/` on your local/NFS/CIFS/9P path (`<path>/kerr/${CLIENT}/`), SSH host (`scp`), FTPS server (`curl --ssl-reqd`), or S3 bucket (`s3://<bucket>/kerr/${CLIENT}/`) into `/tmp`, then verify `KERR-V2` `HMAC-SHA256` (note that `OBJ_KEY` is the logical `${CLIENT}/${ARCHIVE}` key without the outer `kerr/` storage prefix):
 
 ```sh
 CLIENT="myhost"

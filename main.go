@@ -757,18 +757,19 @@ func runSelfTest(ctx context.Context, eng *Engine, targetSlot int) error {
 		fmt.Printf("%-11s: PASS — %s (%s reachable)\n", label, store.DisplayURI(client), strings.ToUpper(store.Driver()))
 
 		if s3st, ok := store.(*S3Store); ok {
+			nsURI := s3st.DisplayURI("")
 			totalMP, staleMP, oldestMP, mpErr := s3st.BucketIncompleteSummary(ctx, DefaultAutoPruneMinAge)
 			switch {
 			case mpErr != nil:
 				fmt.Printf("%-11s: WARN — multipart check skipped (%v)\n", "multipart", mpErr)
 			case staleMP > 0:
-				fmt.Printf("%-11s: WARN — %d stale incomplete multipart upload(s) in s3://%s/ (oldest %s; run 'kerr -c ALL -q MULTIPART')\n",
-					"multipart", staleMP, s3st.BucketName(), oldestMP.Format("2006-01-02 15:04:05"))
+				fmt.Printf("%-11s: WARN — %d stale incomplete multipart upload(s) in %s (oldest %s; run 'kerr -c ALL -q MULTIPART')\n",
+					"multipart", staleMP, nsURI, oldestMP.Format("2006-01-02 15:04:05"))
 			case totalMP > 0:
-				fmt.Printf("%-11s: INFO — %d active/recent multipart upload(s) (<%s old) in s3://%s/\n",
-					"multipart", totalMP, DefaultAutoPruneMinAge, s3st.BucketName())
+				fmt.Printf("%-11s: INFO — %d active/recent multipart upload(s) (<%s old) in %s\n",
+					"multipart", totalMP, DefaultAutoPruneMinAge, nsURI)
 			default:
-				fmt.Printf("%-11s: PASS — 0 incomplete multipart uploads in s3://%s/\n", "multipart", s3st.BucketName())
+				fmt.Printf("%-11s: PASS — 0 incomplete multipart uploads in %s\n", "multipart", nsURI)
 			}
 		}
 	}

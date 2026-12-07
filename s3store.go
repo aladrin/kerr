@@ -28,7 +28,8 @@ const (
 	DefaultUploadConcurrency = 3
 )
 
-// S3Store manages S3 streaming transfers, catalog fetches, and Glacier Deep Archive thaws.
+// S3Store manages S3 streaming transfers, catalog fetches, and Glacier Deep Archive thaws
+// inside the canonical "kerr/" target namespace prefix.
 type S3Store struct {
 	slot     int
 	client   *s3.Client
@@ -38,6 +39,46 @@ type S3Store struct {
 }
 
 var _ TargetStore = (*S3Store)(nil)
+
+func s3NamespacePrefix() string {
+	return TargetStorageNamespace + "/"
+}
+
+func s3ObjectKey(key string) (string, error) {
+	_, cleanKey, err := cleanStoreRelKey(key)
+	if err != nil {
+		return "", err
+	}
+	return TargetStorageNamespace + "/" + cleanKey, nil
+}
+
+func s3ClientPrefix(client string) (string, error) {
+	c := strings.Trim(strings.TrimSpace(client), "/")
+	if c == "" {
+		return s3NamespacePrefix(), nil
+	}
+	if strings.ContainsAny(c, "/\\\x00\r\n") || c == "." || c == ".." {
+		return "", fmt.Errorf("invalid client identifier %q", client)
+	}
+	return TargetStorageNamespace + "/" + c + "/", nil
+}
+
+func stripS3NamespacePrefix(rawKey string) (string, bool) {
+	trimmed := strings.TrimSpace(rawKey)
+	if strings.HasSuffix(trimmed, "/") {
+		return "", false
+	}
+	clean := strings.TrimLeft(trimmed, "/")
+	ns := s3NamespacePrefix()
+	if !strings.HasPrefix(clean, ns) {
+		return "", false
+	}
+	rel := strings.TrimLeft(strings.TrimPrefix(clean, ns), "/")
+	if _, cleanRel, err := cleanStoreRelKey(rel); err == nil {
+		return cleanRel, true
+	}
+	return "", false
+}
 
 // NewS3TargetStore constructs an AWS S3 TargetStore from a TargetConfig slot.
 func NewS3TargetStore(ctx context.Context, slot int, t TargetConfig) (*S3Store, error) {
@@ -97,9 +138,9 @@ func (s *S3Store) BucketName() string { return s.bucket }
 func (s *S3Store) DisplayURI(client string) string {
 	c := strings.Trim(strings.TrimSpace(client), "/")
 	if c != "" {
-		return fmt.Sprintf("s3://%s/%s/", s.bucket, c)
+		return fmt.Sprintf("s3://%s/%s/%s/", s.bucket, TargetStorageNamespace, c)
 	}
-	return fmt.Sprintf("s3://%s/", s.bucket)
+	return fmt.Sprintf("s3://%s/%s/", s.bucket, TargetStorageNamespace)
 }
 
 func isArchiveStorageClass(sc string) bool {
@@ -145,13 +186,13 @@ func ParseRestoreHeader(storageClass, restoreHdr string) (string, time.Time) {
 	return GlacierFrozen, time.Time{}
 }
 
-// TestConnection verifies bucket reachability and read permissions on the client prefix.
+// TestConnection verifies bucket reachability and read permissions on "kerr/<client>/".
 func (s *S3Store) TestConnection(ctx context.Context, clientPrefix string) error {
-	prefix := strings.Trim(strings.TrimSpace(clientPrefix), "/")
-	if prefix != "" {
-		prefix += "/"
+	prefix, err := s3ClientPrefix(clientPrefix)
+	if err != nil {
+		return err
 	}
-	_, err := s.client.ListObjectsV2(ctx, &s3.ListObjectsV2Input{
+	_, err = s.client.ListObjectsV2(ctx, &s3.ListObjectsV2Input{
 		Bucket:  aws.String(s.bucket),
 		Prefix:  aws.String(prefix),
 		MaxKeys: aws.Int32(1),
@@ -162,17 +203,21 @@ func (s *S3Store) TestConnection(ctx context.Context, clientPrefix string) error
 	return nil
 }
 
-// PutStandardBytes uploads an in-memory object (catalog or HMAC record) to S3 STANDARD.
+// PutStandardBytes uploads an in-memory object (catalog or HMAC record) to S3 STANDARD under "kerr/".
 func (s *S3Store) PutStandardBytes(ctx context.Context, key string, data []byte) error {
-	_, err := s.client.PutObject(ctx, &s3.PutObjectInput{
+	s3Key, err := s3ObjectKey(key)
+	if err != nil {
+		return err
+	}
+	_, err = s.client.PutObject(ctx, &s3.PutObjectInput{
 		Bucket:        aws.String(s.bucket),
-		Key:           aws.String(key),
+		Key:           aws.String(s3Key),
 		Body:          bytes.NewReader(data),
 		ContentLength: aws.Int64(int64(len(data))),
 		StorageClass:  types.StorageClassStandard,
 	})
 	if err != nil {
-		return fmt.Errorf("put S3 STANDARD object %s: %w", key, err)
+		return fmt.Errorf("put S3 STANDARD object %s: %w", s3Key, err)
 	}
 	return nil
 }
@@ -182,16 +227,20 @@ func (s *S3Store) PutMetadataBytes(ctx context.Context, key string, data []byte)
 	return s.PutStandardBytes(ctx, key, data)
 }
 
-// UploadDeepArchiveStream streams an arbitrary-length encrypted dump reader to S3 DEEP_ARCHIVE.
+// UploadDeepArchiveStream streams an arbitrary-length encrypted dump reader to S3 DEEP_ARCHIVE under "kerr/".
 func (s *S3Store) UploadDeepArchiveStream(ctx context.Context, key string, body io.Reader) error {
-	_, err := s.uploader.Upload(ctx, &s3.PutObjectInput{
+	s3Key, err := s3ObjectKey(key)
+	if err != nil {
+		return err
+	}
+	_, err = s.uploader.Upload(ctx, &s3.PutObjectInput{
 		Bucket:       aws.String(s.bucket),
-		Key:          aws.String(key),
+		Key:          aws.String(s3Key),
 		Body:         body,
 		StorageClass: types.StorageClassDeepArchive,
 	})
 	if err != nil {
-		return fmt.Errorf("multipart upload S3 DEEP_ARCHIVE %s: %w", key, err)
+		return fmt.Errorf("multipart upload S3 DEEP_ARCHIVE %s: %w", s3Key, err)
 	}
 	return nil
 }
@@ -201,14 +250,18 @@ func (s *S3Store) UploadArchiveStream(ctx context.Context, key string, body io.R
 	return s.UploadDeepArchiveStream(ctx, key, body)
 }
 
-// GetBytes downloads an S3 object into memory, bounded by maxBytes.
+// GetBytes downloads an S3 object under "kerr/" into memory, bounded by maxBytes.
 func (s *S3Store) GetBytes(ctx context.Context, key string, maxBytes int64) ([]byte, error) {
+	s3Key, err := s3ObjectKey(key)
+	if err != nil {
+		return nil, err
+	}
 	out, err := s.client.GetObject(ctx, &s3.GetObjectInput{
 		Bucket: aws.String(s.bucket),
-		Key:    aws.String(key),
+		Key:    aws.String(s3Key),
 	})
 	if err != nil {
-		return nil, fmt.Errorf("get S3 object %s: %w", key, err)
+		return nil, fmt.Errorf("get S3 object %s: %w", s3Key, err)
 	}
 	defer out.Body.Close()
 
@@ -218,34 +271,44 @@ func (s *S3Store) GetBytes(ctx context.Context, key string, maxBytes int64) ([]b
 	}
 	buf, err := io.ReadAll(r)
 	if err != nil {
-		return nil, fmt.Errorf("read S3 object %s: %w", key, err)
+		return nil, fmt.Errorf("read S3 object %s: %w", s3Key, err)
 	}
 	if maxBytes > 0 && int64(len(buf)) > maxBytes {
-		return nil, fmt.Errorf("S3 object %s exceeds maximum size (%d bytes)", key, maxBytes)
+		return nil, fmt.Errorf("S3 object %s exceeds maximum size (%d bytes)", s3Key, maxBytes)
 	}
 	return buf, nil
 }
 
-// OpenStream opens a streaming S3 reader and returns its content length.
+// OpenStream opens a streaming S3 reader under "kerr/" and returns its content length.
 func (s *S3Store) OpenStream(ctx context.Context, key string) (io.ReadCloser, int64, error) {
+	s3Key, err := s3ObjectKey(key)
+	if err != nil {
+		return nil, 0, err
+	}
 	out, err := s.client.GetObject(ctx, &s3.GetObjectInput{
 		Bucket: aws.String(s.bucket),
-		Key:    aws.String(key),
+		Key:    aws.String(s3Key),
 	})
 	if err != nil {
-		return nil, 0, fmt.Errorf("open S3 stream %s: %w", key, err)
+		return nil, 0, fmt.Errorf("open S3 stream %s: %w", s3Key, err)
 	}
 	return out.Body, aws.ToInt64(out.ContentLength), nil
 }
 
-// HeadStatus queries HeadObject and parses accurate StorageClass and Glacier restore state.
+// HeadStatus queries HeadObject under "kerr/" and parses accurate StorageClass and Glacier restore state.
 func (s *S3Store) HeadStatus(ctx context.Context, key string) (*ObjectStatus, error) {
+	_, cleanKey, err := cleanStoreRelKey(key)
+	if err != nil {
+		return nil, err
+	}
+	s3Key := TargetStorageNamespace + "/" + cleanKey
+
 	out, err := s.client.HeadObject(ctx, &s3.HeadObjectInput{
 		Bucket: aws.String(s.bucket),
-		Key:    aws.String(key),
+		Key:    aws.String(s3Key),
 	})
 	if err != nil {
-		return nil, fmt.Errorf("head S3 object %s: %w", key, err)
+		return nil, fmt.Errorf("head S3 object %s: %w", s3Key, err)
 	}
 
 	sc := string(out.StorageClass)
@@ -261,7 +324,7 @@ func (s *S3Store) HeadStatus(ctx context.Context, key string) (*ObjectStatus, er
 	}
 
 	return &ObjectStatus{
-		Key:           key,
+		Key:           cleanKey,
 		Size:          aws.ToInt64(out.ContentLength),
 		StorageClass:  sc,
 		LastModified:  modTime,
@@ -271,8 +334,12 @@ func (s *S3Store) HeadStatus(ctx context.Context, key string) (*ObjectStatus, er
 	}, nil
 }
 
-// RequestThaw initiates or checks an S3 Glacier / Deep Archive RestoreObject request.
+// RequestThaw initiates or checks an S3 Glacier / Deep Archive RestoreObject request under "kerr/".
 func (s *S3Store) RequestThaw(ctx context.Context, key string, tier string, days int32) (string, error) {
+	s3Key, err := s3ObjectKey(key)
+	if err != nil {
+		return GlacierUnknown, err
+	}
 	st, err := s.HeadStatus(ctx, key)
 	if err != nil {
 		return GlacierUnknown, err
@@ -291,7 +358,7 @@ func (s *S3Store) RequestThaw(ctx context.Context, key string, tier string, days
 
 	_, err = s.client.RestoreObject(ctx, &s3.RestoreObjectInput{
 		Bucket: aws.String(s.bucket),
-		Key:    aws.String(key),
+		Key:    aws.String(s3Key),
 		RestoreRequest: &types.RestoreRequest{
 			Days: aws.Int32(days),
 			GlacierJobParameters: &types.GlacierJobParameters{
@@ -304,19 +371,23 @@ func (s *S3Store) RequestThaw(ctx context.Context, key string, tier string, days
 		if errors.As(err, &apiErr) && apiErr.ErrorCode() == "RestoreAlreadyInProgress" {
 			return GlacierThawing, nil
 		}
-		return GlacierUnknown, fmt.Errorf("restore-object %s (tier %s): %w", key, normTier, err)
+		return GlacierUnknown, fmt.Errorf("restore-object %s (tier %s): %w", s3Key, normTier, err)
 	}
 	return GlacierThawing, nil
 }
 
-// DeleteObject removes a single object from S3.
+// DeleteObject removes a single object under "kerr/" from S3.
 func (s *S3Store) DeleteObject(ctx context.Context, key string) error {
-	_, err := s.client.DeleteObject(ctx, &s3.DeleteObjectInput{
+	s3Key, err := s3ObjectKey(key)
+	if err != nil {
+		return err
+	}
+	_, err = s.client.DeleteObject(ctx, &s3.DeleteObjectInput{
 		Bucket: aws.String(s.bucket),
-		Key:    aws.String(key),
+		Key:    aws.String(s3Key),
 	})
 	if err != nil {
-		return fmt.Errorf("delete S3 object %s: %w", key, err)
+		return fmt.Errorf("delete S3 object %s: %w", s3Key, err)
 	}
 	return nil
 }
@@ -333,21 +404,24 @@ func (s *S3Store) DeleteSnapshot(ctx context.Context, meta ArchiveMeta) error {
 	return firstErr
 }
 
-// ListClients enumerates top-level "<client>/" prefixes in the configured S3 bucket.
+// ListClients enumerates "kerr/<client>/" prefixes in the configured S3 bucket.
 func (s *S3Store) ListClients(ctx context.Context) ([]string, error) {
+	nsPrefix := s3NamespacePrefix()
 	paginator := s3.NewListObjectsV2Paginator(s.client, &s3.ListObjectsV2Input{
 		Bucket:    aws.String(s.bucket),
+		Prefix:    aws.String(nsPrefix),
 		Delimiter: aws.String("/"),
 	})
 	seen := make(map[string]struct{})
 	for paginator.HasMorePages() {
 		page, err := paginator.NextPage(ctx)
 		if err != nil {
-			return nil, fmt.Errorf("list S3 client prefixes: %w", err)
+			return nil, fmt.Errorf("list S3 client prefixes under s3://%s/%s: %w", s.bucket, nsPrefix, err)
 		}
 		for _, cp := range page.CommonPrefixes {
-			p := strings.Trim(aws.ToString(cp.Prefix), "/")
-			if p != "" && !strings.HasPrefix(p, "_") {
+			rel := strings.TrimPrefix(aws.ToString(cp.Prefix), nsPrefix)
+			p := strings.Trim(rel, "/")
+			if p != "" && !strings.HasPrefix(p, "_") && !strings.Contains(p, "/") {
 				seen[p] = struct{}{}
 			}
 		}
@@ -360,11 +434,12 @@ func (s *S3Store) ListClients(ctx context.Context) ([]string, error) {
 	return clients, nil
 }
 
-// ListObjects lists all objects under "<client>/" filtered by storageClassFilter ("ALL", "STANDARD", "DEEP_ARCHIVE").
+// ListObjects lists all objects under "kerr/<client>/" filtered by storageClassFilter ("ALL", "STANDARD", "DEEP_ARCHIVE"),
+// returning logical "<client>/<file>" keys.
 func (s *S3Store) ListObjects(ctx context.Context, client string, storageClassFilter string) ([]ObjectStatus, error) {
-	prefix := strings.Trim(strings.TrimSpace(client), "/")
-	if prefix != "" {
-		prefix += "/"
+	prefix, err := s3ClientPrefix(client)
+	if err != nil {
+		return nil, err
 	}
 	filter := strings.ToUpper(strings.TrimSpace(storageClassFilter))
 	if filter == "" {
@@ -383,6 +458,10 @@ func (s *S3Store) ListObjects(ctx context.Context, client string, storageClassFi
 			return nil, fmt.Errorf("list S3 objects under %s: %w", prefix, err)
 		}
 		for _, obj := range page.Contents {
+			relKey, ok := stripS3NamespacePrefix(aws.ToString(obj.Key))
+			if !ok {
+				continue
+			}
 			sc := string(obj.StorageClass)
 			if sc == "" {
 				sc = "STANDARD"
@@ -399,7 +478,7 @@ func (s *S3Store) ListObjects(ctx context.Context, client string, storageClassFi
 				modTime = obj.LastModified.Local()
 			}
 			results = append(results, ObjectStatus{
-				Key:          aws.ToString(obj.Key),
+				Key:          relKey,
 				Size:         aws.ToInt64(obj.Size),
 				StorageClass: sc,
 				LastModified: modTime,
@@ -414,7 +493,7 @@ func (s *S3Store) ListObjects(ctx context.Context, client string, storageClassFi
 	return results, nil
 }
 
-// ListSnapshots aggregates raw S3 objects under "<client>/" into structured SnapshotRecords sorted newest-first.
+// ListSnapshots aggregates raw S3 objects under "kerr/<client>/" into structured SnapshotRecords sorted newest-first.
 func (s *S3Store) ListSnapshots(ctx context.Context, client string, knownMounts []MountInfo, probeRestore bool) ([]SnapshotRecord, error) {
 	objs, err := s.ListObjects(ctx, client, "ALL")
 	if err != nil {
@@ -458,20 +537,23 @@ func (s *S3Store) RefreshSnapshotStates(ctx context.Context, records []SnapshotR
 	wg.Wait()
 }
 
-// BucketIncompleteSummary inspects incomplete multipart uploads across the entire S3 bucket
-// (catching stranded uploads under both active and retired host prefixes).
+// BucketIncompleteSummary inspects incomplete multipart uploads across "s3://<bucket>/kerr/"
+// (catching stranded uploads under both active and retired host prefixes inside the Kerr namespace).
 func (s *S3Store) BucketIncompleteSummary(ctx context.Context, staleAge time.Duration) (total int, stale int, oldest time.Time, err error) {
 	now := time.Now()
+	nsPrefix := s3NamespacePrefix()
 	paginator := s3.NewListMultipartUploadsPaginator(s.client, &s3.ListMultipartUploadsInput{
 		Bucket: aws.String(s.bucket),
+		Prefix: aws.String(nsPrefix),
 	})
 	for paginator.HasMorePages() {
 		page, pErr := paginator.NextPage(ctx)
 		if pErr != nil {
-			return 0, 0, time.Time{}, fmt.Errorf("list S3 multipart uploads on s3://%s/: %w", s.bucket, pErr)
+			return 0, 0, time.Time{}, fmt.Errorf("list S3 multipart uploads on s3://%s/%s: %w", s.bucket, nsPrefix, pErr)
 		}
 		for _, up := range page.Uploads {
-			if aws.ToString(up.Key) == "" || aws.ToString(up.UploadId) == "" {
+			rawKey := aws.ToString(up.Key)
+			if _, ok := stripS3NamespacePrefix(rawKey); !ok || aws.ToString(up.UploadId) == "" {
 				continue
 			}
 			total++
@@ -489,10 +571,10 @@ func (s *S3Store) BucketIncompleteSummary(ctx context.Context, staleAge time.Dur
 	return total, stale, oldest, nil
 }
 
-func (s *S3Store) sumMultipartParts(ctx context.Context, key, uploadID string) (int, int64, error) {
+func (s *S3Store) sumMultipartParts(ctx context.Context, s3Key, uploadID string) (int, int64, error) {
 	paginator := s3.NewListPartsPaginator(s.client, &s3.ListPartsInput{
 		Bucket:   aws.String(s.bucket),
-		Key:      aws.String(key),
+		Key:      aws.String(s3Key),
 		UploadId: aws.String(uploadID),
 	})
 	var partsCount int
@@ -514,15 +596,16 @@ func (s *S3Store) sumMultipartParts(ctx context.Context, key, uploadID string) (
 	return partsCount, bytesSum, nil
 }
 
-// ListIncompleteUploads lists in-progress/orphaned S3 multipart uploads under "<client>/"
-// (or across the entire bucket if client is empty), summing uploaded part counts and bytes.
+// ListIncompleteUploads lists in-progress/orphaned S3 multipart uploads under "kerr/<client>/"
+// (or across "kerr/" if client is empty), summing uploaded part counts and bytes.
 func (s *S3Store) ListIncompleteUploads(ctx context.Context, client string) ([]IncompleteUpload, error) {
-	prefix := strings.Trim(strings.TrimSpace(client), "/")
+	prefix, err := s3ClientPrefix(client)
+	if err != nil {
+		return nil, err
+	}
 	in := &s3.ListMultipartUploadsInput{
 		Bucket: aws.String(s.bucket),
-	}
-	if prefix != "" {
-		in.Prefix = aws.String(prefix + "/")
+		Prefix: aws.String(prefix),
 	}
 
 	paginator := s3.NewListMultipartUploadsPaginator(s.client, in)
@@ -530,12 +613,13 @@ func (s *S3Store) ListIncompleteUploads(ctx context.Context, client string) ([]I
 	for paginator.HasMorePages() {
 		page, err := paginator.NextPage(ctx)
 		if err != nil {
-			return nil, fmt.Errorf("list S3 multipart uploads on s3://%s/%s: %w", s.bucket, aws.ToString(in.Prefix), err)
+			return nil, fmt.Errorf("list S3 multipart uploads on s3://%s/%s: %w", s.bucket, prefix, err)
 		}
 		for _, up := range page.Uploads {
-			key := aws.ToString(up.Key)
+			rawKey := aws.ToString(up.Key)
 			uid := aws.ToString(up.UploadId)
-			if key == "" || uid == "" {
+			relKey, ok := stripS3NamespacePrefix(rawKey)
+			if !ok || uid == "" {
 				continue
 			}
 			sc := string(up.StorageClass)
@@ -546,12 +630,12 @@ func (s *S3Store) ListIncompleteUploads(ctx context.Context, client string) ([]I
 			if up.Initiated != nil {
 				initTS = up.Initiated.Local()
 			}
-			parts, sz, pErr := s.sumMultipartParts(ctx, key, uid)
+			parts, sz, pErr := s.sumMultipartParts(ctx, rawKey, uid)
 			if pErr != nil && ctx.Err() != nil {
 				return nil, ctx.Err()
 			}
 			results = append(results, IncompleteUpload{
-				Key:          key,
+				Key:          relKey,
 				UploadID:     uid,
 				StorageClass: sc,
 				Initiated:    initTS,
@@ -574,41 +658,45 @@ func (s *S3Store) ListIncompleteUploads(ctx context.Context, client string) ([]I
 }
 
 func (s *S3Store) abortSingleMultipart(ctx context.Context, key, uploadID string) error {
+	s3Key, err := s3ObjectKey(key)
+	if err != nil {
+		return err
+	}
 	isNoSuchUpload := func(err error) bool {
 		var apiErr smithy.APIError
 		return errors.As(err, &apiErr) && apiErr.ErrorCode() == "NoSuchUpload"
 	}
 
-	_, err := s.client.AbortMultipartUpload(ctx, &s3.AbortMultipartUploadInput{
+	_, err = s.client.AbortMultipartUpload(ctx, &s3.AbortMultipartUploadInput{
 		Bucket:   aws.String(s.bucket),
-		Key:      aws.String(key),
+		Key:      aws.String(s3Key),
 		UploadId: aws.String(uploadID),
 	})
 	if err != nil && !isNoSuchUpload(err) {
-		return fmt.Errorf("abort S3 multipart upload %s (%s): %w", key, uploadID, err)
+		return fmt.Errorf("abort S3 multipart upload %s (%s): %w", s3Key, uploadID, err)
 	}
 
 	// Verify zero straggler parts remain per AWS S3 AbortMultipartUpload consistency guidance.
 	lpOut, lpErr := s.client.ListParts(ctx, &s3.ListPartsInput{
 		Bucket:   aws.String(s.bucket),
-		Key:      aws.String(key),
+		Key:      aws.String(s3Key),
 		UploadId: aws.String(uploadID),
 		MaxParts: aws.Int32(1),
 	})
 	if lpErr == nil && len(lpOut.Parts) > 0 {
 		_, err2 := s.client.AbortMultipartUpload(ctx, &s3.AbortMultipartUploadInput{
 			Bucket:   aws.String(s.bucket),
-			Key:      aws.String(key),
+			Key:      aws.String(s3Key),
 			UploadId: aws.String(uploadID),
 		})
 		if err2 != nil && !isNoSuchUpload(err2) {
-			return fmt.Errorf("re-abort S3 multipart upload %s (%s): %w", key, uploadID, err2)
+			return fmt.Errorf("re-abort S3 multipart upload %s (%s): %w", s3Key, uploadID, err2)
 		}
 	}
 	return nil
 }
 
-// PruneIncompleteUploads aborts S3 multipart uploads under "<client>/" whose Initiated timestamp is at least minAge old.
+// PruneIncompleteUploads aborts S3 multipart uploads under "kerr/<client>/" whose Initiated timestamp is at least minAge old.
 func (s *S3Store) PruneIncompleteUploads(ctx context.Context, client string, minAge time.Duration) ([]IncompleteUpload, error) {
 	uploads, err := s.ListIncompleteUploads(ctx, client)
 	if err != nil {

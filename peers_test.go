@@ -539,3 +539,195 @@ func TestPeerStdioRPCFramingSyncAndEscrowOnlyGate(t *testing.T) {
 	_ = serverW.Close()
 	<-srvDone
 }
+
+func TestTargetStorageNamespaceIsolationAndHMACCompatibility(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. Verify canonical "kerr/" DisplayURI across all 4 target drivers and TargetConfig.
+	s3TC := TargetConfig{Type: TargetTypeS3, Bucket: "34fdf17ab5ac7f17-kerr-archive", Region: "ap-southeast-2"}
+	if got, want := s3TC.DisplayURI(""), "s3://34fdf17ab5ac7f17-kerr-archive/kerr/"; got != want {
+		t.Fatalf("S3 DisplayURI(\"\") = %q, want %q", got, want)
+	}
+	if got, want := s3TC.DisplayURI("nettle"), "s3://34fdf17ab5ac7f17-kerr-archive/kerr/nettle/"; got != want {
+		t.Fatalf("S3 DisplayURI(nettle) = %q, want %q", got, want)
+	}
+	s3Dummy := &S3Store{bucket: s3TC.Bucket}
+	if got := s3Dummy.DisplayURI("ibex"); got != "s3://34fdf17ab5ac7f17-kerr-archive/kerr/ibex/" {
+		t.Fatalf("S3Store.DisplayURI(ibex) = %q", got)
+	}
+
+	sshTC := TargetConfig{Type: TargetTypeSSH, Host: "103.138.37.135", Port: 222, User: "_kerr_store", Path: "/backup"}
+	if got, want := sshTC.DisplayURI("tintin"), "ssh://_kerr_store@103.138.37.135:222/backup/kerr/tintin/"; got != want {
+		t.Fatalf("SSH DisplayURI(tintin) = %q, want %q", got, want)
+	}
+	if got, want := sshTC.DisplayURI(""), "ssh://_kerr_store@103.138.37.135:222/backup/kerr/"; got != want {
+		t.Fatalf("SSH DisplayURI(\"\") = %q, want %q", got, want)
+	}
+
+	ftpTC := TargetConfig{Type: TargetTypeFTPS, Host: "nas.air", User: "bk", Path: "/"}
+	if got, want := ftpTC.DisplayURI("ibex"), "ftps://bk@nas.air/kerr/ibex/"; got != want {
+		t.Fatalf("FTPS DisplayURI(/) = %q, want %q", got, want)
+	}
+	ftpSt, err := NewFTPStore(1, ftpTC)
+	if err != nil {
+		t.Fatalf("NewFTPStore: %v", err)
+	}
+	if got, want := ftpSt.DisplayURI("ibex"), "ftps://bk@nas.air/kerr/ibex/"; got != want {
+		t.Fatalf("FTPStore.DisplayURI(ibex) = %q, want %q", got, want)
+	}
+
+	// 2. Verify S3 physical key translation and legacy top-level prefix rejection.
+	if got, err := s3ObjectKey("nettle/2026-12-07_02:00:21_nettle__2.zst.dat"); err != nil || got != "kerr/nettle/2026-12-07_02:00:21_nettle__2.zst.dat" {
+		t.Fatalf("s3ObjectKey(nettle) = (%q, %v)", got, err)
+	}
+	if got, err := s3ObjectKey("kerr/2026-12-07_02:00:21_kerr__0.zst.dat"); err != nil || got != "kerr/kerr/2026-12-07_02:00:21_kerr__0.zst.dat" {
+		t.Fatalf("s3ObjectKey(client=kerr) = (%q, %v)", got, err)
+	}
+	if pfx, err := s3ClientPrefix(""); err != nil || pfx != "kerr/" {
+		t.Fatalf("s3ClientPrefix(\"\") = (%q, %v)", pfx, err)
+	}
+	if pfx, err := s3ClientPrefix("tintin"); err != nil || pfx != "kerr/tintin/" {
+		t.Fatalf("s3ClientPrefix(tintin) = (%q, %v)", pfx, err)
+	}
+	if _, ok := stripS3NamespacePrefix("bex/legacy_tardis.tar.gpg"); ok {
+		t.Fatal("stripS3NamespacePrefix must reject unprefixed legacy bucket root objects")
+	}
+	if rel, ok := stripS3NamespacePrefix("kerr/ibex/2026-12-07_02:00:02_ibex__2.zst.dat"); !ok || rel != "ibex/2026-12-07_02:00:02_ibex__2.zst.dat" {
+		t.Fatalf("stripS3NamespacePrefix(kerr/ibex/...) = (%q, %v)", rel, ok)
+	}
+	if rel, ok := stripS3NamespacePrefix("kerr/kerr/2026-12-07_02:00:02_kerr__0.zst.dat"); !ok || rel != "kerr/2026-12-07_02:00:02_kerr__0.zst.dat" {
+		t.Fatalf("stripS3NamespacePrefix(kerr/kerr/...) = (%q, %v)", rel, ok)
+	}
+
+	// 3. Verify ParseArchiveBase & ResolveClientKey handle 3-segment kerr/<client>/<file> without breaking client="kerr".
+	ts := time.Date(2026, 12, 7, 2, 0, 21, 0, time.Local)
+	metaKerrHost := FormatArchiveBase(ts, "kerr", "/", 0)
+	if got := ResolveClientKey("kerr", metaKerrHost.DataKey); got != metaKerrHost.DataKey {
+		t.Fatalf("ResolveClientKey(client=kerr, 2-seg) = %q, want %q", got, metaKerrHost.DataKey)
+	}
+	if got := ResolveClientKey("nettle", "kerr/nettle/foo.zst.dat"); got != "nettle/foo.zst.dat" {
+		t.Fatalf("ResolveClientKey(3-seg) = %q, want nettle/foo.zst.dat", got)
+	}
+	if parsed, ok := ParseArchiveBase("", "kerr/nettle/2026-12-07_02:00:21_nettle__2.zst.dat", nil); !ok || parsed.Client != "nettle" || parsed.DataKey != "nettle/2026-12-07_02:00:21_nettle__2.zst.dat" {
+		t.Fatalf("ParseArchiveBase(3-seg) = (%+v, %v)", parsed, ok)
+	}
+	if parsed, ok := ParseArchiveBase("kerr", metaKerrHost.DataKey, nil); !ok || parsed.Client != "kerr" || parsed.DataKey != metaKerrHost.DataKey {
+		t.Fatalf("ParseArchiveBase(client=kerr) = (%+v, %v)", parsed, ok)
+	}
+
+	// 4. Verify LocalStore writes exclusively under <path>/kerr/<client>/, ignores root legacy dirs,
+	// and preserves logical KERR-V2 HMAC domain binding across relocated local archives.
+	backupRoot := filepath.Join(t.TempDir(), "backup")
+	for _, legacyDir := range []string{"bex", "elle", "lost+found", "oxo", "purslane", "woo", filepath.Join("nettle", "2026-02-05")} {
+		full := filepath.Join(backupRoot, legacyDir)
+		if err := os.MkdirAll(full, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(full, ".tmp.kerr.legacy_should_not_be_reaped"), []byte("legacy"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	localTC := TargetConfig{Type: TargetTypeLocal, Path: backupRoot}
+	st, err := NewLocalStore(1, localTC)
+	if err != nil {
+		t.Fatalf("NewLocalStore: %v", err)
+	}
+	wantLocalURI := "local:" + filepath.Join(backupRoot, "kerr", "nettle") + "/"
+	if got := st.DisplayURI("nettle"); got != wantLocalURI {
+		t.Fatalf("LocalStore.DisplayURI(nettle) = %q, want %q", got, wantLocalURI)
+	}
+
+	if clients, err := st.ListClients(ctx); err != nil || len(clients) != 0 {
+		t.Fatalf("expected 0 Kerr clients before kerr/ exists (despite legacy root dirs), got (%v, %v)", clients, err)
+	}
+	if err := st.TestConnection(ctx, "nettle"); err != nil {
+		t.Fatalf("LocalStore.TestConnection(nettle): %v", err)
+	}
+
+	km, err := LoadOrCreateKey(filepath.Join(t.TempDir(), "nettle.key"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer km.Wipe()
+
+	meta := FormatArchiveBase(ts, "nettle", "/", 0)
+	plainArchive := []byte("namespaced-archive-payload")
+	cipherData, dataHMAC, err := EncryptAndSignBytes(ctx, BuiltinSSLRuntime(), km, meta.DataKey, plainArchive)
+	if err != nil {
+		t.Fatal(err)
+	}
+	catEntries := []CatalogEntry{{Inode: 1, Type: "-", Mode: 0600, Size: 12, Path: "etc/kerr.d/config.json"}}
+	catZstd, err := encodeCatalogZstd(catEntries)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cipherCat, catHMAC, err := EncryptAndSignBytes(ctx, BuiltinSSLRuntime(), km, meta.ListKey, catZstd)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate moving pre-existing v0.2.18 files straight into <backupRoot>/kerr/nettle/ without re-encrypting.
+	nsClientDir := filepath.Join(backupRoot, "kerr", "nettle")
+	if err := os.MkdirAll(nsClientDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range []struct {
+		relKey string
+		data   []byte
+	}{
+		{meta.DataKey, cipherData},
+		{meta.DataHMAC, dataHMAC},
+		{meta.ListKey, cipherCat},
+		{meta.ListHMAC, catHMAC},
+	} {
+		dst := filepath.Join(backupRoot, "kerr", filepath.FromSlash(f.relKey))
+		if err := os.WriteFile(dst, f.data, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Also store an object for a client literally named "kerr" -> <backupRoot>/kerr/kerr/...
+	if err := st.PutMetadataBytes(ctx, metaKerrHost.DataHMAC, []byte("hmac")); err != nil {
+		t.Fatalf("PutMetadataBytes(client=kerr): %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(backupRoot, "kerr", "kerr", filepath.Base(metaKerrHost.DataHMAC))); err != nil {
+		t.Fatalf("expected physical path kerr/kerr/... to exist: %v", err)
+	}
+
+	clients, err := st.ListClients(ctx)
+	if err != nil || len(clients) != 2 || clients[0] != "kerr" || clients[1] != "nettle" {
+		t.Fatalf("ListClients() = (%v, %v), want [kerr nettle]", clients, err)
+	}
+
+	snaps, err := st.ListSnapshots(ctx, "nettle", nil, false)
+	if err != nil || len(snaps) != 1 || !snaps[0].IsComplete() || !snaps[0].HasAuthenticatedCatalog() {
+		t.Fatalf("ListSnapshots(nettle) = (%+v, %v)", snaps, err)
+	}
+
+	gotCipher, err := st.GetBytes(ctx, meta.DataKey, MaxCatalogBytes)
+	if err != nil {
+		t.Fatalf("GetBytes(DataKey): %v", err)
+	}
+	gotHMAC, err := st.GetBytes(ctx, meta.DataHMAC, 4096)
+	if err != nil {
+		t.Fatalf("GetBytes(DataHMAC): %v", err)
+	}
+	gotPlain, err := VerifyAndDecryptBytes(ctx, BuiltinSSLRuntime(), km, meta.DataKey, gotCipher, gotHMAC)
+	if err != nil || !bytes.Equal(gotPlain, plainArchive) {
+		t.Fatalf("VerifyAndDecryptBytes after kerr/ move = (%q, %v)", gotPlain, err)
+	}
+
+	// Verify orphan pruning touches only <backupRoot>/kerr/<client>/ and never legacy root directories.
+	kerrOrphan := filepath.Join(nsClientDir, ".tmp.kerr.orphan_test")
+	if err := os.WriteFile(kerrOrphan, []byte("orphan"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	reaped, err := st.PruneIncompleteUploads(ctx, "", 0)
+	if err != nil || len(reaped) != 1 || reaped[0].Key != "nettle/.tmp.kerr.orphan_test" {
+		t.Fatalf("PruneIncompleteUploads = (%+v, %v)", reaped, err)
+	}
+	if _, err := os.Stat(filepath.Join(backupRoot, "bex", ".tmp.kerr.legacy_should_not_be_reaped")); err != nil {
+		t.Fatalf("legacy root directory file was unexpectedly touched: %v", err)
+	}
+}

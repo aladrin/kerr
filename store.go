@@ -129,9 +129,12 @@ func sortIncompleteUploads(items []IncompleteUpload) {
 	})
 }
 
-// ResolveClientKey ensures nameOrKey is scoped under "<client>/" without duplicating prefixes.
+// ResolveClientKey ensures nameOrKey is scoped as a logical "<client>/<file>" key without duplicating prefixes.
 func ResolveClientKey(client, nameOrKey string) string {
 	cleanKey := strings.TrimLeft(strings.TrimSpace(nameOrKey), "/")
+	if strings.HasPrefix(cleanKey, TargetStorageNamespace+"/") && strings.Count(cleanKey, "/") >= 2 {
+		cleanKey = strings.TrimPrefix(cleanKey, TargetStorageNamespace+"/")
+	}
 	cleanClient := strings.Trim(strings.TrimSpace(client), "/")
 	if cleanClient == "" || strings.HasPrefix(cleanKey, cleanClient+"/") {
 		return cleanKey
@@ -452,7 +455,8 @@ func PutMetadataFanOut(ctx context.Context, stores []TargetStore, key string, da
 // LOCAL / OS-MOUNTED NFS, CIFS & GEFS TARGET STORE
 // ============================================================================
 
-// LocalStore stores snapshots in a local directory or kernel-mounted NFS/CIFS/GEFS share.
+// LocalStore stores snapshots under "<basePath>/kerr/<client>/" in a local directory
+// or kernel-mounted NFS/CIFS/GEFS share while validating require_mount on "<basePath>".
 type LocalStore struct {
 	slot         int
 	basePath     string
@@ -477,12 +481,17 @@ func (l *LocalStore) Slot() int      { return l.slot }
 func (l *LocalStore) Driver() string { return TargetTypeLocal }
 func (l *LocalStore) Priority() int  { return 1 }
 
+func (l *LocalStore) namespacePath() string {
+	return filepath.Join(l.basePath, TargetStorageNamespace)
+}
+
 func (l *LocalStore) DisplayURI(client string) string {
 	c := strings.Trim(strings.TrimSpace(client), "/")
+	nsPath := l.namespacePath()
 	if c == "" {
-		return "local:" + l.basePath + "/"
+		return "local:" + nsPath + "/"
 	}
-	return "local:" + filepath.Join(l.basePath, c) + "/"
+	return "local:" + filepath.Join(nsPath, c) + "/"
 }
 
 func resolveExistingAncestor(p string) string {
@@ -534,7 +543,7 @@ func (l *LocalStore) resolveObjectPath(key string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	elems := append([]string{l.basePath}, parts...)
+	elems := append([]string{l.namespacePath()}, parts...)
 	return filepath.Join(elems...), nil
 }
 
@@ -554,9 +563,12 @@ func (l *LocalStore) TestConnection(_ context.Context, clientPrefix string) erro
 		return err
 	}
 	c := strings.Trim(strings.TrimSpace(clientPrefix), "/")
-	dir := l.basePath
+	dir := l.namespacePath()
 	if c != "" {
-		dir = filepath.Join(l.basePath, c)
+		if strings.ContainsAny(c, "/\\\x00") || c == "." || c == ".." {
+			return fmt.Errorf("invalid client prefix %q", clientPrefix)
+		}
+		dir = filepath.Join(dir, c)
 	}
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return fmt.Errorf("mkdir local target %s: %w", dir, err)
@@ -747,12 +759,13 @@ func (l *LocalStore) ListClients(_ context.Context) ([]string, error) {
 	if err := l.checkReady(); err != nil {
 		return nil, err
 	}
-	entries, err := os.ReadDir(l.basePath)
+	nsDir := l.namespacePath()
+	entries, err := os.ReadDir(nsDir)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, nil
 		}
-		return nil, fmt.Errorf("readdir %s: %w", l.basePath, err)
+		return nil, fmt.Errorf("readdir %s: %w", nsDir, err)
 	}
 	var clients []string
 	for _, de := range entries {
@@ -774,7 +787,7 @@ func (l *LocalStore) ListObjects(_ context.Context, client string, storageClassF
 	if cleanClient == "" || strings.ContainsAny(cleanClient, "/\\\x00") || cleanClient == "." || cleanClient == ".." {
 		return nil, fmt.Errorf("invalid client identifier %q", client)
 	}
-	dir := filepath.Join(l.basePath, cleanClient)
+	dir := filepath.Join(l.namespacePath(), cleanClient)
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -818,7 +831,7 @@ func (l *LocalStore) ListSnapshots(ctx context.Context, client string, knownMoun
 }
 
 func (l *LocalStore) scanClientIncomplete(cleanClient string) ([]IncompleteUpload, error) {
-	dir := filepath.Join(l.basePath, cleanClient)
+	dir := filepath.Join(l.namespacePath(), cleanClient)
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -916,7 +929,8 @@ func (l *LocalStore) PruneIncompleteUploads(ctx context.Context, client string, 
 // SSH TARGET STORE (POSIX OpenSSH BatchMode=yes / Plan 9 native /bin/ssh)
 // ============================================================================
 
-// SSHStore streams backups and restores over SSH with length-verified atomic remote renames.
+// SSHStore streams backups and restores over SSH under "<basePath>/kerr/<client>/"
+// with length-verified atomic remote renames.
 type SSHStore struct {
 	slot     int
 	sshBin   string
@@ -970,13 +984,18 @@ func NewSSHStore(slot int, t TargetConfig) (*SSHStore, error) {
 		return nil, errors.New("invalid SSH identity key path")
 	}
 
+	cleanBase := strings.TrimRight(basePath, "/")
+	if cleanBase == "" && strings.HasPrefix(basePath, "/") {
+		cleanBase = "/"
+	}
+
 	return &SSHStore{
 		slot:     slot,
 		sshBin:   sshBin,
 		host:     host,
 		port:     t.EffectivePort(),
 		user:     user,
-		basePath: strings.TrimRight(basePath, "/"),
+		basePath: cleanBase,
 		sshKey:   sshKey,
 	}, nil
 }
@@ -997,15 +1016,18 @@ func (s *SSHStore) DisplayURI(client string) string {
 	if s.port > 0 && s.port != 22 {
 		hostPart = fmt.Sprintf("%s:%d", hostPart, s.port)
 	}
-	bp := s.basePath
-	if bp == "" {
-		bp = "/"
-	}
+	rp := strings.Trim(s.basePath, "/")
 	c := strings.Trim(strings.TrimSpace(client), "/")
-	if c != "" {
-		return fmt.Sprintf("ssh://%s/%s/%s/", hostPart, strings.TrimLeft(bp, "/"), c)
+	switch {
+	case rp != "" && c != "":
+		return fmt.Sprintf("ssh://%s/%s/%s/%s/", hostPart, rp, TargetStorageNamespace, c)
+	case rp != "":
+		return fmt.Sprintf("ssh://%s/%s/%s/", hostPart, rp, TargetStorageNamespace)
+	case c != "":
+		return fmt.Sprintf("ssh://%s/%s/%s/", hostPart, TargetStorageNamespace, c)
+	default:
+		return fmt.Sprintf("ssh://%s/%s/", hostPart, TargetStorageNamespace)
 	}
-	return fmt.Sprintf("ssh://%s/%s/", hostPart, strings.TrimLeft(bp, "/"))
 }
 
 const sshRemotePathInit = `PATH="${PATH:+$PATH:}/usr/bin:/bin:/sbin:/usr/sbin:/usr/gnu/bin:/opt/ooce/bin:/opt/local/bin:/usr/pkg/bin:/usr/local/bin"; export PATH; `
@@ -1037,15 +1059,24 @@ func (s *SSHStore) remoteBaseDir() string {
 	return s.basePath
 }
 
+func (s *SSHStore) remoteNamespaceDir() string {
+	base := s.remoteBaseDir()
+	if base == "/" {
+		return "/" + TargetStorageNamespace
+	}
+	return strings.TrimRight(base, "/") + "/" + TargetStorageNamespace
+}
+
 func (s *SSHStore) remoteObjectPath(key string) (string, string, error) {
 	parts, cleanKey, err := cleanStoreRelKey(key)
 	if err != nil {
 		return "", "", err
 	}
-	full := s.remoteBaseDir() + "/" + strings.Join(parts, "/")
-	dir := s.remoteBaseDir()
+	nsDir := s.remoteNamespaceDir()
+	full := nsDir + "/" + strings.Join(parts, "/")
+	dir := nsDir
 	if len(parts) > 1 {
-		dir = s.remoteBaseDir() + "/" + strings.Join(parts[:len(parts)-1], "/")
+		dir = nsDir + "/" + strings.Join(parts[:len(parts)-1], "/")
 	}
 	return dir, full, cleanKeyError(cleanKey)
 }
@@ -1054,7 +1085,7 @@ func cleanKeyError(_ string) error { return nil }
 
 func (s *SSHStore) TestConnection(ctx context.Context, clientPrefix string) error {
 	c := strings.Trim(strings.TrimSpace(clientPrefix), "/")
-	dir := s.remoteBaseDir()
+	dir := s.remoteNamespaceDir()
 	if c != "" {
 		if strings.ContainsAny(c, "/\\\x00\r\n") || c == "." || c == ".." {
 			return fmt.Errorf("invalid client prefix %q", clientPrefix)
@@ -1334,7 +1365,7 @@ func (s *SSHStore) DeleteSnapshot(ctx context.Context, meta ArchiveMeta) error {
 }
 
 func (s *SSHStore) ListClients(ctx context.Context) ([]string, error) {
-	qb := shellSingleQuote(s.remoteBaseDir())
+	qb := shellSingleQuote(s.remoteNamespaceDir())
 	script := fmt.Sprintf(
 		"b=%s; [ -d \"$b\" ] || exit 0; for d in \"$b\"/*; do [ -d \"$d\" ] || continue; printf '%%s\\n' \"${d##*/}\"; done",
 		qb,
@@ -1360,7 +1391,7 @@ func (s *SSHStore) ListObjects(ctx context.Context, client string, storageClassF
 	if cleanClient == "" || strings.ContainsAny(cleanClient, "/\\\x00\r\n") || cleanClient == "." || cleanClient == ".." {
 		return nil, fmt.Errorf("invalid client identifier %q", client)
 	}
-	clientDir := s.remoteBaseDir() + "/" + cleanClient
+	clientDir := s.remoteNamespaceDir() + "/" + cleanClient
 	qd := shellSingleQuote(clientDir)
 
 	script := fmt.Sprintf(
@@ -1426,7 +1457,7 @@ func (s *SSHStore) ListSnapshots(ctx context.Context, client string, knownMounts
 }
 
 func (s *SSHStore) scanClientIncomplete(ctx context.Context, cleanClient string) ([]IncompleteUpload, error) {
-	clientDir := s.remoteBaseDir() + "/" + cleanClient
+	clientDir := s.remoteNamespaceDir() + "/" + cleanClient
 	qd := shellSingleQuote(clientDir)
 
 	script := fmt.Sprintf(

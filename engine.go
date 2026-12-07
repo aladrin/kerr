@@ -2618,8 +2618,8 @@ func (e *Engine) maybeSweepStaleOrphans(ctx context.Context) {
 		anyChecked = true
 		if s3st, ok := st.(*S3Store); ok {
 			if _, staleBucket, oldest, bErr := s3st.BucketIncompleteSummary(ctx, DefaultAutoPruneMinAge); bErr == nil && staleBucket > 0 {
-				Logf(cfg, "notice: s3://%s/ still contains %d stale incomplete multipart upload(s) outside %s/ (oldest=%s); inspect with 'kerr -c ALL -q MULTIPART'",
-					s3st.BucketName(), staleBucket, client, oldest.Format(time.RFC3339))
+				Logf(cfg, "notice: %s still contains %d stale incomplete multipart upload(s) outside %s/%s/ (oldest=%s); inspect with 'kerr -c ALL -q MULTIPART'",
+					s3st.DisplayURI(""), staleBucket, TargetStorageNamespace, client, oldest.Format(time.RFC3339))
 			}
 		}
 	}
