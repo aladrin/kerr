@@ -18,6 +18,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -994,19 +995,14 @@ func shutdownSignals() []os.Signal {
 
 type rawTTYSession struct {
 	File    *os.File
+	Out     *os.File
 	FD      int
 	Restore func()
 }
 
-func openRawTTYSession() (*rawTTYSession, error) {
-	tty, err := os.OpenFile("/dev/tty", os.O_RDWR, 0)
-	if err != nil {
-		return nil, fmt.Errorf("open /dev/tty: %w", err)
-	}
-	fd := int(tty.Fd())
+func enterRawFD(fd int) (func(), error) {
 	orig, err := getTermios(fd)
 	if err != nil {
-		_ = tty.Close()
 		return nil, fmt.Errorf("termios get: %w", err)
 	}
 	raw := *orig
@@ -1016,18 +1012,79 @@ func openRawTTYSession() (*rawTTYSession, error) {
 	raw.Cc[unix.VMIN] = 1
 	raw.Cc[unix.VTIME] = 0
 	if err := setTermios(fd, &raw); err != nil {
-		_ = tty.Close()
 		return nil, fmt.Errorf("termios set: %w", err)
 	}
-	return &rawTTYSession{
-		File: tty,
-		FD:   fd,
-		Restore: func() {
-			_ = setTermios(fd, orig)
-			_, _ = tty.WriteString(ansiAltExit)
+	return func() {
+		_ = setTermios(fd, orig)
+	}, nil
+}
+
+func openTTYSession(exitAltScreen bool) (*rawTTYSession, error) {
+	tty, err := os.OpenFile("/dev/tty", os.O_RDWR, 0)
+	if err == nil {
+		fd := int(tty.Fd())
+		restoreTerm, tErr := enterRawFD(fd)
+		if tErr != nil {
 			_ = tty.Close()
+			return nil, tErr
+		}
+		var restoreOnce sync.Once
+		return &rawTTYSession{
+			File: tty,
+			Out:  tty,
+			FD:   fd,
+			Restore: func() {
+				restoreOnce.Do(func() {
+					restoreTerm()
+					if exitAltScreen {
+						_, _ = tty.WriteString(ansiAltExit)
+					}
+					_ = tty.Close()
+				})
+			},
+		}, nil
+	}
+	if exitAltScreen {
+		return nil, fmt.Errorf("open /dev/tty: %w", err)
+	}
+
+	// Fallback for detached PTY sessions (e.g. non-CTTY PTY slave or container exec)
+	// where os.Stdin is a terminal but /dev/tty returns ENXIO.
+	if os.Stdin == nil {
+		return nil, fmt.Errorf("open /dev/tty: %w", err)
+	}
+	inFD := int(os.Stdin.Fd())
+	restoreTerm, tErr := enterRawFD(inFD)
+	if tErr != nil {
+		return nil, fmt.Errorf("open /dev/tty (%v) and stdin termios (%w)", err, tErr)
+	}
+	outFile := os.Stderr
+	if outFile == nil || !isTerminal(outFile) {
+		if os.Stdout != nil && isTerminal(os.Stdout) {
+			outFile = os.Stdout
+		} else if outFile == nil {
+			outFile = os.Stdin
+		}
+	}
+	var restoreOnce sync.Once
+	return &rawTTYSession{
+		File: os.Stdin,
+		Out:  outFile,
+		FD:   inFD,
+		Restore: func() {
+			restoreOnce.Do(func() {
+				restoreTerm()
+			})
 		},
 	}, nil
+}
+
+func openRawTTYSession() (*rawTTYSession, error) {
+	return openTTYSession(true)
+}
+
+func openPromptTTYSession() (*rawTTYSession, error) {
+	return openTTYSession(false)
 }
 
 func queryWinsize(fd int) (int, int) {

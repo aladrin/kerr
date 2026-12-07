@@ -334,8 +334,8 @@ func cliFormatRestoreProgress(j RestoreJob, tick, cols int) string {
 		if pct > 99.9 {
 			pct = 99.9
 		}
-		if j.SpeedBPS > 1024 {
-			tailStr = "ETA " + cliFormatETA(float64(j.TotalBytes-j.DoneBytes)/j.SpeedBPS)
+		if p := j.SpeedBPS; p > 1024 {
+			tailStr = "ETA " + cliFormatETA(float64(j.TotalBytes-j.DoneBytes)/p)
 		} else {
 			tailStr = "ETA --:--"
 		}
@@ -364,9 +364,14 @@ func cliClearStatusLine(f *os.File) {
 }
 
 func readCLIPassphrase(prompt string) (string, error) {
-	if runtime.GOOS != "plan9" {
-		if sess, err := openRawTTYSession(); err == nil {
-			_, _ = sess.File.WriteString(prompt)
+	if runtime.GOOS != "plan9" || isTerminal(os.Stdin) {
+		sess, err := openPromptTTYSession()
+		if err == nil {
+			out := sess.Out
+			if out == nil {
+				out = sess.File
+			}
+			_, _ = out.WriteString(prompt)
 			var buf []byte
 			var one [1]byte
 			for {
@@ -375,17 +380,25 @@ func readCLIPassphrase(prompt string) (string, error) {
 					ch := one[0]
 					switch ch {
 					case 0x03:
-						_, _ = sess.File.WriteString("\r\n")
+						_, _ = out.WriteString("\r\n")
 						sess.Restore()
-						return "", errors.New("interrupted")
-					case '\r', '\n':
-						_, _ = sess.File.WriteString("\r\n")
-						sess.Restore()
-						out := string(buf)
 						clear(buf)
-						return out, nil
+						return "", errors.New("interrupted")
+					case 0x04:
+						if len(buf) == 0 {
+							_, _ = out.WriteString("\r\n")
+							sess.Restore()
+							return "", io.EOF
+						}
+					case '\r', '\n':
+						_, _ = out.WriteString("\r\n")
+						sess.Restore()
+						res := string(buf)
+						clear(buf)
+						return res, nil
 					case 127, '\b':
 						if len(buf) > 0 {
+							buf[len(buf)-1] = 0
 							buf = buf[:len(buf)-1]
 						}
 					case 0x15:
@@ -398,11 +411,19 @@ func readCLIPassphrase(prompt string) (string, error) {
 					}
 				}
 				if rErr != nil {
-					_, _ = sess.File.WriteString("\r\n")
+					_, _ = out.WriteString("\r\n")
 					sess.Restore()
+					res := string(buf)
+					clear(buf)
+					if len(res) > 0 && errors.Is(rErr, io.EOF) {
+						return res, nil
+					}
 					return "", rErr
 				}
 			}
+		}
+		if isTerminal(os.Stdin) {
+			return "", fmt.Errorf("disable terminal echo for passphrase prompt: %w", err)
 		}
 	}
 	fmt.Fprint(os.Stderr, prompt)

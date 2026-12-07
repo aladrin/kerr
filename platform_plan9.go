@@ -17,6 +17,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -1381,11 +1382,12 @@ func shutdownSignals() []os.Signal {
 
 type rawTTYSession struct {
 	File    *os.File
+	Out     *os.File
 	FD      int
 	Restore func()
 }
 
-func openRawTTYSession() (*rawTTYSession, error) {
+func openTTYSession(exitAltScreen bool) (*rawTTYSession, error) {
 	cons, err := os.OpenFile("/dev/cons", os.O_RDWR, 0)
 	if err != nil {
 		return nil, fmt.Errorf("open /dev/cons: %w", err)
@@ -1400,16 +1402,30 @@ func openRawTTYSession() (*rawTTYSession, error) {
 		_ = cons.Close()
 		return nil, fmt.Errorf("enable /dev/consctl rawon: %w", err)
 	}
+	var restoreOnce sync.Once
 	return &rawTTYSession{
 		File: cons,
+		Out:  cons,
 		FD:   int(cons.Fd()),
 		Restore: func() {
-			_, _ = consctl.Write([]byte("rawoff"))
-			_ = consctl.Close()
-			_, _ = cons.WriteString(ansiAltExit + "\033[0m\033[2J\033[H")
-			_ = cons.Close()
+			restoreOnce.Do(func() {
+				_, _ = consctl.Write([]byte("rawoff"))
+				_ = consctl.Close()
+				if exitAltScreen {
+					_, _ = cons.WriteString(ansiAltExit + "\033[0m\033[2J\033[H")
+				}
+				_ = cons.Close()
+			})
 		},
 	}, nil
+}
+
+func openRawTTYSession() (*rawTTYSession, error) {
+	return openTTYSession(true)
+}
+
+func openPromptTTYSession() (*rawTTYSession, error) {
+	return openTTYSession(false)
 }
 
 func queryWinsize(_ int) (int, int) {
