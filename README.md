@@ -601,9 +601,12 @@ kerr --peer-passwd
 # Dump / simultaneously to all configured targets (max 2)
 kerr -m / -d 0
 
-# Restore local archive or salvage dead peer 'ibex' onto standby OpenBSD peer 'lorax'
+# Restore local archive, full L0..Ln incremental chain (-X), or selective subtrees (-p)
 kerr -m /srv/xfsdata -r 2026-11-14_02:30:00_myhost_srv_xfsdata_0.zst.dat -o /srv/xfsdata/restore_test
-kerr -H ibex -R lorax -r 2026-12-05_02:00:00_ibex__var_0.zst.dat -o /var/db/kerr/restores/ibex_var
+kerr -m / -r 2026-12-08_02:00:00_nettle__2.zst.dat -X -p home -p root/docker -p root/.ssh
+
+# Cross-peer restore dead peer 'ibex' onto standby OpenBSD peer 'lorax'
+kerr -H ibex -R lorax -r 2026-12-05_02:00:00_ibex__var_2.zst.dat -X -o /var/db/kerr/restores/ibex_var
 
 # Cancel an active local or remote (-R peer) restore worker & clean staging
 kerr --cancel-job job_20261205_031500_a1b2c3

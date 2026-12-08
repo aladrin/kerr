@@ -928,7 +928,9 @@ func BuildRestoreCmd(ctx context.Context, magicHeader []byte, stageDir string, m
 		if err != nil {
 			return nil, fmt.Errorf("archive is an xfsdump stream: %w", err)
 		}
-		args := []string{"-F", "-J", "-v", "silent"}
+		// Omit -v silent so xfsrestore runs at default verbose level (logging session status and any
+		// ERROR: diagnostics into Engine's bounded stdout buffer without per-file trace output).
+		args := []string{"-F", "-J"}
 		if !fullSnapshot && len(markedPaths) > 0 {
 			for _, p := range markedPaths {
 				cleanRel := strings.Trim(strings.TrimPrefix(p, "./"), "/")

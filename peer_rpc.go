@@ -547,6 +547,28 @@ func executePrivMethodInProcess(ctx context.Context, eng *Engine, method string,
 		}
 		return job, nil
 
+	case "priv.enqueue_restore_deferred":
+		var spec PeerRestoreJobSpec
+		if err := json.Unmarshal(rawParams, &spec); err != nil {
+			return nil, err
+		}
+		if access == PeerAccessSandbox {
+			spec.SandboxConfined = true
+			spec.Mode = RestoreModeNewPath
+		}
+		job, qErr := eng.EnqueuePeerRestoreJob(spec)
+		if qErr != nil {
+			return nil, qErr
+		}
+		eng.ensureJobThawRequested(ctx, job.ID, nil)
+		for _, j := range eng.JobsSnapshot() {
+			if j.ID == job.ID {
+				cp := j
+				return &cp, nil
+			}
+		}
+		return job, nil
+
 	case "priv.list_jobs":
 		if err := eng.LoadJobs(); err != nil {
 			return nil, err
@@ -1611,8 +1633,7 @@ func (e *Engine) RequestOriginThaw(ctx context.Context, snap SnapshotRecord, tar
 	return st.RequestThaw(ctx, snap.Meta.DataKey, cfg.EffectiveTier(tier), DefaultRestoreDays)
 }
 
-// DispatchPoolRestore dispatches a 3-role (`Controller -> Origin -> Destination`) restore job locally or over SSH RPC.
-func (e *Engine) DispatchPoolRestore(ctx context.Context, destClient string, spec PeerRestoreJobSpec) (*RestoreJob, error) {
+func (e *Engine) dispatchPoolRestoreInternal(ctx context.Context, destClient string, spec PeerRestoreJobSpec, deferred bool) (*RestoreJob, error) {
 	cfg := e.ConfigSnapshot()
 	selfClient := cfg.EffectiveClient()
 	cleanDest := strings.TrimSpace(destClient)
@@ -1646,6 +1667,16 @@ func (e *Engine) DispatchPoolRestore(ctx context.Context, destClient string, spe
 		if err != nil {
 			return nil, err
 		}
+		if deferred {
+			e.ensureJobThawRequested(ctx, job.ID, nil)
+			for _, j := range e.JobsSnapshot() {
+				if j.ID == job.ID {
+					cp := j
+					return &cp, nil
+				}
+			}
+			return job, nil
+		}
 		if err := e.DispatchJobWorker(ctx, job.ID); err != nil {
 			return nil, err
 		}
@@ -1673,14 +1704,78 @@ func (e *Engine) DispatchPoolRestore(ctx context.Context, destClient string, spe
 		spec.ForeignTargets = targets
 	}
 
+	rpcMethod := "priv.enqueue_restore"
+	if deferred {
+		rpcMethod = "priv.enqueue_restore_deferred"
+	}
 	var remoteJob RestoreJob
-	err = e.callPeerRPC(ctx, destPeer, "priv.enqueue_restore", spec, &remoteJob)
+	err = e.callPeerRPC(ctx, destPeer, rpcMethod, spec, &remoteJob)
 	spec.ForeignKeyHex = ""
 	spec.ForeignTargets = nil
 	if err != nil {
 		return nil, err
 	}
 	return &remoteJob, nil
+}
+
+// DispatchPoolRestore dispatches a 3-role (`Controller -> Origin -> Destination`) restore job locally or over SSH RPC.
+func (e *Engine) DispatchPoolRestore(ctx context.Context, destClient string, spec PeerRestoreJobSpec) (*RestoreJob, error) {
+	return e.dispatchPoolRestoreInternal(ctx, destClient, spec, false)
+}
+
+// DispatchPoolRestoreDeferred enqueues a subsequent restore job in a thawing remote `-X` chain without
+// launching an out-of-order extraction worker, pre-submitting any S3 Glacier thaw request on destClient.
+func (e *Engine) DispatchPoolRestoreDeferred(ctx context.Context, destClient string, spec PeerRestoreJobSpec) (*RestoreJob, error) {
+	return e.dispatchPoolRestoreInternal(ctx, destClient, spec, true)
+}
+
+// WaitForPeerRestoreJob polls destClient until jobID reaches COMPLETED, THAWING, FAILED, or CANCELLED,
+// preventing lock races between consecutive levels of a remote `-R <dest_peer> -X` chain restore.
+func (e *Engine) WaitForPeerRestoreJob(ctx context.Context, destClient, jobID string) (*RestoreJob, error) {
+	cleanDest := strings.TrimSpace(destClient)
+	if cleanDest == "" {
+		cleanDest = e.ConfigSnapshot().EffectiveClient()
+	}
+	for poll := 0; ; poll++ {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		nudge := poll > 0 && poll%8 == 0
+		jobs, err := e.FetchPeerJobs(ctx, cleanDest, nudge)
+		if err != nil {
+			return nil, err
+		}
+		for i := range jobs {
+			if jobs[i].ID != jobID {
+				continue
+			}
+			cp := jobs[i]
+			switch cp.Status {
+			case JobCompleted, JobThawing:
+				return &cp, nil
+			case JobFailed:
+				msg := strings.TrimSpace(cp.Error)
+				if msg == "" {
+					msg = cp.Message
+				}
+				return &cp, fmt.Errorf("restore job %s failed on %s: %s", jobID, cleanDest, msg)
+			case JobCancelled:
+				return &cp, fmt.Errorf("restore job %s cancelled on %s", jobID, cleanDest)
+			}
+			break
+		}
+		delay := 300 * time.Millisecond
+		if poll >= 15 {
+			delay = time.Second
+		}
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, ctx.Err()
+		case <-timer.C:
+		}
+	}
 }
 
 // FetchPeerJobs retrieves the restore job queue from `self` or a remote Destination peer.

@@ -437,6 +437,75 @@ func (t *CatalogTree) Flatten(filter string) []*CatalogNode {
 	return out
 }
 
+// NormalizeRestorePaths validates, canonicalizes, deduplicates, and collapses redundant child paths
+// for CLI selective restores (-p / --path), failing fast on mount-root or parent-traversal inputs.
+func NormalizeRestorePaths(raw []string) ([]string, error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	cleaned := make([]string, 0, len(raw))
+	for _, item := range raw {
+		if strings.ContainsAny(item, "\x00\r\n") {
+			return nil, fmt.Errorf("invalid control character in selective restore path %q", item)
+		}
+		s := strings.TrimSpace(item)
+		for strings.HasPrefix(s, "./") {
+			s = strings.TrimPrefix(s, "./")
+		}
+		s = strings.Trim(s, "/")
+		if s == "" || s == "." {
+			return nil, fmt.Errorf("selective restore path %q cannot refer to mount root (omit -p for full restore)", item)
+		}
+		parts := strings.Split(s, "/")
+		cleanParts := make([]string, 0, len(parts))
+		for _, part := range parts {
+			if part == "" || part == "." {
+				continue
+			}
+			if part == ".." {
+				return nil, fmt.Errorf("disallowed parent traversal in selective restore path %q", item)
+			}
+			cleanParts = append(cleanParts, part)
+		}
+		if len(cleanParts) == 0 {
+			return nil, fmt.Errorf("selective restore path %q is empty", item)
+		}
+		cleaned = append(cleaned, strings.Join(cleanParts, "/"))
+	}
+
+	var out []string
+	for _, rel := range cleaned {
+		covered := false
+		for _, existing := range out {
+			if existing == rel || strings.HasPrefix(rel, existing+"/") {
+				covered = true
+				break
+			}
+		}
+		if covered {
+			continue
+		}
+
+		replaced := false
+		next := make([]string, 0, len(out)+1)
+		for _, existing := range out {
+			if strings.HasPrefix(existing, rel+"/") {
+				if !replaced {
+					next = append(next, rel)
+					replaced = true
+				}
+				continue
+			}
+			next = append(next, existing)
+		}
+		if !replaced {
+			next = append(next, rel)
+		}
+		out = next
+	}
+	return out, nil
+}
+
 // SnapshotChainForTarget computes the chronological dump level chain (L0 -> ... -> target) for a snapshot.
 func SnapshotChainForTarget(allMountSnapshots []SnapshotRecord, target SnapshotRecord) []SnapshotRecord {
 	var candidates []SnapshotRecord
@@ -508,8 +577,9 @@ type RestoreJob struct {
 	Archive         ArchiveMeta `json:"archive"`
 	MountPoint      string      `json:"mount_point"`
 	Tier            string      `json:"tier"`
-	Mode            string      `json:"mode"`        // OVERWRITE | NEW_PATH
-	TargetDest      string      `json:"target_dest"` // Destination file/dir/suffix when Mode == NEW_PATH
+	Mode            string      `json:"mode"`                        // OVERWRITE | NEW_PATH
+	TargetDest      string      `json:"target_dest"`                 // Destination file/dir/suffix when Mode == NEW_PATH
+	TargetDestExact bool        `json:"target_dest_exact,omitempty"` // Pre-resolved single-item chain destination
 	SandboxConfined bool        `json:"sandbox_confined,omitempty"`
 	HasForeignLease bool        `json:"has_foreign_lease,omitempty"`
 	WorkerPID       int         `json:"worker_pid,omitempty"`
@@ -535,6 +605,7 @@ type PeerRestoreJobSpec struct {
 	Tier            string
 	Mode            string
 	TargetDest      string
+	TargetDestExact bool
 	MarkedPaths     []string
 	FullSnapshot    bool
 	SandboxConfined bool
@@ -1077,6 +1148,63 @@ func (s *sharedAtomicWriter) Write(p []byte) (int, error) {
 	return n, err
 }
 
+type limitedBuffer struct {
+	buf bytes.Buffer
+	max int
+}
+
+func (l *limitedBuffer) Write(p []byte) (int, error) {
+	origLen := len(p)
+	if l.max > 0 && l.buf.Len() < l.max {
+		rem := l.max - l.buf.Len()
+		if len(p) > rem {
+			p = p[:rem]
+		}
+		_, _ = l.buf.Write(p)
+	}
+	return origLen, nil
+}
+
+func (l *limitedBuffer) String() string {
+	return l.buf.String()
+}
+
+func formatRestoreCmdDiag(stderrStr, stdoutStr string) string {
+	se := strings.TrimSpace(stderrStr)
+	so := strings.TrimSpace(stdoutStr)
+	if so == "" {
+		return se
+	}
+	var important []string
+	var tail []string
+	for _, rawLine := range strings.Split(so, "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" {
+			continue
+		}
+		tail = append(tail, line)
+		if len(tail) > 6 {
+			tail = tail[len(tail)-6:]
+		}
+		up := strings.ToUpper(line)
+		if strings.Contains(up, "ERROR") || strings.Contains(up, "INVALID") || strings.Contains(up, "FAIL") || strings.Contains(up, "FATAL") {
+			important = append(important, line)
+		}
+	}
+	picked := important
+	if len(picked) == 0 {
+		picked = tail
+	}
+	soSummary := strings.Join(picked, "; ")
+	if se == "" {
+		return soSummary
+	}
+	if soSummary == "" {
+		return se
+	}
+	return se + " | " + soSummary
+}
+
 // parseRestoreTVLine parses BSD `/sbin/restore -t -v` (`"dir     673920\t./account"`)
 // and Linux e2fsprogs `restore -t -v` (`"dir \t    673920\t./account"`) lines without clobbering
 // spaces or tabs embedded inside filenames.
@@ -1222,6 +1350,212 @@ func decodeCatalogZstd(compressed []byte) ([]CatalogEntry, error) {
 		}
 	}
 	return entries, nil
+}
+
+func cleanMarkRelSlice(raw []string) []string {
+	out := make([]string, 0, len(raw))
+	for _, item := range raw {
+		s := strings.TrimSpace(item)
+		for strings.HasPrefix(s, "./") {
+			s = strings.TrimPrefix(s, "./")
+		}
+		s = strings.Trim(s, "/")
+		if s != "" && s != "." {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+// matchMarkedPathsInZstdCatalog streams a zstd-compressed JSONL catalog in O(1) memory,
+// returning which cleanMarks match at least one catalog entry (`p == m` or `p` under `m/`).
+func matchMarkedPathsInZstdCatalog(compressed []byte, cleanMarks []string) ([]bool, error) {
+	matched := make([]bool, len(cleanMarks))
+	if len(compressed) == 0 || len(cleanMarks) == 0 {
+		return matched, nil
+	}
+	zr, err := zstd.NewReader(bytes.NewReader(compressed), zstd.WithDecoderConcurrency(1))
+	if err != nil {
+		return nil, fmt.Errorf("open zstd catalog reader: %w", err)
+	}
+	defer zr.Close()
+
+	remaining := len(cleanMarks)
+	br := bufio.NewReaderSize(zr, 64*1024)
+	var rec struct {
+		Path string `json:"path"`
+	}
+	for remaining > 0 {
+		line, readErr := br.ReadBytes('\n')
+		trimmed := bytes.TrimSpace(line)
+		if len(trimmed) > 0 {
+			rec.Path = ""
+			if uErr := json.Unmarshal(trimmed, &rec); uErr != nil {
+				return nil, fmt.Errorf("parse catalog JSONL record: %w", uErr)
+			}
+			p := strings.Trim(strings.TrimPrefix(rec.Path, "./"), "/")
+			if p != "" {
+				for i, m := range cleanMarks {
+					if !matched[i] && (p == m || strings.HasPrefix(p, m+"/")) {
+						matched[i] = true
+						remaining--
+					}
+				}
+			}
+		}
+		if readErr == io.EOF {
+			break
+		}
+		if readErr != nil {
+			return nil, fmt.Errorf("read decompressed catalog: %w", readErr)
+		}
+	}
+	return matched, nil
+}
+
+func matchMarkedPathsInEntries(entries []CatalogEntry, cleanMarks []string) []bool {
+	matched := make([]bool, len(cleanMarks))
+	remaining := len(cleanMarks)
+	for _, ent := range entries {
+		if remaining == 0 {
+			break
+		}
+		p := strings.Trim(strings.TrimPrefix(ent.Path, "./"), "/")
+		if p == "" {
+			continue
+		}
+		for i, m := range cleanMarks {
+			if !matched[i] && (p == m || strings.HasPrefix(p, m+"/")) {
+				matched[i] = true
+				remaining--
+			}
+		}
+	}
+	return matched
+}
+
+func effectiveArchiveCatalogKeys(originClient string, arch ArchiveMeta) (listKey, listHMAC string) {
+	listKey = strings.TrimSpace(arch.ListKey)
+	listHMAC = strings.TrimSpace(arch.ListHMAC)
+	base := strings.TrimSpace(arch.BaseName)
+	client := strings.TrimSpace(arch.Client)
+	if client == "" {
+		client = strings.TrimSpace(originClient)
+	}
+	if listKey == "" && base != "" && client != "" {
+		listKey = client + "/" + base + "_list.zst.dat"
+	}
+	if listHMAC == "" && base != "" && client != "" {
+		listHMAC = client + "/" + base + "_list.hmac"
+	}
+	return listKey, listHMAC
+}
+
+func isCatalogNotFoundErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, os.ErrNotExist) {
+		return true
+	}
+	low := strings.ToLower(err.Error())
+	for _, tok := range []string{
+		"nosuchkey",
+		"not found",
+		"no such file",
+		"does not exist",
+		"status 404",
+		"http 404",
+		"550 ",
+	} {
+		if strings.Contains(low, tok) {
+			return true
+		}
+	}
+	return false
+}
+
+// filterArchiveMarkedPaths intersects cleanMarks with arch's authenticated catalog in O(1) memory.
+// If the catalog object does not exist on store (e.g. a minimal synthetic archive without a catalog),
+// it returns (cleanMarks, false, nil). If a catalog exists and fails HMAC/decryption, it fails closed.
+func (e *Engine) filterArchiveMarkedPaths(
+	ctx context.Context,
+	store TargetStore,
+	sslRT *SSLRuntime,
+	km *KeyMaterial,
+	originClient string,
+	arch ArchiveMeta,
+	markedPaths []string,
+) (present []string, catalogVerified bool, err error) {
+	cleanMarks := cleanMarkRelSlice(markedPaths)
+	if len(cleanMarks) == 0 {
+		return nil, false, nil
+	}
+
+	collectMatched := func(mask []bool) []string {
+		out := make([]string, 0, len(cleanMarks))
+		for i, ok := range mask {
+			if ok {
+				out = append(out, cleanMarks[i])
+			}
+		}
+		return out
+	}
+
+	if entries, ok := e.CachedCatalogEntries(arch.BaseName); ok {
+		return collectMatched(matchMarkedPathsInEntries(entries, cleanMarks)), true, nil
+	}
+
+	cfg := e.ConfigSnapshot()
+	cleanOrigin := strings.TrimSpace(originClient)
+	if cleanOrigin == "" {
+		cleanOrigin = strings.TrimSpace(arch.Client)
+	}
+	if cleanOrigin == "" {
+		cleanOrigin = cfg.EffectiveClient()
+	}
+
+	var localCachePath string
+	if strings.TrimSpace(arch.BaseName) != "" && cleanOrigin != "" {
+		localCachePath = filepath.Join(cfg.CatalogCacheDir(cleanOrigin), arch.BaseName+"_list.zst")
+		if rawLocal, rErr := os.ReadFile(localCachePath); rErr == nil && len(rawLocal) > 0 {
+			if mask, mErr := matchMarkedPathsInZstdCatalog(rawLocal, cleanMarks); mErr == nil {
+				return collectMatched(mask), true, nil
+			}
+		}
+	}
+
+	listKey, listHMAC := effectiveArchiveCatalogKeys(cleanOrigin, arch)
+	if store == nil || km == nil || listKey == "" || listHMAC == "" {
+		return cleanMarks, false, nil
+	}
+
+	cipherCat, gErr := store.GetBytes(ctx, listKey, MaxCatalogBytes)
+	if gErr != nil {
+		if isCatalogNotFoundErr(gErr) {
+			return cleanMarks, false, nil
+		}
+		return nil, false, fmt.Errorf("fetch catalog (%s) from target %d: %w", listKey, store.Slot(), gErr)
+	}
+	hmacRec, hErr := store.GetBytes(ctx, listHMAC, 4096)
+	if hErr != nil {
+		return nil, false, fmt.Errorf("fetch catalog HMAC (%s) from target %d: %w", listHMAC, store.Slot(), hErr)
+	}
+	if sslRT == nil {
+		sslRT = BuiltinSSLRuntime()
+	}
+	compressedCat, vErr := VerifyAndDecryptZstdBytes(ctx, sslRT, km, listKey, cipherCat, hmacRec)
+	if vErr != nil {
+		return nil, false, vErr
+	}
+	mask, dErr := matchMarkedPathsInZstdCatalog(compressedCat, cleanMarks)
+	if dErr != nil {
+		return nil, false, dErr
+	}
+	if localCachePath != "" && hasLocalConfigAccess(cfg) {
+		_ = writeAtomic0600(localCachePath, compressedCat)
+	}
+	return collectMatched(mask), true, nil
 }
 
 func writeAtomic0600(path string, data []byte) error {
@@ -2350,12 +2684,14 @@ func (e *Engine) EnqueuePeerRestoreJob(spec PeerRestoreJobSpec) (*RestoreJob, er
 	}
 
 	targetDest := strings.TrimSpace(spec.TargetDest)
+	targetDestExact := spec.TargetDestExact
 	isForeign := originClient != selfClient
 	if isForeign && mode == RestoreModeOverwrite {
 		mode = RestoreModeNewPath
 	}
 	if spec.SandboxConfined {
 		mode = RestoreModeNewPath
+		targetDestExact = false
 		confined, sErr := SanitizeSandboxDest(cfg.EffectivePeerRestoreRoot(), originClient, targetDest)
 		if sErr != nil {
 			return nil, sErr
@@ -2396,6 +2732,7 @@ func (e *Engine) EnqueuePeerRestoreJob(spec PeerRestoreJobSpec) (*RestoreJob, er
 		Tier:            cfg.EffectiveTier(spec.Tier),
 		Mode:            mode,
 		TargetDest:      targetDest,
+		TargetDestExact: targetDestExact,
 		SandboxConfined: spec.SandboxConfined,
 		HasForeignLease: hasLease,
 		MarkedPaths:     append([]string(nil), spec.MarkedPaths...),
@@ -2930,6 +3267,80 @@ func (e *Engine) selectJobSSLRuntime(cfg *Config, originClient string) *SSLRunti
 	return rt
 }
 
+// ensureJobThawRequested pre-submits Glacier RestoreObject requests for subsequent levels in a CLI -X chain
+// without extracting or committing out of chronological order if a later level is already READY.
+func (e *Engine) ensureJobThawRequested(ctx context.Context, id string, onProgress func(RestoreJob)) {
+	e.jobMu.Lock()
+	jobPtr, ok := e.jobs[id]
+	if !ok || jobPtr.Status != JobQueued {
+		e.jobMu.Unlock()
+		return
+	}
+	jobSnap := jobPtr.Clone()
+	e.jobMu.Unlock()
+
+	cfg := e.ConfigSnapshot()
+	originClient := strings.TrimSpace(jobSnap.OriginClient)
+	if originClient == "" {
+		originClient = strings.TrimSpace(jobSnap.Client)
+	}
+	if originClient == "" {
+		originClient = strings.TrimSpace(jobSnap.Archive.Client)
+	}
+	if originClient == "" {
+		originClient = cfg.EffectiveClient()
+	}
+
+	var leaseTargets []TargetConfig
+	var leaseKM *KeyMaterial
+	if lData, lKM, lErr := ReadJobLease(ctx, cfg, id); lErr == nil && lData != nil {
+		leaseTargets = lData.Targets
+		leaseKM = lKM
+	}
+	defer func() {
+		if leaseKM != nil {
+			leaseKM.Wipe()
+		}
+	}()
+
+	store, headSt, err := e.resolveJobStore(ctx, originClient, jobSnap, leaseTargets)
+	if err != nil || headSt == nil || headSt.GlacierState == GlacierReady {
+		return
+	}
+
+	// Skip thawing frozen incremental levels whose authenticated catalog has zero matching MarkedPaths.
+	if !jobSnap.FullSnapshot && len(jobSnap.MarkedPaths) > 0 {
+		var km *KeyMaterial
+		if leaseKM != nil {
+			km = leaseKM.Clone()
+		} else if loadedKM, kErr := e.EnsureKeyForClient(originClient, false); kErr == nil {
+			km = loadedKM
+		}
+		if km != nil {
+			sslRT := e.selectJobSSLRuntime(cfg, originClient)
+			present, catVerified, fErr := e.filterArchiveMarkedPaths(ctx, store, sslRT, km, originClient, jobSnap.Archive, jobSnap.MarkedPaths)
+			km.Wipe()
+			if fErr == nil && catVerified && len(present) == 0 {
+				return
+			}
+		}
+	}
+
+	if _, thawErr := store.RequestThaw(ctx, jobSnap.Archive.DataKey, jobSnap.Tier, DefaultRestoreDays); thawErr != nil {
+		return
+	}
+	srcURI := store.DisplayURI(originClient)
+	snap := e.updateJob(id, true, func(j *RestoreJob) {
+		j.Status = JobThawing
+		j.SourceURI = srcURI
+		j.TotalBytes = headSt.Size
+		j.Message = fmt.Sprintf("Glacier %s thaw in progress (%s tier)", headSt.StorageClass, j.Tier)
+	})
+	if onProgress != nil {
+		onProgress(snap)
+	}
+}
+
 func (e *Engine) stepJob(ctx context.Context, id string, onProgress func(RestoreJob)) error {
 	e.jobMu.Lock()
 	jobPtr, exists := e.jobs[id]
@@ -2992,6 +3403,60 @@ func (e *Engine) stepJob(ctx context.Context, id string, onProgress func(Restore
 	}
 
 	srcURI := store.DisplayURI(originClient)
+	sslRT := e.selectJobSSLRuntime(cfg, originClient)
+
+	var km *KeyMaterial
+	if leaseKM != nil {
+		km = leaseKM.Clone()
+	} else {
+		km, err = e.EnsureKeyForClient(originClient, false)
+		if err != nil {
+			snap := e.updateJob(id, true, func(j *RestoreJob) {
+				j.Status = JobFailed
+				j.SourceURI = srcURI
+				j.Error = err.Error()
+				j.Message = "Keyfile / escrow load failed"
+			})
+			notify(snap)
+			return err
+		}
+	}
+	defer km.Wipe()
+
+	extractPaths := cleanMarkRelSlice(jobSnap.MarkedPaths)
+	if !jobSnap.FullSnapshot && len(extractPaths) > 0 {
+		filtered, catVerified, fErr := e.filterArchiveMarkedPaths(ctx, store, sslRT, km, originClient, jobSnap.Archive, extractPaths)
+		if fErr != nil {
+			snap := e.updateJob(id, true, func(j *RestoreJob) {
+				j.Status = JobFailed
+				j.SourceURI = srcURI
+				j.Error = fErr.Error()
+				j.Message = "Catalog HMAC/decrypt verification failed"
+			})
+			notify(snap)
+			return fErr
+		}
+		if catVerified && len(filtered) == 0 {
+			WipeJobLease(cfg, id)
+			snap := e.updateJob(id, true, func(j *RestoreJob) {
+				j.Status = JobCompleted
+				j.SourceURI = srcURI
+				j.HasForeignLease = false
+				j.StagePath = ""
+				j.WorkerPID = 0
+				j.SpeedBPS = 0
+				j.RestoredCount = 0
+				j.Message = fmt.Sprintf("Verified %s catalog — 0 marked paths modified in L%d archive",
+					strings.ToUpper(store.Driver()), j.Archive.Level)
+			})
+			notify(snap)
+			Logf(cfg, "restore skipped archive with 0 matching marked paths: job=%s origin=%s archive=%s",
+				id, originClient, jobSnap.Archive.BaseName)
+			return nil
+		}
+		extractPaths = filtered
+	}
+
 	if headSt.GlacierState != GlacierReady {
 		thawState, thawErr := store.RequestThaw(ctx, jobSnap.Archive.DataKey, jobSnap.Tier, DefaultRestoreDays)
 		if thawErr != nil {
@@ -3034,26 +3499,6 @@ func (e *Engine) stepJob(ctx context.Context, id string, onProgress func(Restore
 	if e.isJobCancelled(id) || ctx.Err() != nil {
 		return ctx.Err()
 	}
-
-	sslRT := e.selectJobSSLRuntime(cfg, originClient)
-
-	var km *KeyMaterial
-	if leaseKM != nil {
-		km = leaseKM.Clone()
-	} else {
-		km, err = e.EnsureKeyForClient(originClient, false)
-		if err != nil {
-			snap := e.updateJob(id, true, func(j *RestoreJob) {
-				j.Status = JobFailed
-				j.SourceURI = srcURI
-				j.Error = err.Error()
-				j.Message = "Keyfile / escrow load failed"
-			})
-			notify(snap)
-			return err
-		}
-	}
-	defer km.Wipe()
 
 	hmacRaw, err := store.GetBytes(ctx, jobSnap.Archive.DataHMAC, 4096)
 	if err != nil {
@@ -3234,7 +3679,7 @@ func (e *Engine) stepJob(ctx context.Context, id string, onProgress func(Restore
 	})
 	notify(snap)
 
-	restoreCmd, err := BuildRestoreCmd(ctx, magicHeader, stageDir, jobSnap.MountPoint, jobSnap.MarkedPaths, jobSnap.FullSnapshot)
+	restoreCmd, err := BuildRestoreCmd(ctx, magicHeader, stageDir, jobSnap.MountPoint, extractPaths, jobSnap.FullSnapshot)
 	if err != nil {
 		snap = e.updateJob(id, true, func(j *RestoreJob) {
 			j.Status = JobFailed
@@ -3274,7 +3719,7 @@ func (e *Engine) stepJob(ctx context.Context, id string, onProgress func(Restore
 	}()
 
 	if restoreCmd == nil {
-		extractErr := ExtractPAXToStage(ctx, peekReader, stageDir, jobSnap.MarkedPaths, jobSnap.FullSnapshot)
+		extractErr := ExtractPAXToStage(ctx, peekReader, stageDir, extractPaths, jobSnap.FullSnapshot)
 		if extractErr == nil {
 			if _, drainErr := io.Copy(io.Discard, peekReader); drainErr != nil && !isBrokenPipeErr(drainErr) {
 				extractErr = drainErr
@@ -3306,8 +3751,10 @@ func (e *Engine) stepJob(ctx context.Context, id string, onProgress func(Restore
 			return pErr
 		}
 		restoreCmd.Stdin = resStdinR
-		var restoreStderr bytes.Buffer
-		restoreCmd.Stderr = &restoreStderr
+		restoreStderr := &limitedBuffer{max: 64 * 1024}
+		restoreStdout := &limitedBuffer{max: 64 * 1024}
+		restoreCmd.Stderr = restoreStderr
+		restoreCmd.Stdout = restoreStdout
 
 		if sErr := restoreCmd.Start(); sErr != nil {
 			_ = resStdinR.Close()
@@ -3335,10 +3782,11 @@ func (e *Engine) stepJob(ctx context.Context, id string, onProgress func(Restore
 		copyErr := <-copyErrCh
 		closeZstd()
 
-		if restoreWaitErr != nil && !IsBenignRestoreExit(restoreCmd, restoreWaitErr, restoreStderr.String(), jobSnap.MarkedPaths, jobSnap.FullSnapshot) {
+		if restoreWaitErr != nil && !IsBenignRestoreExit(restoreCmd, restoreWaitErr, restoreStderr.String(), extractPaths, jobSnap.FullSnapshot) {
 			close(stopProg)
 			progWG.Wait()
-			errMsg := fmt.Errorf("%s failed: %w (%s)", filepath.Base(restoreCmd.Path), restoreWaitErr, strings.TrimSpace(restoreStderr.String()))
+			diag := formatRestoreCmdDiag(restoreStderr.String(), restoreStdout.String())
+			errMsg := fmt.Errorf("%s failed: %w (%s)", filepath.Base(restoreCmd.Path), restoreWaitErr, diag)
 			if copyErr != nil && !isBrokenPipeErr(copyErr) {
 				errMsg = fmt.Errorf("%v (stream error: %v)", errMsg, copyErr)
 			}
@@ -3430,7 +3878,7 @@ func (e *Engine) stepJob(ctx context.Context, id string, onProgress func(Restore
 			multiItem = true
 			baseMount = jobSnap.TargetDest
 		}
-		for _, rel := range jobSnap.MarkedPaths {
+		for _, rel := range extractPaths {
 			cleanRel := strings.Trim(strings.TrimPrefix(rel, "./"), "/")
 			if cleanRel == "" {
 				continue
@@ -3440,7 +3888,11 @@ func (e *Engine) stepJob(ctx context.Context, id string, onProgress func(Restore
 			if sandboxSafe {
 				dst = filepath.Join(jobSnap.TargetDest, cleanRel)
 			} else if jobSnap.Mode == RestoreModeNewPath {
-				dst = resolveNewPathTarget(baseMount, cleanRel, jobSnap.TargetDest, multiItem)
+				if jobSnap.TargetDestExact && !multiItem {
+					dst = jobSnap.TargetDest
+				} else {
+					dst = resolveNewPathTarget(baseMount, cleanRel, jobSnap.TargetDest, multiItem)
+				}
 			} else {
 				dst = filepath.Join(baseMount, cleanRel)
 			}
@@ -3473,7 +3925,120 @@ func (e *Engine) stepJob(ctx context.Context, id string, onProgress func(Restore
 	return nil
 }
 
-// RunCLIRestore executes a CLI restore (`kerr [-g 1|2] [-H origin] -r <archive> -m <mount> [-t Standard|Bulk] [-o <dest>]`).
+// ResolveRestoreChain resolves the chronological L0..Ln dump chain ending at target for CLI -X restores.
+func (e *Engine) ResolveRestoreChain(ctx context.Context, originClient string, targetSlot int, target ArchiveMeta) ([]ArchiveMeta, error) {
+	if target.Level == 0 {
+		return []ArchiveMeta{target}, nil
+	}
+	cfg := e.ConfigSnapshot()
+	cleanOrigin := strings.TrimSpace(originClient)
+	if cleanOrigin == "" {
+		cleanOrigin = strings.TrimSpace(target.Client)
+	}
+	if cleanOrigin == "" {
+		cleanOrigin = cfg.EffectiveClient()
+	}
+
+	snaps, _, _, _, err := e.ListOriginSnapshotsWithSlot(ctx, cleanOrigin, targetSlot, false)
+	if err != nil {
+		return nil, fmt.Errorf("list snapshots to resolve dump chain for %s: %w", target.BaseName, err)
+	}
+	var targetRec *SnapshotRecord
+	for i := range snaps {
+		if snaps[i].Meta.BaseName == target.BaseName {
+			cp := snaps[i]
+			targetRec = &cp
+			break
+		}
+	}
+	if targetRec == nil {
+		return nil, fmt.Errorf("snapshot %s not found on target store for %s", target.BaseName, cleanOrigin)
+	}
+
+	chain := SnapshotChainForTarget(snaps, *targetRec)
+	if len(chain) == 0 || chain[len(chain)-1].Meta.BaseName != target.BaseName {
+		return nil, fmt.Errorf("could not resolve snapshot chain for %s", target.BaseName)
+	}
+	if chain[0].Meta.Level != 0 {
+		return nil, fmt.Errorf("incomplete dump chain for %s: missing Level 0 full baseline (oldest found is L%d %s)",
+			target.BaseName, chain[0].Meta.Level, chain[0].Meta.BaseName)
+	}
+
+	out := make([]ArchiveMeta, len(chain))
+	for i := range chain {
+		if !chain[i].IsComplete() {
+			return nil, fmt.Errorf("snapshot %s in dump chain is incomplete (missing archive or .hmac)", chain[i].Meta.BaseName)
+		}
+		out[i] = chain[i].Meta
+	}
+	return out, nil
+}
+
+// validateMarkedPathsAcrossArchives fails fast before extraction if any requested CLI `-p` path
+// is absent from every authenticated catalog in the selected snapshot or chain.
+func (e *Engine) validateMarkedPathsAcrossArchives(
+	ctx context.Context,
+	originClient string,
+	targetSlot int,
+	archives []ArchiveMeta,
+	normPaths []string,
+) error {
+	if len(normPaths) == 0 || len(archives) == 0 {
+		return nil
+	}
+	cfg := e.ConfigSnapshot()
+	km, err := e.EnsureKeyForClient(originClient, false)
+	if err != nil {
+		return err
+	}
+	defer km.Wipe()
+
+	sslRT := e.selectJobSSLRuntime(cfg, originClient)
+	seenAny := make([]bool, len(normPaths))
+	allVerified := true
+
+	for _, arch := range archives {
+		probeJob := RestoreJob{
+			OriginClient: originClient,
+			Client:       originClient,
+			TargetSlot:   targetSlot,
+			Archive:      arch,
+		}
+		store, _, sErr := e.resolveJobStore(ctx, originClient, probeJob, nil)
+		if sErr != nil {
+			return sErr
+		}
+		present, catVerified, fErr := e.filterArchiveMarkedPaths(ctx, store, sslRT, km, originClient, arch, normPaths)
+		if fErr != nil {
+			return fErr
+		}
+		if !catVerified {
+			allVerified = false
+			continue
+		}
+		presentSet := make(map[string]bool, len(present))
+		for _, p := range present {
+			presentSet[p] = true
+		}
+		for i, req := range normPaths {
+			if presentSet[req] {
+				seenAny[i] = true
+			}
+		}
+	}
+
+	if allVerified {
+		for i, ok := range seenAny {
+			if !ok {
+				targetBase := archives[len(archives)-1].BaseName
+				return fmt.Errorf("selective restore path %q not found in snapshot(s) ending at %s", normPaths[i], targetBase)
+			}
+		}
+	}
+	return nil
+}
+
+// RunCLIRestore executes a CLI restore (`kerr [-g 1|2] [-H origin] -r <archive> [-X] [-p relpath]... -m <mount> [-t Standard|Bulk] [-o <dest>]`).
 func (e *Engine) RunCLIRestore(
 	ctx context.Context,
 	targetSlot int,
@@ -3481,6 +4046,8 @@ func (e *Engine) RunCLIRestore(
 	mountPoint string,
 	tier string,
 	targetDest string,
+	markedPaths []string,
+	includeChain bool,
 	onProgress func(RestoreJob),
 ) error {
 	cfg := e.ConfigSnapshot()
@@ -3490,6 +4057,12 @@ func (e *Engine) RunCLIRestore(
 	if strings.TrimSpace(mountPoint) == "" {
 		mountPoint = filepath.Dir(filepath.Clean(strings.TrimSpace(targetDest)))
 	}
+
+	normPaths, err := NormalizeRestorePaths(markedPaths)
+	if err != nil {
+		return err
+	}
+	fullSnap := len(normPaths) == 0
 
 	mounts, _ := ListMounts()
 	meta, ok := ParseArchiveBase(cfg.EffectiveClient(), archiveArg, mounts)
@@ -3508,38 +4081,97 @@ func (e *Engine) RunCLIRestore(
 		}
 	}
 
-	job, err := e.EnqueueRestoreJob(meta.Client, targetSlot, meta, mountPoint, tier, mode, targetDest, nil, true)
-	if err != nil {
-		return err
+	archives := []ArchiveMeta{meta}
+	if includeChain {
+		chainMetas, cErr := e.ResolveRestoreChain(ctx, meta.Client, targetSlot, meta)
+		if cErr != nil {
+			return cErr
+		}
+		archives = chainMetas
 	}
 
-	for {
-		if err := e.stepJob(ctx, job.ID, onProgress); err != nil {
-			return err
-		}
-		var latest RestoreJob
-		for _, j := range e.JobsSnapshot() {
-			if j.ID == job.ID {
-				latest = j
-				break
-			}
-		}
-		if latest.Status == JobCompleted {
-			return nil
-		}
-		if latest.Status == JobFailed {
-			return errors.New(latest.Error)
-		}
-		if latest.Status == JobCancelled {
-			return errors.New("restore job cancelled")
-		}
-		if onProgress != nil {
-			onProgress(latest)
-		}
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(15 * time.Minute):
+	if !fullSnap {
+		if vErr := e.validateMarkedPathsAcrossArchives(ctx, meta.Client, targetSlot, archives, normPaths); vErr != nil {
+			return vErr
 		}
 	}
+
+	effectiveDest := targetDest
+	destExact := false
+	if mode == RestoreModeNewPath && !fullSnap && len(normPaths) == 1 && len(archives) > 1 {
+		cleanMnt := filepath.Clean(mountPoint)
+		if cleanMnt == "" || cleanMnt == "." {
+			cleanMnt = meta.MountGuess
+		}
+		if cleanMnt == "" || cleanMnt == "." {
+			cleanMnt = "/"
+		}
+		effectiveDest = resolveNewPathTarget(cleanMnt, normPaths[0], targetDest, false)
+		destExact = true
+	}
+
+	jobIDs := make([]string, 0, len(archives))
+	for _, arch := range archives {
+		job, qErr := e.EnqueuePeerRestoreJob(PeerRestoreJobSpec{
+			OriginClient:    meta.Client,
+			TargetSlot:      targetSlot,
+			Archive:         arch,
+			MountPoint:      mountPoint,
+			Tier:            tier,
+			Mode:            mode,
+			TargetDest:      effectiveDest,
+			TargetDestExact: destExact,
+			MarkedPaths:     normPaths,
+			FullSnapshot:    fullSnap,
+		})
+		if qErr != nil {
+			return qErr
+		}
+		jobIDs = append(jobIDs, job.ID)
+	}
+
+	cancelRemaining := func(fromIdx int) {
+		for k := fromIdx; k < len(jobIDs); k++ {
+			_ = e.CancelJob(jobIDs[k])
+		}
+	}
+
+	for idx, jobID := range jobIDs {
+		for {
+			if err := e.stepJob(ctx, jobID, onProgress); err != nil {
+				cancelRemaining(idx + 1)
+				return err
+			}
+			var latest RestoreJob
+			for _, j := range e.JobsSnapshot() {
+				if j.ID == jobID {
+					latest = j
+					break
+				}
+			}
+			if latest.Status == JobCompleted {
+				break
+			}
+			if latest.Status == JobFailed {
+				cancelRemaining(idx + 1)
+				return errors.New(latest.Error)
+			}
+			if latest.Status == JobCancelled {
+				cancelRemaining(idx + 1)
+				return errors.New("restore job cancelled")
+			}
+			for remIdx := idx + 1; remIdx < len(jobIDs); remIdx++ {
+				e.ensureJobThawRequested(ctx, jobIDs[remIdx], onProgress)
+			}
+			if onProgress != nil {
+				onProgress(latest)
+			}
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(15 * time.Minute):
+			}
+		}
+	}
+	return nil
 }
