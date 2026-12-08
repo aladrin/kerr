@@ -358,27 +358,29 @@ type CLIOptions struct {
 	OpenSSLBin     string
 	Tier           string
 	Mount          string
-	DumpLevel      int    // -1 when unset
-	RestoreObj     string // -r archive name
-	RestoreDst     string // -o optional alternate destination path
-	OriginPeer     string // -H / --origin snapshot origin peer client
-	DestPeer       string // -R / --dest-peer restore destination peer client
-	DeleteObj      string // -D object or snapshot base name
-	QueryMode      string // -q ALL|STANDARD|DEEP_ARCHIVE|LOCAL|SSH|FTPS|FTP|MULTIPART
-	RunJobs        bool   // -J poll and execute pending restore jobs (+ daily orphan & peer sweep)
-	RunJobID       string // --run-job <id> detached background restore worker
-	CancelJobID    string // --cancel-job <id> terminate active restore worker & clean staging
-	PruneOrphans   bool   // -P abort/remove stale incomplete uploads & temp files
-	ForceTUI       bool   // -u force interactive TUI
-	PeerStdio      bool   // --peer-stdio SSH stdio JSON-RPC server
-	PeerPriv       bool   // --peer-priv single-entrypoint privileged helper
-	PeerCaller     string // --peer-caller optional authorized_keys peer label
-	PeerList       bool   // --peer-list display peer pool status
-	PeerAdd        string // --peer-add [user@]host[:port]
-	PeerRemove     string // --peer-remove <client>
-	PeerSync       bool   // --peer-sync synchronize peer registry and escrow bundles
-	PeerPasswd     bool   // --peer-passwd set or rotate Pool Escrow Passphrase
-	PeerSSHKeyFlag string // --peer-key SSH identity path for --peer-add
+	DumpLevel      int      // -1 when unset
+	RestoreObj     string   // -r archive name
+	RestoreDst     string   // -o optional alternate destination path
+	RestorePaths   []string // -p / --path repeatable relative path filter(s) for selective restore
+	RestoreChain   bool     // -X / --chain restore chronological L0..Ln dump chain ending at -r
+	OriginPeer     string   // -H / --origin snapshot origin peer client
+	DestPeer       string   // -R / --dest-peer restore destination peer client
+	DeleteObj      string   // -D object or snapshot base name
+	QueryMode      string   // -q ALL|STANDARD|DEEP_ARCHIVE|LOCAL|SSH|FTPS|FTP|MULTIPART
+	RunJobs        bool     // -J poll and execute pending restore jobs (+ daily orphan & peer sweep)
+	RunJobID       string   // --run-job <id> detached background restore worker
+	CancelJobID    string   // --cancel-job <id> terminate active restore worker & clean staging
+	PruneOrphans   bool     // -P abort/remove stale incomplete uploads & temp files
+	ForceTUI       bool     // -u force interactive TUI
+	PeerStdio      bool     // --peer-stdio SSH stdio JSON-RPC server
+	PeerPriv       bool     // --peer-priv single-entrypoint privileged helper
+	PeerCaller     string   // --peer-caller optional authorized_keys peer label
+	PeerList       bool     // --peer-list display peer pool status
+	PeerAdd        string   // --peer-add [user@]host[:port]
+	PeerRemove     string   // --peer-remove <client>
+	PeerSync       bool     // --peer-sync synchronize peer registry and escrow bundles
+	PeerPasswd     bool     // --peer-passwd set or rotate Pool Escrow Passphrase
+	PeerSSHKeyFlag string   // --peer-key SSH identity path for --peer-add
 }
 
 // DefaultHostnameShort returns the short local hostname without domain suffix.
@@ -957,6 +959,81 @@ func deriveRawDevice(dev string) string {
 		return "/dev/r" + strings.TrimPrefix(dev, "/dev/")
 	}
 	return dev
+}
+
+func isOpenBSDHex16NonZero(s string) bool {
+	if len(s) != 16 {
+		return false
+	}
+	nonZero := false
+	for i := 0; i < 16; i++ {
+		ch := s[i]
+		switch {
+		case ch >= '0' && ch <= '9':
+			if ch != '0' {
+				nonZero = true
+			}
+		case (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F'):
+			nonZero = true
+		default:
+			return false
+		}
+	}
+	return nonZero
+}
+
+// ResolveOpenBSDDeviceDUID maps an OpenBSD block or raw partition path (such as "/dev/vnd0a",
+// "/dev/rvnd0a", "/dev/sd0a", or "/dev/raid0a") onto its canonical "<16-hex-duid>.<part>" identifier
+// using OpenBSD's comma-separated `hw.disknames` sysctl string ("sd0:450f8512f13eea0c,fd0:,vnd0:...").
+// OpenBSD `/sbin/mount -v` omits `(duid.part)` when a filesystem is mounted by `/dev/<disk><part>`,
+// whereas `/sbin/dump -u` always writes `<duid>.<part>` to `/etc/dumpdates` whenever the disklabel DUID is non-zero.
+func ResolveOpenBSDDeviceDUID(dev, hwDiskNames string) string {
+	s := strings.TrimSpace(dev)
+	if len(s) == 18 && s[16] == '.' && s[17] >= 'a' && s[17] <= 'p' && isOpenBSDHex16NonZero(s[:16]) {
+		return strings.ToLower(s)
+	}
+	if !strings.HasPrefix(s, "/dev/") {
+		return ""
+	}
+	name := strings.TrimPrefix(s, "/dev/")
+	if len(name) < 3 || strings.ContainsRune(name, '/') {
+		return ""
+	}
+	part := name[len(name)-1]
+	if part < 'a' || part > 'p' {
+		return ""
+	}
+	disk := name[:len(name)-1]
+	if last := disk[len(disk)-1]; last < '0' || last > '9' {
+		return ""
+	}
+
+	cleanSysctl := strings.Trim(hwDiskNames, " \t\r\n\x00")
+	if cleanSysctl == "" {
+		return ""
+	}
+	diskDUIDs := make(map[string]string)
+	for _, item := range strings.Split(cleanSysctl, ",") {
+		item = strings.TrimSpace(item)
+		sep := strings.IndexByte(item, ':')
+		if sep <= 0 {
+			continue
+		}
+		dName := strings.TrimSpace(item[:sep])
+		dDUID := strings.TrimSpace(item[sep+1:])
+		if dName != "" && isOpenBSDHex16NonZero(dDUID) {
+			diskDUIDs[dName] = strings.ToLower(dDUID)
+		}
+	}
+	if duid, ok := diskDUIDs[disk]; ok {
+		return duid + "." + string(part)
+	}
+	if len(disk) > 2 && disk[0] == 'r' {
+		if duid, ok := diskDUIDs[disk[1:]]; ok {
+			return duid + "." + string(part)
+		}
+	}
+	return ""
 }
 
 func escapeDumpToken(s string) string {

@@ -175,12 +175,20 @@ func ResolveSSLRuntime(cfg *Config) (*SSLRuntime, error) {
 	}, nil
 }
 
-// ListMounts parses OpenBSD `/sbin/mount -v` output including disklabel DUIDs and st_dev IDs.
+// ListMounts parses OpenBSD `/sbin/mount -v` output including disklabel DUIDs (falling back to
+// kernel `hw.disknames` when mounted by `/dev/<disk><part>`) and st_dev IDs.
 func ListMounts() ([]MountInfo, error) {
 	out, err := exec.Command(openbsdMountBin, "-v").Output()
 	if err != nil {
 		return nil, fmt.Errorf("execute %s -v: %w", openbsdMountBin, err)
 	}
+	hwDiskNames, sysErr := unix.Sysctl("hw.disknames")
+	if sysErr != nil || strings.TrimSpace(hwDiskNames) == "" {
+		if sOut, cErr := exec.Command("/sbin/sysctl", "-n", "hw.disknames").Output(); cErr == nil {
+			hwDiskNames = strings.TrimSpace(string(sOut))
+		}
+	}
+
 	var mounts []MountInfo
 	scanner := bufio.NewScanner(strings.NewReader(string(out)))
 	for scanner.Scan() {
@@ -213,6 +221,9 @@ func ListMounts() ([]MountInfo, error) {
 		if idxParen := strings.Index(left, " ("); idxParen != -1 && strings.HasSuffix(left, ")") {
 			dev = strings.TrimSpace(left[:idxParen])
 			duid = strings.TrimSpace(left[idxParen+2 : len(left)-1])
+		}
+		if duid == "" {
+			duid = ResolveOpenBSDDeviceDUID(dev, hwDiskNames)
 		}
 
 		info := MountInfo{
@@ -332,12 +343,13 @@ func BuildRestoreCmd(ctx context.Context, magicHeader []byte, stageDir string, _
 		return nil, fmt.Errorf("missing %s: %w", openbsdRestoreBin, err)
 	}
 
+	// OpenBSD /sbin/restore -x performs literal lookupname() symbol-table matching on non-interactive CLI args.
 	args := []string{"-x", "-y", "-f", "-"}
 	if !fullSnapshot && len(markedPaths) > 0 {
 		for _, p := range markedPaths {
 			cleanRel := strings.Trim(strings.TrimPrefix(p, "./"), "/")
 			if cleanRel != "" {
-				args = append(args, escapeRestoreGlob(cleanRel))
+				args = append(args, "./"+cleanRel)
 			}
 		}
 	}

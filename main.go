@@ -22,6 +22,17 @@ import (
 
 var cliSpinnerFrames = [4]byte{'|', '/', '-', '\\'}
 
+type multiStringFlag []string
+
+func (m *multiStringFlag) String() string {
+	return strings.Join(*m, ",")
+}
+
+func (m *multiStringFlag) Set(val string) error {
+	*m = append(*m, val)
+	return nil
+}
+
 func cliTermCols(f *os.File) int {
 	if c := queryFDCols(f); c > 0 {
 		return c
@@ -437,7 +448,7 @@ func readCLIPassphrase(prompt string) (string, error) {
 
 func printUsage(w io.Writer, prog string) {
 	fmt.Fprintf(w, "usage: %s [-u | -J | -P | -S | -V] [-f config] [-g 1|2] [-b bucket] [-c client] [-k key] [-O openssl]\n", prog)
-	fmt.Fprintf(w, "       %*s [-m mount [-d 0..9 | [-H origin] [-R dest_peer] -r archive [-t Standard|Bulk] [-o dest]]]\n", len(prog), "")
+	fmt.Fprintf(w, "       %*s [-m mount [-d 0..9 | [-H origin] [-R dest_peer] -r archive [-X] [-p relpath]... [-t Standard|Bulk] [-o dest]]]\n", len(prog), "")
 	fmt.Fprintf(w, "       %*s [-q ALL|STANDARD|DEEP_ARCHIVE|LOCAL|SSH|FTPS|FTP|MULTIPART] [-D archive_or_object]\n", len(prog), "")
 	fmt.Fprintf(w, "       %*s [--peer-list | --peer-add [user@]host[:port] | --peer-sync | --peer-passwd | --peer-remove client]\n\n", len(prog), "")
 	fmt.Fprintf(w, "modes:\n")
@@ -445,7 +456,7 @@ func printUsage(w io.Writer, prog string) {
 	fmt.Fprintf(w, "  -u, --ui           launch interactive console UI\n")
 	fmt.Fprintf(w, "  -d level           dump filesystem at -m (level 0..9) simultaneously to configured targets (max %d)\n", MaxTargets)
 	fmt.Fprintf(w, "                     (OpenBSD: ffs | FreeBSD: ufs,zfs | NetBSD: ffs,zfs | DragonFly: hammer2,ufs | illumos: zfs | Linux: ext2-4,xfs,btrfs,zfs | Plan 9: gefs)\n")
-	fmt.Fprintf(w, "  -r archive         restore archive into -m (or onto -R dest_peer; prefers fastest READY target)\n")
+	fmt.Fprintf(w, "  -r archive         restore archive into -m (or onto -R dest_peer; prefers highest-ranked READY target)\n")
 	fmt.Fprintf(w, "  -J                 poll pending/thawing restore jobs (+ orphan sweep & peer escrow sync)\n")
 	fmt.Fprintf(w, "  -P                 abort/remove stale incomplete uploads & temp files (>1h old; -c ALL for all clients)\n")
 	fmt.Fprintf(w, "  -q class           query objects (or MULTIPART incomplete uploads) across configured target(s)\n")
@@ -469,6 +480,8 @@ func printUsage(w io.Writer, prog string) {
 	fmt.Fprintf(w, "  -k path            0400 master keyfile path\n")
 	fmt.Fprintf(w, "  -O path            override openssl/libressl binary path\n")
 	fmt.Fprintf(w, "  -m mount           mounted filesystem path (e.g. /, /var, /home, /n/gefsdata)\n")
+	fmt.Fprintf(w, "  -p, --path rel     selective restore path relative to -m (repeatable; default: full archive)\n")
+	fmt.Fprintf(w, "  -X, --chain        restore full L0..Ln incremental chain ending at -r archive in order\n")
 	fmt.Fprintf(w, "  -t tier            Glacier retrieval tier: Standard (3-5h) | Bulk (5-12h)\n")
 	fmt.Fprintf(w, "  -o dest            restore to alternate filename/directory instead of overwriting\n")
 }
@@ -481,6 +494,7 @@ func parseCLI(prog string, args []string) (CLIOptions, bool, bool, bool, error) 
 	var showHelp bool
 	var showVersion bool
 	var selfTest bool
+	var restorePaths multiStringFlag
 
 	fs := flag.NewFlagSet(prog, flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
@@ -523,6 +537,10 @@ func parseCLI(prog string, args []string) (CLIOptions, bool, bool, bool, error) 
 	fs.IntVar(&opts.DumpLevel, "d", -1, "dump level")
 	fs.StringVar(&opts.RestoreObj, "r", "", "restore archive")
 	fs.StringVar(&opts.RestoreDst, "o", "", "alternate restore path")
+	fs.Var(&restorePaths, "p", "selective restore relative path (repeatable)")
+	fs.Var(&restorePaths, "path", "selective restore relative path (repeatable)")
+	fs.BoolVar(&opts.RestoreChain, "X", false, "restore full L0..Ln dump chain")
+	fs.BoolVar(&opts.RestoreChain, "chain", false, "restore full L0..Ln dump chain")
 	fs.StringVar(&opts.DeleteObj, "D", "", "delete object or snapshot")
 	fs.StringVar(&opts.QueryMode, "q", "", "query storage class")
 
@@ -546,6 +564,19 @@ func parseCLI(prog string, args []string) (CLIOptions, bool, bool, bool, error) 
 		if up != "standard" && up != "bulk" {
 			return opts, false, false, false, fmt.Errorf("invalid Glacier tier %q (expected Standard or Bulk)", opts.Tier)
 		}
+	}
+	if len(restorePaths) > 0 {
+		if strings.TrimSpace(opts.RestoreObj) == "" {
+			return opts, false, false, false, errors.New("-p/--path requires -r <archive>")
+		}
+		normPaths, err := NormalizeRestorePaths(restorePaths)
+		if err != nil {
+			return opts, false, false, false, err
+		}
+		opts.RestorePaths = normPaths
+	}
+	if opts.RestoreChain && strings.TrimSpace(opts.RestoreObj) == "" {
+		return opts, false, false, false, errors.New("-X/--chain requires -r <archive>")
 	}
 	return opts, false, false, selfTest, nil
 }
@@ -975,6 +1006,15 @@ func runRemoteCLIRestore(ctx context.Context, eng *Engine, opts CLIOptions) erro
 		}
 	}
 
+	archives := []ArchiveMeta{meta}
+	if opts.RestoreChain {
+		chainMetas, cErr := eng.ResolveRestoreChain(ctx, originClient, opts.TargetSlot, meta)
+		if cErr != nil {
+			return cErr
+		}
+		archives = chainMetas
+	}
+
 	mnt := strings.TrimSpace(opts.Mount)
 	if mnt == "" {
 		mnt = meta.MountGuess
@@ -983,22 +1023,70 @@ func runRemoteCLIRestore(ctx context.Context, eng *Engine, opts CLIOptions) erro
 	if strings.TrimSpace(opts.RestoreDst) != "" || destClient != originClient {
 		mode = RestoreModeNewPath
 	}
+	fullSnap := len(opts.RestorePaths) == 0
 
-	job, err := eng.DispatchPoolRestore(ctx, destClient, PeerRestoreJobSpec{
-		OriginClient: originClient,
-		TargetSlot:   opts.TargetSlot,
-		Archive:      meta,
-		MountPoint:   mnt,
-		Tier:         opts.Tier,
-		Mode:         mode,
-		TargetDest:   opts.RestoreDst,
-		FullSnapshot: true,
-	})
-	if err != nil {
-		return err
+	if !opts.RestoreChain {
+		job, err := eng.DispatchPoolRestore(ctx, destClient, PeerRestoreJobSpec{
+			OriginClient: originClient,
+			TargetSlot:   opts.TargetSlot,
+			Archive:      meta,
+			MountPoint:   mnt,
+			Tier:         opts.Tier,
+			Mode:         mode,
+			TargetDest:   opts.RestoreDst,
+			MarkedPaths:  opts.RestorePaths,
+			FullSnapshot: fullSnap,
+		})
+		if err != nil {
+			return err
+		}
+		fmt.Printf("dispatched restore job %s onto %s (origin=%s archive=%s mode=%s dest=%s)\n",
+			job.ID, destClient, originClient, meta.BaseName, job.Mode, job.TargetDest)
+		return nil
 	}
-	fmt.Printf("dispatched restore job %s onto %s (origin=%s mode=%s dest=%s)\n",
-		job.ID, destClient, originClient, job.Mode, job.TargetDest)
+
+	sawThawing := false
+	for _, arch := range archives {
+		spec := PeerRestoreJobSpec{
+			OriginClient: originClient,
+			TargetSlot:   opts.TargetSlot,
+			Archive:      arch,
+			MountPoint:   mnt,
+			Tier:         opts.Tier,
+			Mode:         mode,
+			TargetDest:   opts.RestoreDst,
+			MarkedPaths:  opts.RestorePaths,
+			FullSnapshot: fullSnap,
+		}
+		if sawThawing {
+			job, err := eng.DispatchPoolRestoreDeferred(ctx, destClient, spec)
+			if err != nil {
+				return err
+			}
+			fmt.Printf("queued deferred chain restore job %s onto %s (origin=%s archive=%s status=%s dest=%s)\n",
+				job.ID, destClient, originClient, arch.BaseName, job.Status, job.TargetDest)
+			continue
+		}
+		job, err := eng.DispatchPoolRestore(ctx, destClient, spec)
+		if err != nil {
+			return err
+		}
+		fmt.Printf("dispatched restore job %s onto %s (origin=%s archive=%s mode=%s dest=%s)\n",
+			job.ID, destClient, originClient, arch.BaseName, job.Mode, job.TargetDest)
+
+		finalJob, wErr := eng.WaitForPeerRestoreJob(ctx, destClient, job.ID)
+		if wErr != nil {
+			return wErr
+		}
+		if finalJob.Status == JobThawing {
+			sawThawing = true
+			fmt.Printf("restore job %s thawing on %s (%s); remaining chain levels queued in order for kerr -J\n",
+				finalJob.ID, destClient, finalJob.Archive.BaseName)
+		} else {
+			fmt.Printf("completed restore job %s on %s (%s, %d file items)\n",
+				finalJob.ID, destClient, finalJob.Archive.BaseName, finalJob.RestoredCount)
+		}
+	}
 	return nil
 }
 
@@ -1257,7 +1345,7 @@ func main() {
 		if strings.TrimSpace(opts.OriginPeer) != "" && !strings.Contains(archiveArg, "/") {
 			archiveArg = strings.TrimSpace(opts.OriginPeer) + "/" + archiveArg
 		}
-		err := eng.RunCLIRestore(ctx, opts.TargetSlot, archiveArg, opts.Mount, opts.Tier, opts.RestoreDst, onProg)
+		err := eng.RunCLIRestore(ctx, opts.TargetSlot, archiveArg, opts.Mount, opts.Tier, opts.RestoreDst, opts.RestorePaths, opts.RestoreChain, onProg)
 		if ansiOut {
 			cliClearStatusLine(os.Stderr)
 		}
@@ -1270,7 +1358,12 @@ func main() {
 			if opts.RestoreDst != "" {
 				destDisp = opts.RestoreDst
 			}
-			fmt.Printf("%s: restore verified and committed to %s\n", prog, destDisp)
+			if len(opts.RestorePaths) > 0 {
+				fmt.Printf("%s: restore verified and committed (%d selective path(s)) to %s\n",
+					prog, len(opts.RestorePaths), destDisp)
+			} else {
+				fmt.Printf("%s: restore verified and committed to %s\n", prog, destDisp)
+			}
 		}
 
 	case opts.RunJobs:
@@ -1280,7 +1373,7 @@ func main() {
 		}
 
 	case opts.PruneOrphans:
-		if err := runPrune(ctx, eng, opts.TargetSlot); err != nil {
+		if err := runPrune(ctx, eng, targetSlot(opts)); err != nil {
 			fmt.Fprintf(os.Stderr, "%s: prune error: %v\n", prog, err)
 			os.Exit(1)
 		}
@@ -1297,4 +1390,8 @@ func main() {
 			os.Exit(1)
 		}
 	}
+}
+
+func targetSlot(opts CLIOptions) int {
+	return opts.TargetSlot
 }
