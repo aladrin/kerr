@@ -157,7 +157,8 @@ type tuiState struct {
 	aboutOpen   bool
 
 	// View 0: Dump Timeline
-	activeTargetSlot int // 1 or 2
+	activeTargetSlot int  // 0 = auto-selecting highest-ranked ready target; 1 or 2 = active 1-based slot
+	targetSlotPinned bool // true when -g 1|2 was passed or operator manually cycled slot with 'g'
 	activeClient     string
 	knownClients     []string
 	snapshots        []SnapshotRecord
@@ -179,7 +180,7 @@ type tuiState struct {
 	restoreMode       string
 	restoreDest       string
 	restoreTier       string
-	restoreSlotPin    int // 0 = AUTO (Fastest READY), 1 = Slot 1, 2 = Slot 2
+	restoreSlotPin    int // 0 = AUTO (Highest-ranked READY), 1 = Slot 1, 2 = Slot 2
 
 	// View 2: Jobs & Glacier Monitor
 	jobsSelected int
@@ -506,9 +507,11 @@ func RunTUI(ctx context.Context, eng *Engine, initialSlot int) error {
 	draft := cfg.Clone()
 	draft.EnsureTargetSlots()
 
-	startSlot := 1
+	startSlot := 0
+	slotPinned := false
 	if initialSlot >= 1 && initialSlot <= MaxTargets {
 		startSlot = initialSlot
+		slotPinned = true
 	}
 
 	cols, rows := queryWinsize(fd)
@@ -522,6 +525,7 @@ func RunTUI(ctx context.Context, eng *Engine, initialSlot int) error {
 		view:             viewTimeline,
 		lastView:         -1,
 		activeTargetSlot: startSlot,
+		targetSlotPinned: slotPinned,
 		activeClient:     cfg.EffectiveClient(),
 		expandedRelPaths: make(map[string]bool),
 		savedMarks:       make(map[string]bool),
@@ -642,6 +646,106 @@ func (s *tuiState) setStatus(msg string, isErr bool) {
 	s.statusIsErr = isErr
 }
 
+func (s *tuiState) resetTargetSelectionForOrigin(client string) {
+	s.activeClient = strings.TrimSpace(client)
+	s.activeTargetSlot = 0
+	s.targetSlotPinned = false
+	s.restoreSlotPin = 0
+}
+
+func (s *tuiState) originAvailableSlots(cfg *Config) []OriginTargetSlot {
+	selfClient := cfg.EffectiveClient()
+	orig := strings.TrimSpace(s.activeClient)
+	if orig == "" || orig == selfClient {
+		targets, err := cfg.ConfiguredTargets()
+		if err != nil || len(targets) == 0 {
+			return nil
+		}
+		out := make([]OriginTargetSlot, len(targets))
+		for i, tc := range targets {
+			out[i] = OriginTargetSlot{Slot: i + 1, Config: tc}
+		}
+		return out
+	}
+
+	if s.peers.originModeBadge == "ONLINE" && s.peers.reg != nil {
+		if rec, ok := s.peers.reg.Peers[orig]; ok && len(rec.Targets) > 0 {
+			var out []OriginTargetSlot
+			slotNum := 0
+			for _, tc := range rec.Targets {
+				if !tc.IsEnabled() {
+					continue
+				}
+				slotNum++
+				if slotNum > MaxTargets {
+					break
+				}
+				cp := tc.Clone()
+				cp.Normalize(defaultAWSRegion(), os.Getenv("AWS_PROFILE"))
+				out = append(out, OriginTargetSlot{Slot: slotNum, Config: cp})
+			}
+			if len(out) > 0 {
+				return out
+			}
+		}
+	}
+
+	slots, err := s.eng.ResolveTargetSlotsForOrigin(orig, nil)
+	if err != nil {
+		return nil
+	}
+	return slots
+}
+
+func (s *tuiState) originTotalConfiguredTargets(cfg *Config) int {
+	selfClient := cfg.EffectiveClient()
+	orig := strings.TrimSpace(s.activeClient)
+	if orig == "" || orig == selfClient {
+		targets, _ := cfg.ConfiguredTargets()
+		return len(targets)
+	}
+	if s.peers.reg != nil {
+		if rec, ok := s.peers.reg.Peers[orig]; ok && len(rec.Targets) > 0 {
+			cnt := 0
+			for _, tc := range rec.Targets {
+				if tc.IsEnabled() {
+					cnt++
+				}
+			}
+			if cnt > 0 {
+				return min(MaxTargets, cnt)
+			}
+		}
+	}
+	return len(s.originAvailableSlots(cfg))
+}
+
+func (s *tuiState) restorePinAvailableSlots(cfg *Config) []OriginTargetSlot {
+	selfClient := cfg.EffectiveClient()
+	orig := strings.TrimSpace(s.activeClient)
+	if orig == "" {
+		orig = selfClient
+	}
+	if s.activeSnap != nil && strings.TrimSpace(s.activeSnap.Meta.Client) != "" {
+		orig = strings.TrimSpace(s.activeSnap.Meta.Client)
+	}
+	dest := s.peers.effectiveDestClient(s)
+	if orig == selfClient || dest == orig {
+		activeOrig := strings.TrimSpace(s.activeClient)
+		if activeOrig == "" {
+			activeOrig = selfClient
+		}
+		if orig == activeOrig {
+			return s.originAvailableSlots(cfg)
+		}
+	}
+	slots, err := s.eng.ResolveTargetSlotsForOrigin(orig, nil)
+	if err != nil {
+		return nil
+	}
+	return slots
+}
+
 func (s *tuiState) refreshKeyFP() {
 	s.peers.refreshActiveKeyFP(s)
 }
@@ -669,33 +773,53 @@ func (s *tuiState) syncDraftToEngine() {
 
 func (s *tuiState) headerTargetDisplay(cfg *Config) string {
 	selfClient := cfg.EffectiveClient()
-	orig := s.activeClient
+	orig := strings.TrimSpace(s.activeClient)
 	if orig == "" {
 		orig = selfClient
 	}
+	slots := s.originAvailableSlots(cfg)
+	totalCfg := max(len(slots), s.originTotalConfiguredTargets(cfg))
+
 	if orig != selfClient {
 		lbl := s.peers.originHeaderLabel(s, cfg)
-		if tCfgs, err := s.eng.ResolveTargetConfigsForOrigin(orig, nil); err == nil && len(tCfgs) > 0 {
-			slot := s.activeTargetSlot
-			if slot < 1 || slot > len(tCfgs) {
-				slot = 1
-			}
-			return lbl + " " + tCfgs[slot-1].DisplayURI(orig)
+		if len(slots) == 0 {
+			return lbl
 		}
-		return lbl
+		if s.activeTargetSlot <= 0 {
+			return lbl + " [AUTO]"
+		}
+		chosen := slots[0]
+		for _, it := range slots {
+			if it.Slot == s.activeTargetSlot {
+				chosen = it
+				break
+			}
+		}
+		if totalCfg > 1 {
+			return fmt.Sprintf("%s [T%d/%d] %s", lbl, chosen.Slot, totalCfg, chosen.Config.DisplayURI(orig))
+		}
+		return lbl + " " + chosen.Config.DisplayURI(orig)
 	}
 
-	targets, err := cfg.ConfiguredTargets()
-	if err != nil || len(targets) == 0 {
+	if len(slots) == 0 {
 		return "(no target configured)"
 	}
-	slot := s.activeTargetSlot
-	if slot < 1 || slot > len(targets) {
-		slot = 1
+	if s.activeTargetSlot <= 0 {
+		if totalCfg > 1 {
+			return fmt.Sprintf("[AUTO/%d] probing ready target...", totalCfg)
+		}
+		return slots[0].Config.DisplayURI(orig)
 	}
-	uri := targets[slot-1].DisplayURI(s.activeClient)
-	if len(targets) > 1 {
-		return fmt.Sprintf("[T%d/%d] %s", slot, len(targets), uri)
+	chosen := slots[0]
+	for _, it := range slots {
+		if it.Slot == s.activeTargetSlot {
+			chosen = it
+			break
+		}
+	}
+	uri := chosen.Config.DisplayURI(orig)
+	if totalCfg > 1 {
+		return fmt.Sprintf("[T%d/%d] %s", chosen.Slot, totalCfg, uri)
 	}
 	return uri
 }
@@ -743,16 +867,26 @@ func (s *tuiState) triggerRefreshSnapshots(probeRestore bool) {
 }
 
 func (s *tuiState) cycleActiveTargetSlot() {
-	tCfgs, err := s.eng.ResolveTargetConfigsForOrigin(s.activeClient, nil)
-	if err != nil {
-		s.setStatus(err.Error(), true)
+	cfg := s.eng.ConfigSnapshot()
+	slots := s.originAvailableSlots(cfg)
+	if len(slots) == 0 {
+		s.setStatus("No accessible backup targets configured for "+s.activeClient+".", true)
 		return
 	}
-	if len(tCfgs) <= 1 {
-		s.setStatus("Only 1 active target configured for "+s.activeClient+".", false)
+	if len(slots) == 1 {
+		s.activeTargetSlot = slots[0].Slot
+		s.setStatus(fmt.Sprintf("Only 1 accessible target (Slot %d) configured for %s.", slots[0].Slot, s.activeClient), false)
 		return
 	}
-	s.activeTargetSlot = (s.activeTargetSlot % len(tCfgs)) + 1
+	nextIdx := 0
+	for i, it := range slots {
+		if it.Slot == s.activeTargetSlot {
+			nextIdx = (i + 1) % len(slots)
+			break
+		}
+	}
+	s.activeTargetSlot = slots[nextIdx].Slot
+	s.targetSlotPinned = true
 	s.timelineSelected = 0
 	s.timelineScroll = 0
 	s.triggerRefreshSnapshots(true)
@@ -888,18 +1022,38 @@ func (s *tuiState) triggerThawSnapshot(snap SnapshotRecord) {
 }
 
 func (s *tuiState) cycleRestoreSlotPin() {
-	targets, _ := s.eng.ResolveTargetConfigsForOrigin(s.activeClient, nil)
-	if len(targets) <= 1 {
+	cfg := s.eng.ConfigSnapshot()
+	slots := s.restorePinAvailableSlots(cfg)
+	if len(slots) <= 1 {
 		s.restoreSlotPin = 0
-		s.setStatus("Restore source: AUTO (single configured target).", false)
+		s.setStatus("Restore source: AUTO (single accessible target).", false)
 		return
 	}
-	s.restoreSlotPin = (s.restoreSlotPin + 1) % (len(targets) + 1)
-	if s.restoreSlotPin == 0 {
-		s.setStatus("Restore source: AUTO (prefers fastest READY target: local -> ssh -> ftps -> s3)", false)
+	if s.restoreSlotPin <= 0 {
+		s.restoreSlotPin = slots[0].Slot
 	} else {
-		tc := targets[s.restoreSlotPin-1]
-		s.setStatus(fmt.Sprintf("Restore source pinned to Target %d (%s)", s.restoreSlotPin, tc.DisplayURI(s.activeClient)), false)
+		nextPin := 0
+		for i, it := range slots {
+			if it.Slot == s.restoreSlotPin {
+				if i+1 < len(slots) {
+					nextPin = slots[i+1].Slot
+				} else {
+					nextPin = 0
+				}
+				break
+			}
+		}
+		s.restoreSlotPin = nextPin
+	}
+	if s.restoreSlotPin == 0 {
+		s.setStatus("Restore source: AUTO (prefers highest-ranked READY target; config order breaks ties)", false)
+	} else {
+		for _, it := range slots {
+			if it.Slot == s.restoreSlotPin {
+				s.setStatus(fmt.Sprintf("Restore source pinned to Target %d (%s)", it.Slot, it.Config.DisplayURI(s.activeClient)), false)
+				return
+			}
+		}
 	}
 }
 
@@ -914,7 +1068,7 @@ func (s *tuiState) triggerPollJobs(silent bool) {
 func (s *tuiState) triggerDeleteSnapshot(snap SnapshotRecord) {
 	slot := snap.TargetSlot
 	if slot <= 0 {
-		slot = s.activeTargetSlot
+		slot = max(1, s.activeTargetSlot)
 	}
 	s.busyLabel = fmt.Sprintf("Deleting snapshot %s from target %d...", snap.Meta.BaseName, slot)
 	go func() {
@@ -1258,7 +1412,7 @@ func (s *tuiState) handlePromptInput(ev tuiEvent) {
 			}
 		case promptClientSwitch:
 			if val != "" {
-				s.activeClient = val
+				s.resetTargetSelectionForOrigin(val)
 				s.timelineSelected = 0
 				s.timelineScroll = 0
 				s.triggerRefreshSnapshots(true)
@@ -1336,7 +1490,7 @@ func (s *tuiState) handleTimelineInput(ev tuiEvent) {
 				s.promptMode = promptConfirmDelete
 				slot := t.TargetSlot
 				if slot <= 0 {
-					slot = s.activeTargetSlot
+					slot = max(1, s.activeTargetSlot)
 				}
 				s.promptTitle = fmt.Sprintf("Delete snapshot %s (%s) from Target %d? Press 'y' to confirm", t.Meta.BaseName, t.Meta.Client, slot)
 			}
@@ -1786,7 +1940,7 @@ func (s *tuiState) applySettingValue(id settingFieldID, val string) {
 	case fieldClient:
 		s.cfgDraft.Client = val
 		if val != "" {
-			s.activeClient = val
+			s.resetTargetSelectionForOrigin(val)
 			s.peers.destClient = val
 			s.peers.jobsHost = val
 		}
@@ -1813,15 +1967,22 @@ func (s *tuiState) saveDraftConfig() {
 	s.cfgDraft.EnsureTargetSlots()
 	s.cfgDirty = false
 	selfClient := s.cfgDraft.EffectiveClient()
+	savedCfg := s.eng.ConfigSnapshot()
 	if s.peers.originModeBadge == "SELF" {
 		s.activeClient = selfClient
+		if !s.targetSlotPinned {
+			s.activeTargetSlot = 0
+		} else if targets, tErr := savedCfg.ConfiguredTargets(); tErr == nil && s.activeTargetSlot > len(targets) {
+			s.activeTargetSlot = 0
+			s.targetSlotPinned = false
+		}
 	}
 	s.restoreTier = s.cfgDraft.EffectiveTier("")
 	s.peers.reloadRegistry(s)
 	s.refreshKeyFP()
 	s.refreshSSLSummary()
 	s.setStatus("Saved configuration to "+s.eng.ConfigPath()+" (mode 0600)", false)
-	if s.view != viewPeers && s.eng.ConfigSnapshot().ValidateTargets() == nil {
+	if s.view != viewPeers && savedCfg.ValidateTargets() == nil {
 		s.triggerRefreshSnapshots(true)
 	}
 }

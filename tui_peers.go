@@ -246,6 +246,18 @@ func (p *tuiPeerState) enforceDestModeGuardrails(s *tuiState, cfg *Config) {
 			}
 		}
 	}
+	if s.restoreSlotPin > 0 {
+		validPin := false
+		for _, item := range s.restorePinAvailableSlots(cfg) {
+			if item.Slot == s.restoreSlotPin {
+				validPin = true
+				break
+			}
+		}
+		if !validPin {
+			s.restoreSlotPin = 0
+		}
+	}
 }
 
 // --- ASYNC DELEGATED / ESCROW OPERATIONS ---
@@ -257,20 +269,28 @@ func (p *tuiPeerState) triggerRefreshOriginSnapshots(s *tuiState, probeRestore b
 		origin = cfg.EffectiveClient()
 		s.activeClient = origin
 	}
-	slot := s.activeTargetSlot
-	if slot < 1 {
-		slot = 1
+	querySlot := 0
+	if s.targetSlotPinned && s.activeTargetSlot > 0 {
+		querySlot = s.activeTargetSlot
 	}
 	s.busyLabel = fmt.Sprintf("Querying snapshots for origin %s ...", origin)
 
 	go func() {
 		opCtx, cancel := context.WithTimeout(s.ctx, 45*time.Second)
 		defer cancel()
-		snaps, clients, modeBadge, err := s.eng.ListOriginSnapshots(opCtx, origin, slot, probeRestore)
+		snaps, clients, selectedSlot, modeBadge, err := s.eng.ListOriginSnapshotsWithSlot(opCtx, origin, querySlot, probeRestore)
 		s.post(func(st *tuiState) {
 			st.busyLabel = ""
 			p.reloadRegistry(st)
+			if st.activeClient != origin {
+				return
+			}
 			p.originModeBadge = modeBadge
+			if selectedSlot > 0 {
+				st.activeTargetSlot = selectedSlot
+			} else if st.activeTargetSlot <= 0 {
+				st.activeTargetSlot = 1
+			}
 			if err != nil {
 				st.snapshots = nil
 				st.mountSnaps = nil
@@ -302,7 +322,7 @@ func (p *tuiPeerState) triggerRefreshOriginSnapshots(s *tuiState, probeRestore b
 				p.destClient = cfg.EffectiveClient()
 			}
 			p.enforceDestModeGuardrails(st, cfg)
-			st.setStatus(fmt.Sprintf("Loaded %d snapshots for %s [%s]", len(snaps), origin, modeBadge), false)
+			st.setStatus(fmt.Sprintf("Loaded %d snapshots for %s [%s, T%d]", len(snaps), origin, modeBadge, st.activeTargetSlot), false)
 
 			if autoOpenBrowser && len(snaps) > 0 {
 				p.openSnapshotInBrowserPeerAware(st, snaps[0], "")
@@ -473,7 +493,7 @@ func (p *tuiPeerState) preloadAllOriginMountCatalogs(s *tuiState) {
 func (p *tuiPeerState) triggerThawOriginSnapshot(s *tuiState, snap SnapshotRecord) {
 	slot := snap.TargetSlot
 	if slot <= 0 {
-		slot = s.activeTargetSlot
+		slot = max(1, s.activeTargetSlot)
 	}
 	tier := s.restoreTier
 	s.busyLabel = fmt.Sprintf("Submitting Glacier thaw (%s) for %s ...", tier, snap.Meta.DataFile)
@@ -923,7 +943,7 @@ func (p *tuiPeerState) handleOverlayInput(s *tuiState, ev tuiEvent) {
 			if p.modalSelected >= 0 && p.modalSelected < total {
 				cand := p.originItems[p.modalSelected]
 				p.modal = peerModalNone
-				s.activeClient = cand.Client
+				s.resetTargetSelectionForOrigin(cand.Client)
 				s.timelineSelected = 0
 				s.timelineScroll = 0
 				inBrowser := (s.view == viewBrowser)
@@ -1465,7 +1485,7 @@ func (p *tuiPeerState) handlePeersViewInput(s *tuiState, ev tuiEvent) {
 		case 'h':
 			if p.peerSelected >= 0 && p.peerSelected < len(peers) {
 				chosen := peers[p.peerSelected].Client
-				s.activeClient = chosen
+				s.resetTargetSelectionForOrigin(chosen)
 				s.view = viewTimeline
 				s.timelineSelected = 0
 				s.timelineScroll = 0

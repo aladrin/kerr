@@ -54,6 +54,12 @@ type TargetOrphanResult struct {
 	Reaped     []IncompleteUpload
 }
 
+// OriginTargetSlot pairs a validated TargetConfig with its original 1-based enabled slot number.
+type OriginTargetSlot struct {
+	Slot   int
+	Config TargetConfig
+}
+
 // DumpPipeline encapsulates OS- and filesystem-specific dump, TOC, in-process PAX stream, and snapshot cleanup hooks.
 type DumpPipeline struct {
 	DriverName      string
@@ -497,7 +503,7 @@ type RestoreJob struct {
 	OriginClient    string      `json:"origin_client,omitempty"`
 	DestClient      string      `json:"dest_client,omitempty"`
 	Controller      string      `json:"controller,omitempty"`
-	TargetSlot      int         `json:"target_slot,omitempty"` // 0 = auto fastest READY target; 1..2 = explicit target slot
+	TargetSlot      int         `json:"target_slot,omitempty"` // 0 = auto highest-ranked READY target; 1..2 = explicit target slot
 	SourceURI       string      `json:"source_uri,omitempty"`
 	Archive         ArchiveMeta `json:"archive"`
 	MountPoint      string      `json:"mount_point"`
@@ -687,7 +693,88 @@ func (e *Engine) HasUnsealedPeer(client string) bool {
 	return has
 }
 
-// ExportOriginCredentials returns a peer's hex master key and active TargetConfigs from RAM or unlocked pool escrow.
+func (e *Engine) rawForeignTargets(cfg *Config, cleanOrigin string, leaseTargets []TargetConfig) []TargetConfig {
+	var rawTargets []TargetConfig
+	if len(leaseTargets) > 0 {
+		for _, t := range leaseTargets {
+			rawTargets = append(rawTargets, t.Clone())
+		}
+	}
+	if len(rawTargets) == 0 {
+		e.peerMu.RLock()
+		if sess, ok := e.unsealedPeers[cleanOrigin]; ok && sess != nil && len(sess.Targets) > 0 {
+			for _, t := range sess.Targets {
+				rawTargets = append(rawTargets, t.Clone())
+			}
+		}
+		e.peerMu.RUnlock()
+	}
+	if len(rawTargets) == 0 {
+		if env, err := LoadEscrowEnvelope(cfg, cleanOrigin); err == nil && env != nil && NormalizePeerTrustMode(env.TrustMode) == PeerTrustUnlocked {
+			if poolKM, pErr := EnsurePoolKey(cfg, false); pErr == nil {
+				if payload, km, uErr := UnsealEscrowBundle(context.Background(), env, "", poolKM); uErr == nil {
+					for _, t := range payload.Targets {
+						rawTargets = append(rawTargets, t.Clone())
+					}
+					payload.Wipe()
+					km.Wipe()
+				}
+				poolKM.Wipe()
+			}
+		}
+	}
+	if len(rawTargets) == 0 {
+		if reg, err := LoadPeerRegistry(cfg); err == nil && reg != nil {
+			if peer, ok := reg.Peers[cleanOrigin]; ok && len(peer.Targets) > 0 {
+				for _, t := range peer.Targets {
+					rawTargets = append(rawTargets, t.Clone())
+				}
+			}
+		}
+	}
+	return rawTargets
+}
+
+func enrichForeignTargetSlots(cfg *Config, rawTargets []TargetConfig) []OriginTargetSlot {
+	localTargets, _ := cfg.ConfiguredTargets()
+	var out []OriginTargetSlot
+	enabledSlot := 0
+	for _, tc := range rawTargets {
+		if !tc.IsEnabled() {
+			continue
+		}
+		enabledSlot++
+		if enabledSlot > MaxTargets {
+			break
+		}
+		cp := tc.Clone()
+		cp.Normalize(defaultAWSRegion(), os.Getenv("AWS_PROFILE"))
+		if cp.DriverKind() == TargetTypeS3 && cp.SecretAccessKey == "" {
+			for _, lt := range localTargets {
+				if lt.DriverKind() == TargetTypeS3 &&
+					strings.EqualFold(lt.Bucket, cp.Bucket) &&
+					strings.EqualFold(lt.Endpoint, cp.Endpoint) {
+					if cp.AccessKeyID == "" || cp.AccessKeyID == lt.AccessKeyID {
+						cp.AccessKeyID = lt.AccessKeyID
+						cp.SecretAccessKey = lt.SecretAccessKey
+						if cp.AWSProfile == "" {
+							cp.AWSProfile = lt.AWSProfile
+						}
+						break
+					}
+				}
+			}
+		}
+		out = append(out, OriginTargetSlot{
+			Slot:   enabledSlot,
+			Config: cp,
+		})
+	}
+	return out
+}
+
+// ExportOriginCredentials returns a peer's hex master key and active TargetConfigs from RAM or unlocked pool escrow,
+// preserving original 1-based target slot order so job leases retain deterministic slot numbering.
 func (e *Engine) ExportOriginCredentials(ctx context.Context, originClient string) (string, []TargetConfig, error) {
 	cfg := e.ConfigSnapshot()
 	clean := strings.TrimSpace(originClient)
@@ -706,6 +793,18 @@ func (e *Engine) ExportOriginCredentials(ctx context.Context, originClient strin
 		return strings.TrimSpace(string(hexBytes)), targets, err
 	}
 
+	exportConfigs := func(raw []TargetConfig) ([]TargetConfig, error) {
+		enriched := enrichForeignTargetSlots(cfg, raw)
+		if len(enriched) > 0 {
+			out := make([]TargetConfig, len(enriched))
+			for i := range enriched {
+				out[i] = enriched[i].Config
+			}
+			return out, nil
+		}
+		return cfg.ActiveTargets()
+	}
+
 	e.peerMu.RLock()
 	if sess, ok := e.unsealedPeers[clean]; ok && sess != nil && sess.Key != nil {
 		kmCopy := sess.Key.Clone()
@@ -720,7 +819,11 @@ func (e *Engine) ExportOriginCredentials(ctx context.Context, originClient strin
 			return "", nil, err
 		}
 		defer clear(hexBytes)
-		targets, _ := e.ResolveTargetConfigsForOrigin(clean, tCopy)
+		raw := tCopy
+		if len(raw) == 0 {
+			raw = e.rawForeignTargets(cfg, clean, nil)
+		}
+		targets, _ := exportConfigs(raw)
 		return strings.TrimSpace(string(hexBytes)), targets, nil
 	}
 	e.peerMu.RUnlock()
@@ -735,7 +838,7 @@ func (e *Engine) ExportOriginCredentials(ctx context.Context, originClient strin
 		return "", nil, err
 	}
 	defer clear(hexBytes)
-	targets, tErr := e.ResolveTargetConfigsForOrigin(clean, nil)
+	targets, tErr := exportConfigs(e.rawForeignTargets(cfg, clean, nil))
 	return strings.TrimSpace(string(hexBytes)), targets, tErr
 }
 
@@ -793,120 +896,93 @@ func (e *Engine) NewStores(ctx context.Context) ([]TargetStore, error) {
 	return NewTargetStores(ctx, e.ConfigSnapshot())
 }
 
-// ResolveTargetConfigsForOrigin resolves usable TargetConfigs for originClient using the 3-step fallback:
+// ResolveTargetSlotsForOrigin resolves usable OriginTargetSlots for originClient while preserving
+// each target's original 1-based enabled slot number from config.json / peers.json / .escrow:
 //  1. Explicit job lease / RAM-unsealed session / unlocked pool.key escrow targets (skipping non-shared `local`).
 //  2. Sanitized `peers.json` targets enriched with matching local S3 credentials when `SecretAccessKey` is empty.
 //  3. Local `cfg.ActiveTargets()` fallback for unmanaged prefixes sharing this host's own target.
-func (e *Engine) ResolveTargetConfigsForOrigin(originClient string, leaseTargets []TargetConfig) ([]TargetConfig, error) {
+func (e *Engine) ResolveTargetSlotsForOrigin(originClient string, leaseTargets []TargetConfig) ([]OriginTargetSlot, error) {
 	cfg := e.ConfigSnapshot()
 	cleanOrigin := strings.TrimSpace(originClient)
 	if cleanOrigin == "" || cleanOrigin == cfg.EffectiveClient() {
-		return cfg.ActiveTargets()
+		targets, err := cfg.ActiveTargets()
+		if err != nil {
+			return nil, err
+		}
+		out := make([]OriginTargetSlot, len(targets))
+		for i, tc := range targets {
+			out[i] = OriginTargetSlot{Slot: i + 1, Config: tc}
+		}
+		return out, nil
 	}
 
-	var rawTargets []TargetConfig
-	if len(leaseTargets) > 0 {
-		for _, t := range leaseTargets {
-			rawTargets = append(rawTargets, t.Clone())
-		}
-	}
-	if len(rawTargets) == 0 {
-		e.peerMu.RLock()
-		if sess, ok := e.unsealedPeers[cleanOrigin]; ok && sess != nil && len(sess.Targets) > 0 {
-			for _, t := range sess.Targets {
-				rawTargets = append(rawTargets, t.Clone())
-			}
-		}
-		e.peerMu.RUnlock()
-	}
-	if len(rawTargets) == 0 {
-		if env, err := LoadEscrowEnvelope(cfg, cleanOrigin); err == nil && env != nil && NormalizePeerTrustMode(env.TrustMode) == PeerTrustUnlocked {
-			if poolKM, pErr := EnsurePoolKey(cfg, false); pErr == nil {
-				if payload, km, uErr := UnsealEscrowBundle(context.Background(), env, "", poolKM); uErr == nil {
-					for _, t := range payload.Targets {
-						rawTargets = append(rawTargets, t.Clone())
-					}
-					payload.Wipe()
-					km.Wipe()
-				}
-				poolKM.Wipe()
-			}
-		}
-	}
-	if len(rawTargets) == 0 {
-		if reg, err := LoadPeerRegistry(cfg); err == nil && reg != nil {
-			if peer, ok := reg.Peers[cleanOrigin]; ok && len(peer.Targets) > 0 {
-				for _, t := range peer.Targets {
-					rawTargets = append(rawTargets, t.Clone())
-				}
-			}
-		}
-	}
-
-	localTargets, _ := cfg.ConfiguredTargets()
-	var usable []TargetConfig
-	for _, tc := range rawTargets {
-		if !tc.IsEnabled() {
+	rawTargets := e.rawForeignTargets(cfg, cleanOrigin, leaseTargets)
+	enriched := enrichForeignTargetSlots(cfg, rawTargets)
+	var usable []OriginTargetSlot
+	for _, item := range enriched {
+		if item.Config.DriverKind() == TargetTypeLocal && !item.Config.SharedMount {
 			continue
 		}
-		cp := tc.Clone()
-		cp.Normalize(defaultAWSRegion(), os.Getenv("AWS_PROFILE"))
-		if cp.DriverKind() == TargetTypeLocal && !cp.SharedMount {
-			continue
-		}
-		if cp.DriverKind() == TargetTypeS3 && cp.SecretAccessKey == "" {
-			for _, lt := range localTargets {
-				if lt.DriverKind() == TargetTypeS3 &&
-					strings.EqualFold(lt.Bucket, cp.Bucket) &&
-					strings.EqualFold(lt.Endpoint, cp.Endpoint) {
-					if cp.AccessKeyID == "" || cp.AccessKeyID == lt.AccessKeyID {
-						cp.AccessKeyID = lt.AccessKeyID
-						cp.SecretAccessKey = lt.SecretAccessKey
-						if cp.AWSProfile == "" {
-							cp.AWSProfile = lt.AWSProfile
-						}
-						break
-					}
-				}
-			}
-		}
-		if cp.Validate() == nil {
-			usable = append(usable, cp)
-		}
-		if len(usable) == MaxTargets {
-			break
+		if item.Config.Validate() == nil {
+			usable = append(usable, item)
 		}
 	}
-
 	if len(usable) > 0 {
 		return usable, nil
 	}
-	return cfg.ActiveTargets()
-}
 
-// StoresForOrigin builds TargetStores for originClient and optional targetSlot (0 = all, 1..2 = specific slot).
-func (e *Engine) StoresForOrigin(ctx context.Context, originClient string, targetSlot int, leaseTargets []TargetConfig) ([]TargetStore, error) {
-	tCfgs, err := e.ResolveTargetConfigsForOrigin(originClient, leaseTargets)
+	targets, err := cfg.ActiveTargets()
 	if err != nil {
 		return nil, err
 	}
-	stores := make([]TargetStore, 0, len(tCfgs))
-	for i, tc := range tCfgs {
-		st, sErr := NewTargetStore(ctx, i+1, tc)
+	out := make([]OriginTargetSlot, len(targets))
+	for i, tc := range targets {
+		out[i] = OriginTargetSlot{Slot: i + 1, Config: tc}
+	}
+	return out, nil
+}
+
+// ResolveTargetConfigsForOrigin resolves usable TargetConfigs for originClient.
+func (e *Engine) ResolveTargetConfigsForOrigin(originClient string, leaseTargets []TargetConfig) ([]TargetConfig, error) {
+	slots, err := e.ResolveTargetSlotsForOrigin(originClient, leaseTargets)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]TargetConfig, len(slots))
+	for i := range slots {
+		out[i] = slots[i].Config
+	}
+	return out, nil
+}
+
+// StoresForOrigin builds TargetStores for originClient and optional targetSlot (0 = all, 1..2 = specific 1-based slot).
+func (e *Engine) StoresForOrigin(ctx context.Context, originClient string, targetSlot int, leaseTargets []TargetConfig) ([]TargetStore, error) {
+	slots, err := e.ResolveTargetSlotsForOrigin(originClient, leaseTargets)
+	if err != nil {
+		return nil, err
+	}
+	if targetSlot > 0 {
+		for _, item := range slots {
+			if item.Slot == targetSlot {
+				st, sErr := NewTargetStore(ctx, item.Slot, item.Config)
+				if sErr != nil {
+					return nil, sErr
+				}
+				return []TargetStore{st}, nil
+			}
+		}
+		return nil, fmt.Errorf("target slot %d is not enabled or accessible for %s (available targets: %d)", targetSlot, originClient, len(slots))
+	}
+
+	stores := make([]TargetStore, 0, len(slots))
+	for _, item := range slots {
+		st, sErr := NewTargetStore(ctx, item.Slot, item.Config)
 		if sErr != nil {
 			return nil, sErr
 		}
 		stores = append(stores, st)
 	}
-	if targetSlot == 0 {
-		return stores, nil
-	}
-	for _, st := range stores {
-		if st.Slot() == targetSlot {
-			return []TargetStore{st}, nil
-		}
-	}
-	return nil, fmt.Errorf("target slot %d is not enabled for %s (available targets: %d)", targetSlot, originClient, len(stores))
+	return stores, nil
 }
 
 // SelectStores returns all active stores when targetSlot == 0, or the single requested slot (1 or 2).
@@ -924,24 +1000,6 @@ func (e *Engine) SelectStores(ctx context.Context, targetSlot int) ([]TargetStor
 		}
 	}
 	return nil, fmt.Errorf("target slot %d is not enabled (configured active targets: %d)", targetSlot, len(stores))
-}
-
-func sortStoresByPriority(stores []TargetStore, preferredSlot int) []TargetStore {
-	ordered := append([]TargetStore(nil), stores...)
-	sort.SliceStable(ordered, func(i, j int) bool {
-		if preferredSlot > 0 {
-			pi := ordered[i].Slot() == preferredSlot
-			pj := ordered[j].Slot() == preferredSlot
-			if pi != pj {
-				return pi
-			}
-		}
-		if ordered[i].Priority() != ordered[j].Priority() {
-			return ordered[i].Priority() < ordered[j].Priority()
-		}
-		return ordered[i].Slot() < ordered[j].Slot()
-	})
-	return ordered
 }
 
 // ResolveSSL resolves and validates the active OS SSL/ChaCha20 runtime.
@@ -1920,7 +1978,7 @@ func (e *Engine) CachedCatalogEntries(baseName string) ([]CatalogEntry, bool) {
 	return entries, ok
 }
 
-// LoadCatalog loads a snapshot's file catalog from memory, local 0600 cache, or the highest-priority target store
+// LoadCatalog loads a snapshot's file catalog from memory, local 0600 cache, or the preferred / highest-ranked ready target store
 // (verifying domain-bound HMAC-SHA256 and automatically handling cross-OS ChaCha20 dialect differences).
 func (e *Engine) LoadCatalog(ctx context.Context, meta ArchiveMeta, preferredSlot int) ([]CatalogEntry, error) {
 	if entries, ok := e.CachedCatalogEntries(meta.BaseName); ok {
@@ -1950,37 +2008,77 @@ func (e *Engine) LoadCatalog(ctx context.Context, meta ArchiveMeta, preferredSlo
 	if err != nil {
 		return nil, err
 	}
-	ordered := sortStoresByPriority(stores, preferredSlot)
+	if len(stores) == 0 {
+		return nil, errors.New("no target stores available to load catalog")
+	}
 
-	var lastErr error
-	for _, store := range ordered {
+	fetchFromStore := func(store TargetStore) ([]CatalogEntry, bool, error) {
 		cipherCat, gErr := store.GetBytes(ctx, meta.ListKey, MaxCatalogBytes)
 		if gErr != nil {
-			lastErr = gErr
-			continue
+			return nil, false, gErr
 		}
 		hmacRec, hErr := store.GetBytes(ctx, meta.ListHMAC, 4096)
 		if hErr != nil {
-			lastErr = fmt.Errorf("fetch catalog HMAC (%s) from target %d: %w", meta.ListHMAC, store.Slot(), hErr)
-			continue
+			return nil, false, fmt.Errorf("fetch catalog HMAC (%s) from target %d: %w", meta.ListHMAC, store.Slot(), hErr)
 		}
 		compressedCat, vErr := VerifyAndDecryptZstdBytes(ctx, sslRT, km, meta.ListKey, cipherCat, hmacRec)
 		if vErr != nil {
-			return nil, vErr
+			return nil, true, vErr
 		}
 		entries, dErr := decodeCatalogZstd(compressedCat)
 		if dErr != nil {
-			return nil, dErr
+			return nil, true, dErr
 		}
 		_ = writeAtomic0600(localCachePath, compressedCat)
 		e.cacheCatalogInMemory(meta.BaseName, entries)
-		return entries, nil
+		return entries, false, nil
+	}
+
+	if len(stores) == 1 {
+		entries, _, fErr := fetchFromStore(stores[0])
+		return entries, fErr
+	}
+
+	var lastErr error
+	remaining := stores
+	if preferredSlot > 0 {
+		var rest []TargetStore
+		var prefStore TargetStore
+		for _, st := range stores {
+			if st.Slot() == preferredSlot && prefStore == nil {
+				prefStore = st
+			} else {
+				rest = append(rest, st)
+			}
+		}
+		if prefStore != nil {
+			entries, fatal, fErr := fetchFromStore(prefStore)
+			if fErr == nil || fatal {
+				return entries, fErr
+			}
+			lastErr = fErr
+			remaining = rest
+		}
+	}
+
+	for _, r := range RankStoresByReadiness(ctx, remaining, meta.Client, 0) {
+		if r.Rank == TargetRankUnreachable {
+			if lastErr == nil && r.Err != nil {
+				lastErr = r.Err
+			}
+			continue
+		}
+		entries, fatal, fErr := fetchFromStore(r.Store)
+		if fErr == nil || fatal {
+			return entries, fErr
+		}
+		lastErr = fErr
 	}
 
 	if lastErr != nil {
 		return nil, lastErr
 	}
-	return nil, errors.New("no target stores available to load catalog")
+	return nil, errors.New("no reachable target stores available to load catalog")
 }
 
 // FileHistory inspects cached catalogs across snapshots of the same mountpoint to show version history for relPath.
@@ -2751,30 +2849,46 @@ func resolveNewPathTarget(mountPoint, relPath, rawDest string, multiItem bool) s
 }
 
 func (e *Engine) resolveJobStore(ctx context.Context, originClient string, jobSnap RestoreJob, leaseTargets []TargetConfig) (TargetStore, *ObjectStatus, error) {
+	if jobSnap.TargetSlot > 0 {
+		stores, err := e.StoresForOrigin(ctx, originClient, jobSnap.TargetSlot, leaseTargets)
+		if err != nil {
+			return nil, nil, err
+		}
+		headSt, hErr := stores[0].HeadStatus(ctx, jobSnap.Archive.DataKey)
+		if hErr != nil {
+			return nil, nil, hErr
+		}
+		return stores[0], headSt, nil
+	}
+
 	stores, err := e.StoresForOrigin(ctx, originClient, 0, leaseTargets)
 	if err != nil {
 		return nil, nil, err
 	}
-	if jobSnap.TargetSlot > 0 {
-		for _, st := range stores {
-			if st.Slot() == jobSnap.TargetSlot {
-				headSt, hErr := st.HeadStatus(ctx, jobSnap.Archive.DataKey)
-				if hErr != nil {
-					return nil, nil, hErr
-				}
-				return st, headSt, nil
-			}
+	if len(stores) == 0 {
+		return nil, nil, errors.New("archive not found on any configured target")
+	}
+	if len(stores) == 1 {
+		headSt, hErr := stores[0].HeadStatus(ctx, jobSnap.Archive.DataKey)
+		if hErr != nil {
+			return nil, nil, hErr
 		}
-		return nil, nil, fmt.Errorf("target slot %d is not enabled", jobSnap.TargetSlot)
+		return stores[0], headSt, nil
 	}
 
-	ordered := sortStoresByPriority(stores, 0)
+	ranked := RankStoresByReadiness(ctx, stores, originClient, 0)
 	var fallbackStore TargetStore
 	var fallbackHead *ObjectStatus
 	var firstErr error
 
-	for _, st := range ordered {
-		headSt, hErr := st.HeadStatus(ctx, jobSnap.Archive.DataKey)
+	for _, r := range ranked {
+		if r.Rank == TargetRankUnreachable {
+			if firstErr == nil && r.Err != nil {
+				firstErr = r.Err
+			}
+			continue
+		}
+		headSt, hErr := r.Store.HeadStatus(ctx, jobSnap.Archive.DataKey)
 		if hErr != nil {
 			if firstErr == nil {
 				firstErr = hErr
@@ -2782,10 +2896,10 @@ func (e *Engine) resolveJobStore(ctx context.Context, originClient string, jobSn
 			continue
 		}
 		if headSt.GlacierState == GlacierReady {
-			return st, headSt, nil
+			return r.Store, headSt, nil
 		}
 		if fallbackStore == nil {
-			fallbackStore = st
+			fallbackStore = r.Store
 			fallbackHead = headSt
 		}
 	}
@@ -3301,7 +3415,7 @@ func (e *Engine) stepJob(ctx context.Context, id string, onProgress func(Restore
 			}
 		}
 		if err := commitNodeOpts(stageDir, dstRoot, sandboxSafe, &restoredCount); err != nil {
-			snap = e.updateJob(id, true, func(j *RestoreJob) {
+			snap := e.updateJob(id, true, func(j *RestoreJob) {
 				j.Status = JobFailed
 				j.Error = err.Error()
 				j.Message = "Commit from staging failed"
@@ -3331,7 +3445,7 @@ func (e *Engine) stepJob(ctx context.Context, id string, onProgress func(Restore
 				dst = filepath.Join(baseMount, cleanRel)
 			}
 			if err := commitNodeOpts(src, dst, sandboxSafe, &restoredCount); err != nil {
-				snap = e.updateJob(id, true, func(j *RestoreJob) {
+				snap := e.updateJob(id, true, func(j *RestoreJob) {
 					j.Status = JobFailed
 					j.Error = err.Error()
 					j.Message = fmt.Sprintf("Commit failed on %s", cleanRel)

@@ -35,6 +35,12 @@ const (
 	GlacierFrozen  = "FROZEN"
 	GlacierUnknown = "UNKNOWN"
 
+	TargetRankReadyHot     = 1 // Reachable target with immediately streamable READY archives
+	TargetRankReadyArchive = 2 // Reachable archive target (e.g. S3 DEEP_ARCHIVE / GLACIER) with browsable STANDARD catalogs
+	TargetRankUnreachable  = 3 // Unmounted local target or unreachable/timed-out remote endpoint
+
+	DefaultTargetProbeTimeout = 3 * time.Second
+
 	DefaultRestoreDays = 2
 
 	fanOutChunkSize  = 256 * 1024
@@ -93,7 +99,7 @@ func (s SnapshotRecord) HasAuthenticatedCatalog() bool {
 type TargetStore interface {
 	Slot() int
 	Driver() string
-	Priority() int
+	ProbeReadiness(ctx context.Context, client string) (int, error)
 	DisplayURI(client string) string
 	TestConnection(ctx context.Context, clientPrefix string) error
 	PutMetadataBytes(ctx context.Context, key string, data []byte) error
@@ -109,6 +115,64 @@ type TargetStore interface {
 	ListSnapshots(ctx context.Context, client string, knownMounts []MountInfo, probeRestore bool) ([]SnapshotRecord, error)
 	ListIncompleteUploads(ctx context.Context, client string) ([]IncompleteUpload, error)
 	PruneIncompleteUploads(ctx context.Context, client string, minAge time.Duration) ([]IncompleteUpload, error)
+}
+
+// TargetProbeResult captures a target store's bounded runtime readiness rank and 1-based config slot.
+type TargetProbeResult struct {
+	Store TargetStore
+	Slot  int
+	Rank  int
+	Err   error
+}
+
+// RankStoresByReadiness probes target stores concurrently under DefaultTargetProbeTimeout and orders them by:
+//  1. Reachable preferredSlot (when preferredSlot > 0 and its rank is not TargetRankUnreachable),
+//  2. Runtime readiness & stream immediacy (Rank 1 READY hot -> Rank 2 archive FROZEN -> Rank 3 unreachable),
+//  3. Configured 1-based slot order (config.json array index tie-breaker).
+func RankStoresByReadiness(ctx context.Context, stores []TargetStore, client string, preferredSlot int) []TargetProbeResult {
+	if len(stores) == 0 {
+		return nil
+	}
+	results := make([]TargetProbeResult, len(stores))
+	var wg sync.WaitGroup
+	for i, st := range stores {
+		wg.Add(1)
+		go func(idx int, store TargetStore) {
+			defer wg.Done()
+			probeCtx, cancel := context.WithTimeout(ctx, DefaultTargetProbeTimeout)
+			rank, err := store.ProbeReadiness(probeCtx, client)
+			cancel()
+			if rank < TargetRankReadyHot || rank > TargetRankUnreachable {
+				if err != nil {
+					rank = TargetRankUnreachable
+				} else {
+					rank = TargetRankReadyHot
+				}
+			}
+			results[idx] = TargetProbeResult{
+				Store: store,
+				Slot:  store.Slot(),
+				Rank:  rank,
+				Err:   err,
+			}
+		}(i, st)
+	}
+	wg.Wait()
+
+	sort.SliceStable(results, func(i, j int) bool {
+		if preferredSlot > 0 {
+			pi := results[i].Slot == preferredSlot && results[i].Rank != TargetRankUnreachable
+			pj := results[j].Slot == preferredSlot && results[j].Rank != TargetRankUnreachable
+			if pi != pj {
+				return pi
+			}
+		}
+		if results[i].Rank != results[j].Rank {
+			return results[i].Rank < results[j].Rank
+		}
+		return results[i].Slot < results[j].Slot
+	})
+	return results
 }
 
 func isKerrOrphanTempName(name string) bool {
@@ -479,7 +543,6 @@ func NewLocalStore(slot int, t TargetConfig) (*LocalStore, error) {
 
 func (l *LocalStore) Slot() int      { return l.slot }
 func (l *LocalStore) Driver() string { return TargetTypeLocal }
-func (l *LocalStore) Priority() int  { return 1 }
 
 func (l *LocalStore) namespacePath() string {
 	return filepath.Join(l.basePath, TargetStorageNamespace)
@@ -536,6 +599,26 @@ func (l *LocalStore) checkReady() error {
 		return fmt.Errorf("local target %s has require_mount=true, but resolves to root '/' (mount NFS/CIFS/disk first)", l.basePath)
 	}
 	return nil
+}
+
+// ProbeReadiness performs a non-mutating mount and base-directory check for runtime target selection.
+func (l *LocalStore) ProbeReadiness(ctx context.Context, _ string) (int, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return TargetRankUnreachable, err
+		}
+	}
+	if err := l.checkReady(); err != nil {
+		return TargetRankUnreachable, err
+	}
+	st, err := os.Stat(l.basePath)
+	if err != nil {
+		return TargetRankUnreachable, fmt.Errorf("stat local target %s: %w", l.basePath, err)
+	}
+	if !st.IsDir() {
+		return TargetRankUnreachable, fmt.Errorf("local target %s is not a directory", l.basePath)
+	}
+	return TargetRankReadyHot, nil
 }
 
 func (l *LocalStore) resolveObjectPath(key string) (string, error) {
@@ -1002,7 +1085,6 @@ func NewSSHStore(slot int, t TargetConfig) (*SSHStore, error) {
 
 func (s *SSHStore) Slot() int      { return s.slot }
 func (s *SSHStore) Driver() string { return TargetTypeSSH }
-func (s *SSHStore) Priority() int  { return 2 }
 
 func (s *SSHStore) targetDestination() string {
 	if s.user != "" {
@@ -1082,6 +1164,25 @@ func (s *SSHStore) remoteObjectPath(key string) (string, string, error) {
 }
 
 func cleanKeyError(_ string) error { return nil }
+
+// ProbeReadiness performs a bounded, read-only SSH directory check on remoteBaseDir.
+func (s *SSHStore) ProbeReadiness(ctx context.Context, _ string) (int, error) {
+	probeCtx, cancel := context.WithTimeout(ctx, DefaultTargetProbeTimeout)
+	defer cancel()
+
+	cmd := s.buildCmd(probeCtx, "[ -d "+shellSingleQuote(s.remoteBaseDir())+" ]")
+	cmd.WaitDelay = 250 * time.Millisecond
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		msg := strings.TrimSpace(stderr.String())
+		if msg != "" {
+			return TargetRankUnreachable, fmt.Errorf("ssh probe %s: %w (%s)", s.targetDestination(), err, msg)
+		}
+		return TargetRankUnreachable, fmt.Errorf("ssh probe %s: %w", s.targetDestination(), err)
+	}
+	return TargetRankReadyHot, nil
+}
 
 func (s *SSHStore) TestConnection(ctx context.Context, clientPrefix string) error {
 	c := strings.Trim(strings.TrimSpace(clientPrefix), "/")

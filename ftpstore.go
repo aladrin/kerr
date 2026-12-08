@@ -78,8 +78,6 @@ func (f *FTPStore) Driver() string {
 	return TargetTypeFTP
 }
 
-func (f *FTPStore) Priority() int { return 3 }
-
 func (f *FTPStore) storageClass() string {
 	if f.useTLS {
 		return "FTPS"
@@ -122,8 +120,19 @@ func (f *FTPStore) tlsConfig() *tls.Config {
 	}
 }
 
+func connDeadlineFromCtx(ctx context.Context, fallback time.Duration) time.Time {
+	dl := time.Now().Add(fallback)
+	if ctx != nil {
+		if ctxDL, ok := ctx.Deadline(); ok && ctxDL.Before(dl) {
+			return ctxDL
+		}
+	}
+	return dl
+}
+
 type ftpSession struct {
 	store     *FTPStore
+	ctx       context.Context
 	conn      net.Conn
 	br        *bufio.Reader
 	remoteIP  string
@@ -146,6 +155,7 @@ func (s *FTPStore) dialSession(ctx context.Context) (*ftpSession, error) {
 
 	sess := &ftpSession{
 		store:    s,
+		ctx:      ctx,
 		conn:     rawConn,
 		br:       bufio.NewReaderSize(rawConn, 16*1024),
 		remoteIP: remoteIP,
@@ -158,7 +168,7 @@ func (s *FTPStore) dialSession(ctx context.Context) (*ftpSession, error) {
 		}
 	}()
 
-	_ = sess.conn.SetDeadline(time.Now().Add(20 * time.Second))
+	_ = sess.conn.SetDeadline(connDeadlineFromCtx(ctx, 20*time.Second))
 	if _, _, err := sess.readExpected(220); err != nil {
 		return nil, fmt.Errorf("%s greeting from %s: %w", s.Driver(), addr, err)
 	}
@@ -224,8 +234,10 @@ func (s *FTPStore) dialSession(ctx context.Context) (*ftpSession, error) {
 func (c *ftpSession) close() error {
 	var err error
 	c.closeOnce.Do(func() {
-		_ = c.conn.SetDeadline(time.Now().Add(3 * time.Second))
-		_, _ = io.WriteString(c.conn, "QUIT\r\n")
+		if c.ctx == nil || c.ctx.Err() == nil {
+			_ = c.conn.SetDeadline(time.Now().Add(3 * time.Second))
+			_, _ = io.WriteString(c.conn, "QUIT\r\n")
+		}
 		err = c.conn.Close()
 	})
 	return err
@@ -286,7 +298,7 @@ func (c *ftpSession) cmd(command string) (int, string, error) {
 	if strings.ContainsAny(command, "\r\n\x00") {
 		return 0, "", errors.New("disallowed control character in FTP command")
 	}
-	_ = c.conn.SetDeadline(time.Now().Add(30 * time.Second))
+	_ = c.conn.SetDeadline(connDeadlineFromCtx(c.ctx, 30*time.Second))
 	defer func() { _ = c.conn.SetDeadline(time.Time{}) }()
 
 	if _, err := io.WriteString(c.conn, command+"\r\n"); err != nil {
@@ -379,7 +391,7 @@ func (c *ftpSession) openDataTransfer(ctx context.Context, transferCmd string) (
 		return nil, fmt.Errorf("dial FTP passive data port %s: %w", dataAddr, err)
 	}
 
-	_ = c.conn.SetDeadline(time.Now().Add(30 * time.Second))
+	_ = c.conn.SetDeadline(connDeadlineFromCtx(ctx, 30*time.Second))
 	if _, wErr := io.WriteString(c.conn, transferCmd+"\r\n"); wErr != nil {
 		_ = tcpConn.Close()
 		return nil, wErr
@@ -513,6 +525,28 @@ func (c *ftpSession) queryModTime(remoteFile string) time.Time {
 	return parseFTPMDTM(msg)
 }
 
+// ProbeReadiness performs a bounded, read-only control-channel login and base-directory CWD check.
+func (f *FTPStore) ProbeReadiness(ctx context.Context, _ string) (int, error) {
+	probeCtx, cancel := context.WithTimeout(ctx, DefaultTargetProbeTimeout)
+	defer cancel()
+
+	sess, err := f.dialSession(probeCtx)
+	if err != nil {
+		return TargetRankUnreachable, err
+	}
+	defer sess.close()
+
+	baseDir := sess.resolveBaseDir()
+	code, msg, err := sess.cmd("CWD " + baseDir)
+	if err != nil {
+		return TargetRankUnreachable, err
+	}
+	if code != 250 {
+		return TargetRankUnreachable, fmt.Errorf("%s base path %s unavailable (%d %s)", f.Driver(), baseDir, code, msg)
+	}
+	return TargetRankReadyHot, nil
+}
+
 func (f *FTPStore) TestConnection(ctx context.Context, clientPrefix string) error {
 	sess, err := f.dialSession(ctx)
 	if err != nil {
@@ -542,7 +576,7 @@ func (f *FTPStore) TestConnection(ctx context.Context, clientPrefix string) erro
 	if wErr != nil || cErr != nil {
 		return fmt.Errorf("%s probe write failed: %v / %v", f.Driver(), wErr, cErr)
 	}
-	_ = sess.conn.SetDeadline(time.Now().Add(15 * time.Second))
+	_ = sess.conn.SetDeadline(connDeadlineFromCtx(ctx, 15*time.Second))
 	if _, _, err := sess.readExpected(226, 250); err != nil {
 		return fmt.Errorf("%s probe completion failed: %w", f.Driver(), err)
 	}
@@ -593,7 +627,7 @@ func (f *FTPStore) UploadArchiveStream(ctx context.Context, key string, body io.
 		}
 		n, rErr := body.Read(buf)
 		if n > 0 {
-			_ = dc.SetWriteDeadline(time.Now().Add(60 * time.Second))
+			_ = dc.SetWriteDeadline(connDeadlineFromCtx(ctx, 60*time.Second))
 			wn, wErr := dc.Write(buf[:n])
 			written += int64(wn)
 			if wErr != nil {
@@ -610,7 +644,7 @@ func (f *FTPStore) UploadArchiveStream(ctx context.Context, key string, body io.
 		}
 	}
 
-	_ = dc.SetWriteDeadline(time.Now().Add(30 * time.Second))
+	_ = dc.SetWriteDeadline(connDeadlineFromCtx(ctx, 30*time.Second))
 	dcCloseErr := dc.Close()
 	if streamErr != nil {
 		f.cleanupRemoteFile(tmpPath)
@@ -621,7 +655,7 @@ func (f *FTPStore) UploadArchiveStream(ctx context.Context, key string, body io.
 		return fmt.Errorf("close %s data stream %s: %w", f.Driver(), finalPath, dcCloseErr)
 	}
 
-	_ = sess.conn.SetDeadline(time.Now().Add(30 * time.Second))
+	_ = sess.conn.SetDeadline(connDeadlineFromCtx(ctx, 30*time.Second))
 	if _, _, err := sess.readExpected(226, 250); err != nil {
 		f.cleanupRemoteFile(tmpPath)
 		return fmt.Errorf("%s STOR %s did not complete cleanly: %w", f.Driver(), finalPath, err)
@@ -879,11 +913,11 @@ func (c *ftpSession) readListingLines(ctx context.Context, cmdLine string) ([]st
 	if err != nil {
 		return nil, err
 	}
-	_ = dc.SetReadDeadline(time.Now().Add(45 * time.Second))
+	_ = dc.SetReadDeadline(connDeadlineFromCtx(ctx, 45*time.Second))
 	raw, readErr := io.ReadAll(io.LimitReader(dc, 32*1024*1024))
 	_ = dc.Close()
 
-	_ = c.conn.SetDeadline(time.Now().Add(15 * time.Second))
+	_ = c.conn.SetDeadline(connDeadlineFromCtx(ctx, 15*time.Second))
 	_, _, completeErr := c.readExpected(226, 250)
 	_ = c.conn.SetDeadline(time.Time{})
 
