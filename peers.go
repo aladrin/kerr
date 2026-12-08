@@ -324,6 +324,10 @@ func StreamFamilyForMount(goos, fsType string) string {
 	switch fs {
 	case "zfs", "btrfs", "hammer2", "gefs":
 		return StreamPAX
+	case "vfat":
+		if osName == "linux" {
+			return StreamPAX
+		}
 	case "xfs":
 		if osName == "linux" {
 			return StreamLinuxXFSDump
@@ -476,7 +480,7 @@ func ProbeLocalCapabilities(cfg *Config) (HostCapabilities, []PeerMountInfo) {
 		Platform:      PlatformName,
 		DistroID:      distroID,
 		DistroPretty:  distroPretty,
-		HasBuiltinPAX: runtime.GOOS == "openbsd" || runtime.GOOS == "plan9",
+		HasBuiltinPAX: runtime.GOOS == "openbsd" || runtime.GOOS == "plan9" || runtime.GOOS == "linux",
 	}
 	if rt, err := ResolveSSLRuntime(cfg); err == nil && rt != nil {
 		caps.SSLProvider = rt.Provider
@@ -656,7 +660,7 @@ func checkStreamExtractorSupport(caps HostCapabilities, streamFamily, originOS s
 				return true, false, ""
 			}
 		case "linux":
-			if caps.HasGNUTar {
+			if caps.HasGNUTar || caps.HasBuiltinPAX {
 				return true, false, ""
 			}
 		}

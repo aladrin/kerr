@@ -315,8 +315,20 @@ func isSnapshotTarFS(fsType string) bool {
 	}
 }
 
+func isVfatPAXFS(fsType string) bool {
+	return fsType == "vfat"
+}
+
+func isStageDirFAT(stageDir string) bool {
+	var stfs unix.Statfs_t
+	if err := unix.Statfs(stageDir, &stfs); err != nil {
+		return false
+	}
+	return int64(stfs.Type) == int64(unix.MSDOS_SUPER_MAGIC)
+}
+
 // ValidateDumpMount verifies the Linux mountpoint uses ext2/ext3/ext4, xfs, btrfs (subvolume root),
-// or zfs (dataset root) and that the required native runtime tools are installed.
+// zfs (dataset root), or vfat (filesystem root) and that the required runtime tools are installed.
 func ValidateDumpMount(mnt *MountInfo) error {
 	if mnt == nil {
 		return errors.New("nil mount info")
@@ -381,8 +393,14 @@ func ValidateDumpMount(mnt *MountInfo) error {
 		}
 		return nil
 
+	case isVfatPAXFS(mnt.FSType):
+		if mnt.SubvolRoot != "" && mnt.SubvolRoot != "/" {
+			return fmt.Errorf("vfat mount %s is a directory bind mount (root=%s of %s), not a filesystem root", mnt.MountPoint, mnt.SubvolRoot, mnt.Device)
+		}
+		return nil
+
 	default:
-		return fmt.Errorf("%s is %s (Linux kerr supports ext2/ext3/ext4 via dump, xfs via xfsdump, btrfs via btrfs snapshot + GNU tar, and zfs via zfs snapshot + GNU tar)", mnt.MountPoint, mnt.FSType)
+		return fmt.Errorf("%s is %s (Linux kerr supports ext2/ext3/ext4 via dump, xfs via xfsdump, btrfs via btrfs snapshot + GNU tar, zfs via zfs snapshot + GNU tar, and vfat via builtin PAX)", mnt.MountPoint, mnt.FSType)
 	}
 }
 
@@ -534,7 +552,7 @@ func CheckLocalBaseline(cfg *Config, mnt *MountInfo, chain []SnapshotRecord) (ti
 		}
 		return baseEntry.Time, 0, true
 
-	case isSnapshotTarFS(mnt.FSType):
+	case isSnapshotTarFS(mnt.FSType), isVfatPAXFS(mnt.FSType):
 		if matched, ok := FindMatchingDumpDate(entries, mnt, baseSnap.Meta.Level, baseSnap.Meta.Timestamp); ok {
 			return matched.Time, 0, true
 		}
@@ -607,7 +625,7 @@ func ReconcileLocalBaseline(cfg *Config, mnt *MountInfo, chain []SnapshotRecord,
 	if err := PruneDumpDatesAfter(dumpDatesPath, mnt, baseLevel, refTime); err != nil {
 		return err
 	}
-	if mnt != nil && isSnapshotTarFS(mnt.FSType) {
+	if mnt != nil && (isSnapshotTarFS(mnt.FSType) || isVfatPAXFS(mnt.FSType)) {
 		entries, _ := ReadDumpDates(dumpDatesPath)
 		for _, link := range chain {
 			if _, ok := FindMatchingDumpDate(entries, mnt, link.Meta.Level, link.Meta.Timestamp); !ok {
@@ -673,7 +691,7 @@ func sweepStaleBtrfsSnapshots(cfg *Config, btrfsBin, mountPoint string) {
 }
 
 // BuildDumpPipeline constructs an ext2/3/4 `dump`/`restore` pipeline, an XFS `xfsdump`/`xfsrestore` pipeline,
-// or an atomic read-only `btrfs` / `zfs` snapshot + GNU `tar` (`pax`) pipeline using the verified baseline.
+// a `vfat` in-process PAX pipeline, or an atomic read-only `btrfs` / `zfs` snapshot + GNU `tar` (`pax`) pipeline.
 func BuildDumpPipeline(ctx context.Context, cfg *Config, mnt *MountInfo, meta ArchiveMeta, level int, refTime time.Time, fullDump bool) (*DumpPipeline, error) {
 	if err := ValidateDumpMount(mnt); err != nil {
 		return nil, err
@@ -688,6 +706,36 @@ func BuildDumpPipeline(ctx context.Context, cfg *Config, mnt *MountInfo, meta Ar
 		if f, oErr := os.OpenFile(dumpDatesFile, os.O_CREATE|os.O_RDWR, 0664); oErr == nil {
 			_ = f.Close()
 		}
+	}
+
+	if isVfatPAXFS(mnt.FSType) {
+		return &DumpPipeline{
+			DriverName: "linux-vfat-pax",
+			StreamDump: func(streamCtx context.Context, w io.Writer, countAtomic *atomic.Int64) ([]CatalogEntry, error) {
+				entries, sErr := StreamPAXSnapshot(streamCtx, mnt.MountPoint, fullDump, level, refTime, w, countAtomic)
+				if sErr != nil {
+					return nil, sErr
+				}
+				// FAT32 on-disk write timestamps use 2-second granularity (floored to even seconds).
+				// If dumpStartTime landed on an odd second, wait out that second so any subsequent
+				// post-dump file write lands on an even second strictly after dumpStartTime.
+				if meta.Timestamp.Unix()%2 != 0 {
+					nextEven := time.Unix(meta.Timestamp.Unix()+1, 20*int64(time.Millisecond))
+					if rem := time.Until(nextEven); rem > 0 {
+						timer := time.NewTimer(rem)
+						select {
+						case <-streamCtx.Done():
+							timer.Stop()
+							return nil, streamCtx.Err()
+						case <-timer.C:
+						}
+					}
+				}
+				return entries, nil
+			},
+			CatalogRoot:     mnt.MountPoint,
+			RecordDumpDates: true,
+		}, nil
 	}
 
 	if isExtDumpFS(mnt.FSType) {
@@ -906,8 +954,9 @@ func parseXfsRestoreTOCOutput(r io.Reader, mountPoint string, countAtomic *atomi
 	return entries, nil
 }
 
-// BuildRestoreCmd auto-detects XFS (`xFSdump0`), btrfs/zfs POSIX `tar` (`ustar`), or BSD/ext2-4 `dump` streams
-// from the decompressed header and constructs the non-interactive extraction command targeting stageDir.
+// BuildRestoreCmd auto-detects XFS (`xFSdump0`), btrfs/zfs/vfat POSIX `tar` (`ustar`), or BSD/ext2-4 `dump` streams
+// from the decompressed header and constructs the non-interactive extraction command targeting stageDir
+// (returning nil, nil when staging onto a FAT32/vfat filesystem so Engine extracts PAX streams in-process).
 func BuildRestoreCmd(ctx context.Context, magicHeader []byte, stageDir string, mountPoint string, markedPaths []string, fullSnapshot bool) (*exec.Cmd, error) {
 	isXFS := len(magicHeader) >= len(xfsDumpMagic) && string(magicHeader[:len(xfsDumpMagic)]) == xfsDumpMagic
 	isTar := !isXFS && isTarStream(magicHeader)
@@ -917,7 +966,7 @@ func BuildRestoreCmd(ctx context.Context, magicHeader []byte, stageDir string, m
 			switch {
 			case mnt.FSType == "xfs":
 				isXFS = true
-			case isSnapshotTarFS(mnt.FSType):
+			case isSnapshotTarFS(mnt.FSType), isVfatPAXFS(mnt.FSType):
 				isTar = true
 			}
 		}
@@ -948,8 +997,14 @@ func BuildRestoreCmd(ctx context.Context, magicHeader []byte, stageDir string, m
 	}
 
 	if isTar {
+		if isStageDirFAT(stageDir) {
+			return nil, nil
+		}
 		tarBin, err := resolveGNUTarBin()
 		if err != nil {
+			if isPAXTarStream(magicHeader) {
+				return nil, nil
+			}
 			return nil, fmt.Errorf("archive is a POSIX tar stream: %w", err)
 		}
 		args := buildTarRestoreArgs(TarGNU, stageDir, markedPaths, fullSnapshot)
@@ -984,7 +1039,7 @@ func IsBenignRestoreExit(cmd *exec.Cmd, waitErr error, stderr string, markedPath
 	return isBenignTarRestoreExit(TarGNU, cmd, waitErr, stderr, markedPaths, fullSnapshot)
 }
 
-// ProbeHostTools reports availability of ext2/3/4, XFS, Btrfs, and OpenZFS runtime tools for `kerr -S`.
+// ProbeHostTools reports availability of ext2/3/4, XFS, Btrfs, OpenZFS, and builtin PAX runtime tools for `kerr -S`.
 func ProbeHostTools() []string {
 	var lines []string
 	for _, item := range [][2]string{
@@ -1006,5 +1061,6 @@ func ProbeHostTools() []string {
 	} else {
 		lines = append(lines, fmt.Sprintf("%-11s: NOT INSTALLED (%v)", "gnu tar", err))
 	}
+	lines = append(lines, fmt.Sprintf("%-11s: READY — builtin archive/tar (vfat & cross-OS PAX)", "pax engine"))
 	return lines
 }
