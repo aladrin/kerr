@@ -31,25 +31,26 @@ Every operating system or filesystem driver in Kerr preserves four core guarante
 | **Linux** (`linux`) | `xfs` | `xfsdump(8)` + `xfsrestore(8)` | `xFSdump0` | OpenSSL or LibreSSL | `s3`, `local`, `ssh`, `ftps`/`ftp` |
 | **Linux** (`linux`) | `btrfs` (subvol root) | `btrfs subvolume snapshot -r` | POSIX `pax` (GNU `tar`) | OpenSSL or LibreSSL | `s3`, `local`, `ssh`, `ftps`/`ftp` |
 | **Linux** (`linux`) | `zfs` (dataset root) | `zfs snapshot` (`<mnt>/.zfs/snapshot/...`) | POSIX `pax` (GNU `tar`) | OpenSSL or LibreSSL | `s3`, `local`, `ssh`, `ftps`/`ftp` |
+| **Linux** (`linux`) | `vfat` (EFI / FAT32 root) | Built-in `PAX` walk + FAT 2s boundary guard | POSIX `pax` (built-in Go `archive/tar`) | OpenSSL or LibreSSL | `s3`, `local`, `ssh`, `ftps`/`ftp` |
 | **Plan 9 / 9front** (`plan9`) | `gefs` (branch mount) | `gefs` `adm/ctl` (`sync` + `snap`) + RO `%snap` mount | POSIX `pax` (built-in Go `archive/tar`) | Built-in `GoChaCha20` (`-chacha20`, OpenSSL wire-compatible) | `s3`, `local` (Disk/9P/GEFS), `ssh` (`factotum`), `ftps`/`ftp` |
 
 ---
 
 ## 3. Shared Cross-Platform Plumbing (`tar_snapshot.go`, `pax_archive.go`, `chacha_stream.go`, `posix_sys.go`, & `platform_<os>.go`)
 
-The snapshot-plus-`pax` architecture powers Btrfs, OpenZFS, HAMMER2, and Plan 9 GEFS today, and generalizes to Solaris ZFS, AIX JFS2, CephFS, GPFS, WEKA, Enterprise NAS `.snapshot` trees, APFS, OpenBSD GEFS, and Windows via five shared abstractions:
+The snapshot-plus-`pax` architecture powers Btrfs, OpenZFS, HAMMER2, Linux EFI `vfat`, and Plan 9 GEFS today, and generalizes to Solaris ZFS, AIX JFS2, CephFS, GPFS, WEKA, Enterprise NAS `.snapshot` trees, APFS, OpenBSD GEFS, and Windows via five shared abstractions:
 
 1. **Two-Dialect External `tar` Command Builder (`TarGNU` vs. `TarBSD` — Implemented in `tar_snapshot.go`):**
-  - **`TarGNU` (Linux / illumos / Solaris / AIX `gtar`):** Uses `--format=pax --numeric-owner --xattrs --xattrs-include=* --acls --sparse --no-recursion --null -T <list>` and `--quoting-style=literal -tf -`; treats exit code `2` (`Not found in archive`) as benign during selective multi-level chain restores.
-  - **`TarBSD` (FreeBSD / NetBSD / DragonFly BSD / illumos / Solaris `libarchive` `bsdtar`):** Uses `--format pax --numeric-owner --acls --xattrs --fflags --null -n -T <list> -cf -` (substituting `--mac-metadata` on `darwin`) and `--numeric-owner --same-owner -p --acls --xattrs --fflags -S -xf - -C <stageDir>`; escapes selective glob metacharacters and treats `bsdtar` exit code `1` (`Not found in archive`) as benign during selective chain restores.
+   - **`TarGNU` (Linux / illumos / Solaris / AIX `gtar`):** Uses `--format=pax --numeric-owner --xattrs --xattrs-include=* --acls --sparse --no-recursion --null -T <list>` and `--quoting-style=literal -tf -`; treats exit code `2` (`Not found in archive`) as benign during selective multi-level chain restores.
+   - **`TarBSD` (FreeBSD / NetBSD / DragonFly BSD / illumos / Solaris `libarchive` `bsdtar`):** Uses `--format pax --numeric-owner --acls --xattrs --fflags --null -n -T <list> -cf -` (substituting `--mac-metadata` on `darwin`) and `--numeric-owner --same-owner -p --acls --xattrs --fflags -S -xf - -C <stageDir>`; escapes selective glob metacharacters and treats `bsdtar` exit code `1` (`Not found in archive`) as benign during selective chain restores.
 2. **Built-In Pure-Go `PAX` Streamer & Staged Extractor (`pax_archive.go` — Implemented):**
-  - `StreamPAXSnapshot` and `ExtractPAXToStage` emit and extract standard `archive/tar` `FormatPAX` archives in-process with zero external archiver binary. Custom `KERR.plan9.*` PAX records (`mode`, `uid`, `gid`, `muid`, `qidpath`) round-trip Plan 9 `0400`, `DMAPPEND`, `DMEXCL`, and `DMTMP` attributes via `Wstat` on 9front while remaining cleanly extractable by standard GNU `tar` or `bsdtar` on Linux/BSD rescue hosts.
+   - `StreamPAXSnapshot` and `ExtractPAXToStage` emit and extract standard `archive/tar` `FormatPAX` archives in-process with zero external archiver binary. Used on 9front `gefs` (round-tripping `KERR.plan9.*` `mode`, `uid`, `gid`, `muid`, and `0400`/`DMAPPEND`/`DMEXCL` attributes via `Wstat`), OpenBSD cross-OS PAX restores, and Linux `vfat` EFI System Partitions (avoiding FAT32 `chown`/`chmod`/xattr `EPERM` failures during staged extraction while remaining extractable by standard GNU `tar` or `bsdtar` on rescue hosts).
 3. **Built-In OpenSSL-Wire-Compatible `ChaCha20` Stream Engine (`chacha_stream.go` — Implemented):**
-  - Pure-Go RFC 7539 quarter-round `EVP_chacha20` (`Salted__` + 8-byte CSPRNG salt + `PBKDF2-HMAC-SHA256` 100,000 iterations -> 32-byte key + 16-byte IV with 64-bit little-endian `iv[0:8]` counter wrap semantics), 100% bidirectional wire-compatible with `openssl enc -chacha20 -pbkdf2 -iter 100000 -salt` with zero external C or `x/crypto` dependencies.
+   - Pure-Go RFC 7539 quarter-round `EVP_chacha20` (`Salted__` + 8-byte CSPRNG salt + `PBKDF2-HMAC-SHA256` 100,000 iterations -> 32-byte key + 16-byte IV with 64-bit little-endian `iv[0:8]` counter wrap semantics), 100% bidirectional wire-compatible with `openssl enc -chacha20 -pbkdf2 -iter 100000 -salt` with zero external C or `x/crypto` dependencies.
 4. **POSIX vs. Non-POSIX Syscall & Terminal Decoupling (`posix_sys.go`, `platform_plan9.go`, & `tui.go` — Implemented):**
-  - `openbsd`, `freebsd`, `netbsd`, `dragonfly`, `illumos`, and `linux` share `posix_sys.go` (`unix.Flock`, `Fsync`, `Stat_t` nanosecond timestamps via `statTimes` / `statTimespecs`, BSD `chflags` `uchg`/`schg` staging hooks, `O_NOFOLLOW` symlink guards, `/dev/tty` `termios` ioctls, and `SIGWINCH`), while `platform_plan9.go` implements `DMEXCL` lockfiles, `syscall.Dir`/`Wstat`, `/proc/<pid>/ns` mount discovery, and `/dev/cons` + `/dev/consctl` (`rawon`) paired with a stateful buffered ANSI/CSI/SS3/UTF-8 console reader (`50ms` `ESC` disambiguation timer) in `tui.go`.
+   - `openbsd`, `freebsd`, `netbsd`, `dragonfly`, `illumos`, and `linux` share `posix_sys.go` (`unix.Flock`, `Fsync`, `Stat_t` nanosecond timestamps via `statTimes` / `statTimespecs`, BSD `chflags` `uchg`/`schg` staging hooks, `O_NOFOLLOW` symlink guards, `/dev/tty` `termios` ioctls, and `SIGWINCH`), while `platform_plan9.go` implements `DMEXCL` lockfiles, `syscall.Dir`/`Wstat`, `/proc/<pid>/ns` mount discovery, and `/dev/cons` + `/dev/consctl` (`rawon`) paired with a stateful buffered ANSI/CSI/SS3/UTF-8 console reader (`50ms` `ESC` disambiguation timer) in `tui.go`.
 5. **Commercial Unix File-Locking Adapter (`flock(2)` vs. `fcntl(F_SETLK)` — Planned for Phase 4):**
-  - `golang.org/x/sys/unix` exposes `unix.Flock` on Linux, BSDs, illumos, and macOS, whereas `GOOS=solaris` and `GOOS=aix` expose POSIX `unix.FcntlFlock` (`F_SETLK` / `F_WRLCK`). Adding a small `FcntlFlock` helper alongside `posix_sys.go` unlocks both commercial Unix targets cleanly.
+   - `golang.org/x/sys/unix` exposes `unix.Flock` on Linux, BSDs, illumos, and macOS, whereas `GOOS=solaris` and `GOOS=aix` expose POSIX `unix.FcntlFlock` (`F_SETLK` / `F_WRLCK`). Adding a small `FcntlFlock` helper alongside `posix_sys.go` unlocks both commercial Unix targets cleanly.
 
 ---
 
@@ -62,11 +63,11 @@ The snapshot-plus-`pax` architecture powers Btrfs, OpenZFS, HAMMER2, and Plan 9 
 | **Done** | **NetBSD 9/10/11** (`netbsd`) | **FFSv1/v2** (`ffs`) & **ZFS** (`zfs`) | `dump -X` (`fss(4)` snapshot) / `zfs snapshot` + RO clone | Base `dump`/`restore` & base `/bin/tar` (`TarBSD`) | **Zero (100% Base OS)** | Shipped |
 | **Done** | **DragonFly BSD** (`dragonfly`) | **HAMMER2** (`hammer2`) & **UFS1** (`ufs`) | `hammer2 snapshot` + RO PFS mount / `dump -B` | Base `bsdtar` (`TarBSD`, `--fflags`) & base `/sbin/dump` | **Zero (100% Base OS)** | Shipped |
 | **Done** | **illumos** (`illumos`) | **OpenZFS** (`zfs`) | `zfs snapshot` (`.zfs/snapshot/...`) | `bsdtar` (`TarBSD`, NFSv4 ACLs) or `gtar` (`TarGNU`) | `bsdtar` or `gtar` + OpenSSL 3 | Shipped |
-| **Done** | **Linux** (`linux`) | **ext2–4**, **XFS**, **Btrfs**, **OpenZFS** | `dump`, `xfsdump`, `btrfs snapshot -r`, `zfs snapshot` | `dump`, `xfsdump`, & GNU `tar` (`TarGNU`) | `dump`/`xfsdump`/`btrfs-progs`/`zfsutils-linux` | Shipped |
+| **Done** | **Linux** (`linux`) | **ext2–4**, **XFS**, **Btrfs**, **OpenZFS**, **vfat** | `dump`, `xfsdump`, `btrfs snapshot -r`, `zfs snapshot`, live EFI `PAX` | `dump`, `xfsdump`, GNU `tar` (`TarGNU`), & built-in `PAX` | `dump`/`xfsdump`/`btrfs-progs`/`zfsutils-linux` (`vfat`: **Zero**) | Shipped |
 | **Done** | **Plan 9 / 9front** (`plan9`) | **GEFS** (`gefs`) | `adm/ctl` (`sync` + `snap`) + `%snap` RO mount | Built-in Go `archive/tar` (`PAX`) + `GoChaCha20` | **Zero (100% Base 9front)** | Shipped |
 | **P1** | **Linux** (`linux`) | **CephFS** (`ceph`, `ceph-fuse`) | `mkdir("<mnt>/.snap/...")` + `ceph.dir.rctime` xattr prune | `TarGNU` (`--xattrs-exclude=ceph.dir.*`) | **Zero** (kernel/FUSE + base `tar`) | Very Low |
-| **P1** | **Linux** (`linux`) | **Boot / EFI & LVM2 Thin** (`vfat`, `f2fs`, `dm-thin`) | `lvcreate -s` (+ `-K` for thin LVs) or opt-in live read | `TarGNU` (`--one-file-system`) | Base `tar` (+ `lvm2` if LVM) | Very Low |
 | **P1** | **Linux** (`linux`) | **Bcachefs** (`bcachefs`) & **NILFS2** (`nilfs2`) | `bcachefs subvolume snapshot` / `mkcp -s` + RO mount | `TarGNU` (`pax`, xattrs, ACLs, sparse) | `bcachefs-tools` / `nilfs-utils` | Low |
+| **Investigate** | **Linux** (`linux`) | **LVM2 Block Snapshots** (`dm-snapshot`, `dm-thin`, `f2fs`) | `lvcreate -s` (+ `-K` for thin LVs) vs. filesystem layer | `dump`/`xfsdump` vs. `TarGNU` (`PAX`) — requires chain/VG study | `lvm2` + `tar` | Med |
 | **P4** | **Oracle Solaris 11.4** (`solaris`) | **ZFS** (`zfs`) | `/sbin/zfs snapshot` (`.zfs/snapshot/...`) | `bsdtar` (`TarBSD`) or `/usr/gnu/bin/tar` (`TarGNU`) | **Zero (Solaris 11.4 SRU 78+)** | Very Low |
 | **P4** | **IBM AIX 7.2 / 7.3** (`aix`) | **JFS2** (`jfs2` `isnapshot=yes`) | `/usr/sbin/snapshot -o snapfrom=...` (`.snapshot/...`) | GNU `tar` (`TarGNU`) + OpenSSL (`-chacha20`) | AIX Toolbox `tar` + `openssl` | Low–Med |
 | **P5** | **Linux HPC** (`linux`) | **GPFS / Storage Scale** (`gpfs`) | `mmcrsnapshot` (`.snapshots`) + `mmapplypolicy` scan | `TarGNU` + HSM offline stub skip | GPFS client (`mmfs`) | Low–Med |
@@ -82,21 +83,27 @@ The snapshot-plus-`pax` architecture powers Btrfs, OpenZFS, HAMMER2, and Plan 9 
 
 ## 5. Prioritized Implementation Phases
 
-### Phase 1: Linux Storage Completion (`zfs`, `ceph`, Boot/LVM2 Thin, `bcachefs`, `nilfs2`)
-**Goal:** Complete Linux server, cloud, CoW, and Ceph cluster coverage inside `platform_linux.go` with zero new OS build targets.
+### Phase 1: Linux Storage Completion (`zfs`, `vfat`, `ceph`, `bcachefs`, `nilfs2`, & Future LVM2 Investigation)
+**Goal:** Complete Linux server, workstation/EFI, cloud, CoW, and Ceph cluster coverage inside `platform_linux.go` with zero new OS build targets.
 
 - [x] **OpenZFS (`zfs`) — Completed:**
   - Resolve dataset name from `/proc/self/mountinfo` (`leftFields`/`rightFields` device string), rejecting snapshot mounts and subdirectory bind mounts.
   - Create atomic snapshot `zfs snapshot <dataset>@kerr_<pid>_<ns>`, trigger and read `<mount>/.zfs/snapshot/kerr_<pid>_<ns>` (distinct `st_dev` via `buildSnapshotIncrementalList` without crossing child datasets or `.zfs`), and run `zfs destroy` (with busy retry + `-d` deferred fallback and stale crash-snapshot sweep) in `Cleanup`.
+- [x] **EFI System Partition (`vfat`) — Completed:**
+  - Validate `vfat` filesystem roots (rejecting subdirectory bind mounts), stream `L0..L9` full and incremental backups in-process via `StreamPAXSnapshot` (`linux-vfat-pax`, recording baselines in `/var/lib/dumpdates` and guarding FAT32 2-second write-timestamp granularity across odd-second boundaries), advertise `StreamPAX` for cross-OS peer recovery, and extract onto `MSDOS_SUPER_MAGIC` staging directories in-process via `ExtractPAXToStage` so FAT32 restores never fail on POSIX `chown`/`chmod`/xattr operations.
 - [ ] **CephFS (`ceph` & `ceph-fuse`):**
   - Create atomic subdirectory or mount snapshot via `os.Mkdir("<mount>/.snap/.kerr_snap_...")` (honoring custom `snapdirname=` mount options if present) and remove via `os.Remove` in `Cleanup`—requiring **zero** Ceph admin keys or CLI packages on the client.
   - Read `ceph.dir.rctime` via `unix.Getxattr` during `ScanMountChanges` and incremental list generation to prune unmodified directory trees in `O(changed branches)` without flooding the Ceph MDS with `readdir`/`lstat` RPCs.
   - Exclude virtual Ceph xattrs (`--xattrs-exclude=ceph.dir.*`, `--xattrs-exclude=ceph.quota.*`) so restores to staging directories succeed cleanly.
-- [ ] **Boot / EFI (`vfat`, `/boot`, `f2fs`) & LVM2 Classic / Thin-Pool (`dm-thin`) Snapshots:**
-  - Support automatic read-only LVM2 snapshots (`lvcreate -s` for thick LVs with free VG extents, or zero-extent `lvcreate -s` + `lvchange -ay -K -pr` for **LVM2 thin-pool** LVs backing `ext4`, `xfs`, or `f2fs`), plus opt-in live `TarGNU` (`--one-file-system`) for small non-snapshotting partitions such as `/boot/efi` (`vfat`).
 - [ ] **Bcachefs (`bcachefs`) & NILFS2 (`nilfs2`):**
   - **Bcachefs:** Detect DKMS `bcachefs` mounts (Linux 6.18+ moved Bcachefs out-of-tree to DKMS) and snapshot subvolumes via `bcachefs subvolume snapshot` when `bcachefs-tools` is installed.
   - **NILFS2:** Promote an instantaneous log checkpoint to a protected snapshot via `mkcp -s`, mount read-only (`mount -t nilfs2 -r -o cp=<cno>`), stream via `TarGNU`, and unmount + `rmcp` on cleanup.
+- [ ] **LVM2 Block Snapshot Layer vs. Filesystem Layer (Future Investigation & Testing):**
+  - **Scope & Risk Note:** Currently Kerr operates purely at the filesystem layer on Linux (`dump`, `xfsdump`, `btrfs snapshot`, `zfs snapshot`, and `vfat` `PAX`), resolving `/dev/mapper/<vg>-<lv>` -> `/dev/dm-<N>` and filesystem UUIDs for `dumpdates` / `xfsdump` inventory tracking without invoking `lvcreate`. Introducing an optional LVM2 block-snapshot layer (`dm-snapshot` thick LVs and `dm-thin` thin-pool LVs) warrants dedicated investigation and isolated Vagrant testing across four design boundaries before adoption:
+    1. **Layer Precedence:** Native CoW filesystems (`btrfs`, `zfs`) sitting on LVM must always remain at the filesystem snapshot layer so mounting an LVM block snapshot never exposes duplicate `fsid` superblocks to the kernel; only non-CoW filesystems (`ext2/3/4`, `xfs`, `f2fs`) are candidates for `lvcreate -s` (`freeze_bdev()` journal quiesce).
+    2. **Thick-VG Free Extents vs. `dm-thin`:** Default Ubuntu/Debian guided LVM installations typically allocate ~100% of the VG to `root` + `swap` (leaving only a few megabytes of `VFree`), where a small thick CoW store will invalidate (`EIO`) under heavy write load during a large dump, whereas `dm-thin` (`lvcreate -s` + `lvchange -ay -K -pr`) requires zero free VG extents. Policy thresholds (`auto` fallback vs. `required` vs. `off`) need careful benchmarking.
+    3. **Stream Format Continuity & `xfsdump` UUID Semantics:** Streaming an LVM snapshot via `TarGNU` (`PAX`) unlocks cross-OS restores and avoids `xfsdump` duplicate-UUID inventory conflicts (`-o ro,norecovery,nouuid`), but cannot mix incremental levels mid-chain with live `linux-ext-dump` / `linux-xfsdump` fallback without auto-promoting to `L0`. Conversely, running native `dump(8)` against a read-only `ext4` LVM snapshot requires synthetic `dumpdates` mapping so ephemeral snapshot LV names never leak into `/var/lib/dumpdates`.
+    4. **Crash Cleanup & Stale LV Reaping:** Dead-PID `kerr_snap_<pid>_*` unmount + `lvremove -f` recovery must be validated under forced `SIGKILL` and udev/device-mapper lock contention.
 
 ---
 
@@ -182,10 +189,10 @@ The snapshot-plus-`pax` architecture powers Btrfs, OpenZFS, HAMMER2, and Plan 9 
 Running Kerr's standard Linux binary inside **WSL2** avoids rewriting `fd:3` pipes, `flock`, `0400` keyfiles, or the raw-mode TUI, splitting Windows coverage into two clean tiers:
 
 1. **WSL2 Linux Disks & `wsl --mount` Block Devices (Supported Today):**
-  - Native WSL2 `ext4`/`btrfs` virtual disks and unmounted secondary physical disks/VHDs attached via `wsl.exe --mount` work immediately with Kerr's existing Linux drivers.
+   - Native WSL2 `ext4`/`btrfs` virtual disks and unmounted secondary physical disks/VHDs attached via `wsl.exe --mount` work immediately with Kerr's existing Linux drivers.
 2. **Windows Host NTFS / ReFS Data Volumes via Elevated `drvfs` + VSS Bridge:**
-  - Invoke `powershell.exe` from an **elevated** WSL2 session to create a `ClientAccessible` VSS shadow copy, map it to an ephemeral drive letter (`diskshadow expose` on Windows Server, or `mklink /D` + `subst` on Windows 10/11), mount `mount -t drvfs -o ro <letter>: /var/db/kerr/snaps/...`, and stream via GNU `tar` (`VirtioFS` recommended in `.wslconfig`).
-  - **Scope Boundary:** Intended strictly for **Windows user/application data volumes** (`D:\Data`, project/database dumps). `drvfs` synthesizes POSIX permissions rather than preserving native NTFS SACLs/DACLs, Alternate Data Streams (ADS), or reparse points, and cannot perform bare-metal `C:\Windows` OS recovery.
+   - Invoke `powershell.exe` from an **elevated** WSL2 session to create a `ClientAccessible` VSS shadow copy, map it to an ephemeral drive letter (`diskshadow expose` on Windows Server, or `mklink /D` + `subst` on Windows 10/11), mount `mount -t drvfs -o ro <letter>: /var/db/kerr/snaps/...`, and stream via GNU `tar` (`VirtioFS` recommended in `.wslconfig`).
+   - **Scope Boundary:** Intended strictly for **Windows user/application data volumes** (`D:\Data`, project/database dumps). `drvfs` synthesizes POSIX permissions rather than preserving native NTFS SACLs/DACLs, Alternate Data Streams (ADS), or reparse points, and cannot perform bare-metal `C:\Windows` OS recovery.
 
 #### Phase 8B: Native Windows Binary (`GOOS=windows` — Deferred)
 Only pursue a standalone native `kerr.exe` if deployment environments forbid WSL2 entirely (two of its five prerequisites are already shipped via the Plan 9 port):
