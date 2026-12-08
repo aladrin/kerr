@@ -31,11 +31,12 @@ const (
 // S3Store manages S3 streaming transfers, catalog fetches, and Glacier Deep Archive thaws
 // inside the canonical "kerr/" target namespace prefix.
 type S3Store struct {
-	slot     int
-	client   *s3.Client
-	uploader *manager.Uploader
-	bucket   string
-	region   string
+	slot         int
+	client       *s3.Client
+	uploader     *manager.Uploader
+	bucket       string
+	region       string
+	archiveClass types.StorageClass
 }
 
 var _ TargetStore = (*S3Store)(nil)
@@ -122,17 +123,17 @@ func NewS3TargetStore(ctx context.Context, slot int, t TargetConfig) (*S3Store, 
 	})
 
 	return &S3Store{
-		slot:     slot,
-		client:   s3Client,
-		uploader: uploader,
-		bucket:   strings.TrimSpace(t.Bucket),
-		region:   region,
+		slot:         slot,
+		client:       s3Client,
+		uploader:     uploader,
+		bucket:       strings.TrimSpace(t.Bucket),
+		region:       region,
+		archiveClass: types.StorageClassDeepArchive,
 	}, nil
 }
 
 func (s *S3Store) Slot() int          { return s.slot }
 func (s *S3Store) Driver() string     { return TargetTypeS3 }
-func (s *S3Store) Priority() int      { return 4 }
 func (s *S3Store) BucketName() string { return s.bucket }
 
 func (s *S3Store) DisplayURI(client string) string {
@@ -144,7 +145,56 @@ func (s *S3Store) DisplayURI(client string) string {
 }
 
 func isArchiveStorageClass(sc string) bool {
-	return sc == "DEEP_ARCHIVE" || sc == "GLACIER"
+	up := strings.ToUpper(strings.TrimSpace(sc))
+	return up == "DEEP_ARCHIVE" || up == "GLACIER"
+}
+
+// ProbeReadiness performs a lightweight bounded ListObjectsV2 check (MaxKeys=16, zero object downloads)
+// to classify S3 reachability and distinguish hot/non-archive S3 stores (Rank 1) from Glacier/Deep Archive tiers (Rank 2).
+func (s *S3Store) ProbeReadiness(ctx context.Context, client string) (int, error) {
+	probeCtx, cancel := context.WithTimeout(ctx, DefaultTargetProbeTimeout)
+	defer cancel()
+
+	prefix, err := s3ClientPrefix(client)
+	if err != nil {
+		return TargetRankUnreachable, err
+	}
+	out, err := s.client.ListObjectsV2(probeCtx, &s3.ListObjectsV2Input{
+		Bucket:  aws.String(s.bucket),
+		Prefix:  aws.String(prefix),
+		MaxKeys: aws.Int32(16),
+	})
+	if err != nil {
+		return TargetRankUnreachable, fmt.Errorf("S3 readiness probe on s3://%s/%s failed: %w", s.bucket, prefix, err)
+	}
+
+	sawArchiveData := false
+	for _, obj := range out.Contents {
+		key := aws.ToString(obj.Key)
+		if !strings.HasSuffix(key, ".zst.dat") || strings.HasSuffix(key, "_list.zst.dat") {
+			continue
+		}
+		sc := string(obj.StorageClass)
+		if sc == "" {
+			sc = "STANDARD"
+		}
+		if !isArchiveStorageClass(sc) {
+			return TargetRankReadyHot, nil
+		}
+		sawArchiveData = true
+	}
+	if sawArchiveData {
+		return TargetRankReadyArchive, nil
+	}
+
+	configuredClass := string(s.archiveClass)
+	if configuredClass == "" {
+		configuredClass = string(types.StorageClassDeepArchive)
+	}
+	if isArchiveStorageClass(configuredClass) {
+		return TargetRankReadyArchive, nil
+	}
+	return TargetRankReadyHot, nil
 }
 
 // ParseRestoreHeader evaluates S3 StorageClass and x-amz-restore header into READY, THAWING, or FROZEN.
@@ -233,14 +283,18 @@ func (s *S3Store) UploadDeepArchiveStream(ctx context.Context, key string, body 
 	if err != nil {
 		return err
 	}
+	sc := s.archiveClass
+	if sc == "" {
+		sc = types.StorageClassDeepArchive
+	}
 	_, err = s.uploader.Upload(ctx, &s3.PutObjectInput{
 		Bucket:       aws.String(s.bucket),
 		Key:          aws.String(s3Key),
 		Body:         body,
-		StorageClass: types.StorageClassDeepArchive,
+		StorageClass: sc,
 	})
 	if err != nil {
-		return fmt.Errorf("multipart upload S3 DEEP_ARCHIVE %s: %w", s3Key, err)
+		return fmt.Errorf("multipart upload S3 %s %s: %w", sc, s3Key, err)
 	}
 	return nil
 }

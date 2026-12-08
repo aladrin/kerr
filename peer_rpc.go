@@ -85,11 +85,12 @@ type PrivListSnapshotsParams struct {
 	ProbeRestore bool `json:"probe_restore,omitempty"`
 }
 
-// PrivListSnapshotsResult returns an online Origin peer's snapshots and known target prefixes.
+// PrivListSnapshotsResult returns an online Origin peer's snapshots, selected 1-based target slot, and known prefixes.
 type PrivListSnapshotsResult struct {
-	Self      PeerRecord       `json:"self"`
-	Clients   []string         `json:"clients,omitempty"`
-	Snapshots []SnapshotRecord `json:"snapshots,omitempty"`
+	Self         PeerRecord       `json:"self"`
+	SelectedSlot int              `json:"selected_slot,omitempty"`
+	Clients      []string         `json:"clients,omitempty"`
+	Snapshots    []SnapshotRecord `json:"snapshots,omitempty"`
 }
 
 // PrivLoadCatalogParams requests HMAC-verified catalog decryption on an online Origin peer.
@@ -118,6 +119,78 @@ type PrivRequestThawResult struct {
 
 type privJobIDParams struct {
 	JobID string `json:"job_id"`
+}
+
+func selectAndListStoreSnapshots(
+	ctx context.Context,
+	stores []TargetStore,
+	client string,
+	knownMounts []MountInfo,
+	targetSlot int,
+	probeRestore bool,
+) ([]SnapshotRecord, []string, int, error) {
+	if len(stores) == 0 {
+		return nil, nil, max(1, targetSlot), errors.New("no target configured")
+	}
+	if targetSlot > 0 || len(stores) == 1 {
+		st := stores[0]
+		clients, _ := st.ListClients(ctx)
+		snaps, err := st.ListSnapshots(ctx, client, knownMounts, probeRestore)
+		return snaps, clients, st.Slot(), err
+	}
+
+	ranked := RankStoresByReadiness(ctx, stores, client, 0)
+	var firstErr error
+	fallbackSlot := stores[0].Slot()
+	if len(ranked) > 0 && ranked[0].Slot > 0 {
+		fallbackSlot = ranked[0].Slot
+	}
+
+	for _, r := range ranked {
+		if r.Rank == TargetRankUnreachable {
+			if firstErr == nil && r.Err != nil {
+				firstErr = r.Err
+			}
+			continue
+		}
+		clients, _ := r.Store.ListClients(ctx)
+		snaps, err := r.Store.ListSnapshots(ctx, client, knownMounts, probeRestore)
+		if err == nil {
+			return snaps, clients, r.Slot, nil
+		}
+		if firstErr == nil {
+			firstErr = err
+		}
+	}
+
+	if firstErr != nil {
+		return nil, nil, fallbackSlot, firstErr
+	}
+	st := ranked[0].Store
+	clients, _ := st.ListClients(ctx)
+	snaps, err := st.ListSnapshots(ctx, client, knownMounts, probeRestore)
+	return snaps, clients, st.Slot(), err
+}
+
+func selectStoreForThaw(ctx context.Context, stores []TargetStore, client string, targetSlot int) TargetStore {
+	if len(stores) == 0 {
+		return nil
+	}
+	if targetSlot > 0 || len(stores) == 1 {
+		return stores[0]
+	}
+	ranked := RankStoresByReadiness(ctx, stores, client, 0)
+	for _, r := range ranked {
+		if r.Store.Driver() == TargetTypeS3 && r.Rank != TargetRankUnreachable {
+			return r.Store
+		}
+	}
+	for _, r := range ranked {
+		if r.Rank != TargetRankUnreachable {
+			return r.Store
+		}
+	}
+	return ranked[0].Store
 }
 
 func writeRPCFrame(w io.Writer, v any) error {
@@ -387,34 +460,24 @@ func executePrivMethodInProcess(ctx context.Context, eng *Engine, method string,
 		}
 		mounts, _ := ListMounts()
 		selfClient := cfg.EffectiveClient()
-		seenClients := make(map[string]bool)
+		snaps, rawClients, selectedSlot, lErr := selectAndListStoreSnapshots(ctx, stores, selfClient, mounts, p.TargetSlot, p.ProbeRestore)
+		if lErr != nil {
+			return nil, lErr
+		}
+		seenClients := make(map[string]bool, len(rawClients))
 		var allClients []string
-		var snaps []SnapshotRecord
-
-		for i, st := range stores {
-			if i == 0 || p.TargetSlot > 0 {
-				if cs, cErr := st.ListClients(ctx); cErr == nil {
-					for _, c := range cs {
-						if !seenClients[c] {
-							seenClients[c] = true
-							allClients = append(allClients, c)
-						}
-					}
-				}
-			}
-			if i == 0 || p.TargetSlot > 0 {
-				list, lErr := st.ListSnapshots(ctx, selfClient, mounts, p.ProbeRestore)
-				if lErr != nil {
-					return nil, lErr
-				}
-				snaps = list
+		for _, c := range rawClients {
+			if !seenClients[c] {
+				seenClients[c] = true
+				allClients = append(allClients, c)
 			}
 		}
 		sort.Strings(allClients)
 		return PrivListSnapshotsResult{
-			Self:      selfRec,
-			Clients:   allClients,
-			Snapshots: snaps,
+			Self:         selfRec,
+			SelectedSlot: selectedSlot,
+			Clients:      allClients,
+			Snapshots:    snaps,
 		}, nil
 
 	case "priv.load_catalog":
@@ -451,10 +514,7 @@ func executePrivMethodInProcess(ctx context.Context, eng *Engine, method string,
 		if !strings.HasPrefix(strings.TrimLeft(p.DataKey, "/"), selfClient+"/") {
 			return nil, fmt.Errorf("thaw key %q does not belong to %s", p.DataKey, selfClient)
 		}
-		slot := p.TargetSlot
-		if slot <= 0 {
-			slot = 1
-		}
+		slot := max(0, p.TargetSlot)
 		stores, sErr := eng.SelectStores(ctx, slot)
 		if sErr != nil || len(stores) == 0 {
 			if sErr != nil {
@@ -462,7 +522,8 @@ func executePrivMethodInProcess(ctx context.Context, eng *Engine, method string,
 			}
 			return nil, errors.New("target store unavailable")
 		}
-		state, tErr := stores[0].RequestThaw(ctx, p.DataKey, cfg.EffectiveTier(p.Tier), DefaultRestoreDays)
+		st := selectStoreForThaw(ctx, stores, selfClient, slot)
+		state, tErr := st.RequestThaw(ctx, p.DataKey, cfg.EffectiveTier(p.Tier), DefaultRestoreDays)
 		if tErr != nil {
 			return nil, tErr
 		}
@@ -1372,8 +1433,10 @@ func (e *Engine) RotatePoolPassphrase(ctx context.Context, oldPassphrase, newPas
 // 3-ROLE CONTROLLER (`C`) -> ORIGIN (`O`) -> DESTINATION (`D`) OPERATIONS
 // ============================================================================
 
-// ListOriginSnapshots lists snapshots for `originClient` via live SSH delegation (`ONLINE`) or target/escrow fallback (`ESCROW`).
-func (e *Engine) ListOriginSnapshots(ctx context.Context, originClient string, targetSlot int, probeRestore bool) ([]SnapshotRecord, []string, string, error) {
+// ListOriginSnapshotsWithSlot lists snapshots for `originClient` via live SSH delegation (`ONLINE`)
+// or target/escrow fallback (`ESCROW`), dynamically selecting the highest-ranked ready target when `targetSlot == 0`
+// and returning the chosen 1-based slot number.
+func (e *Engine) ListOriginSnapshotsWithSlot(ctx context.Context, originClient string, targetSlot int, probeRestore bool) ([]SnapshotRecord, []string, int, string, error) {
 	cfg := e.ConfigSnapshot()
 	selfClient := cfg.EffectiveClient()
 	cleanOrigin := strings.TrimSpace(originClient)
@@ -1381,14 +1444,13 @@ func (e *Engine) ListOriginSnapshots(ctx context.Context, originClient string, t
 		stores, err := e.SelectStores(ctx, targetSlot)
 		if err != nil || len(stores) == 0 {
 			if err != nil {
-				return nil, nil, "SELF", err
+				return nil, nil, max(1, targetSlot), "SELF", err
 			}
-			return nil, nil, "SELF", errors.New("no target configured")
+			return nil, nil, max(1, targetSlot), "SELF", errors.New("no target configured")
 		}
 		mounts, _ := ListMounts()
-		clients, _ := stores[0].ListClients(ctx)
-		snaps, err := stores[0].ListSnapshots(ctx, selfClient, mounts, probeRestore)
-		return snaps, clients, "SELF", err
+		snaps, clients, selSlot, err := selectAndListStoreSnapshots(ctx, stores, selfClient, mounts, targetSlot, probeRestore)
+		return snaps, clients, selSlot, "SELF", err
 	}
 
 	reg, _ := LoadPeerRegistry(cfg)
@@ -1414,7 +1476,17 @@ func (e *Engine) ListOriginSnapshots(ctx context.Context, originClient string, t
 					_ = SavePeerRegistry(cfg, regNow)
 				}
 				peerRegMu.Unlock()
-				return res.Snapshots, res.Clients, "ONLINE", nil
+				selSlot := res.SelectedSlot
+				if selSlot <= 0 {
+					if targetSlot > 0 {
+						selSlot = targetSlot
+					} else if len(res.Snapshots) > 0 && res.Snapshots[0].TargetSlot > 0 {
+						selSlot = res.Snapshots[0].TargetSlot
+					} else {
+						selSlot = 1
+					}
+				}
+				return res.Snapshots, res.Clients, selSlot, "ONLINE", nil
 			}
 			peerRegMu.Lock()
 			if regNow, lErr := LoadPeerRegistry(cfg); lErr == nil {
@@ -1432,9 +1504,9 @@ func (e *Engine) ListOriginSnapshots(ctx context.Context, originClient string, t
 	stores, err := e.StoresForOrigin(ctx, cleanOrigin, targetSlot, nil)
 	if err != nil || len(stores) == 0 {
 		if err != nil {
-			return nil, nil, "ESCROW", err
+			return nil, nil, max(1, targetSlot), "ESCROW", err
 		}
-		return nil, nil, "ESCROW", fmt.Errorf("no target stores available for %s", cleanOrigin)
+		return nil, nil, max(1, targetSlot), "ESCROW", fmt.Errorf("no target stores available for %s", cleanOrigin)
 	}
 	var knownMounts []MountInfo
 	if reg != nil {
@@ -1447,14 +1519,19 @@ func (e *Engine) ListOriginSnapshots(ctx context.Context, originClient string, t
 			}
 		}
 	}
-	clients, _ := stores[0].ListClients(ctx)
-	snaps, err := stores[0].ListSnapshots(ctx, cleanOrigin, knownMounts, probeRestore)
+	snaps, clients, selSlot, err := selectAndListStoreSnapshots(ctx, stores, cleanOrigin, knownMounts, targetSlot, probeRestore)
 	modeBadge := "TARGET"
 	if reg != nil {
 		if _, ok := reg.Peers[cleanOrigin]; ok {
 			modeBadge = "ESCROW"
 		}
 	}
+	return snaps, clients, selSlot, modeBadge, err
+}
+
+// ListOriginSnapshots lists snapshots for `originClient` via live SSH delegation (`ONLINE`) or target/escrow fallback (`ESCROW`).
+func (e *Engine) ListOriginSnapshots(ctx context.Context, originClient string, targetSlot int, probeRestore bool) ([]SnapshotRecord, []string, string, error) {
+	snaps, clients, _, modeBadge, err := e.ListOriginSnapshotsWithSlot(ctx, originClient, targetSlot, probeRestore)
 	return snaps, clients, modeBadge, err
 }
 
@@ -1501,8 +1578,11 @@ func (e *Engine) RequestOriginThaw(ctx context.Context, snap SnapshotRecord, tar
 	cfg := e.ConfigSnapshot()
 	selfClient := cfg.EffectiveClient()
 	slot := targetSlot
-	if slot <= 0 {
-		slot = 1
+	if slot <= 0 && snap.TargetSlot > 0 {
+		slot = snap.TargetSlot
+	}
+	if slot < 0 {
+		slot = 0
 	}
 
 	if snap.Meta.Client != "" && snap.Meta.Client != selfClient {
@@ -1527,7 +1607,8 @@ func (e *Engine) RequestOriginThaw(ctx context.Context, snap SnapshotRecord, tar
 		}
 		return "", errors.New("target store unavailable")
 	}
-	return stores[0].RequestThaw(ctx, snap.Meta.DataKey, cfg.EffectiveTier(tier), DefaultRestoreDays)
+	st := selectStoreForThaw(ctx, stores, snap.Meta.Client, slot)
+	return st.RequestThaw(ctx, snap.Meta.DataKey, cfg.EffectiveTier(tier), DefaultRestoreDays)
 }
 
 // DispatchPoolRestore dispatches a 3-role (`Controller -> Origin -> Destination`) restore job locally or over SSH RPC.
