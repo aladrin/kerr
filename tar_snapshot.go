@@ -132,10 +132,16 @@ func unmountEphemeralSnapDir(umountBin, snapDir string) error {
 	if umountBin == "" || snapDir == "" {
 		return nil
 	}
+	if _, err := os.Lstat(snapDir); errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
 	var lastErr error
 	var lastMsg string
 	for attempt := 0; attempt < 3; attempt++ {
 		if attempt > 0 {
+			if _, err := os.Lstat(snapDir); errors.Is(err, os.ErrNotExist) {
+				return nil
+			}
 			time.Sleep(time.Duration(attempt*150) * time.Millisecond)
 		}
 		uCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
@@ -148,6 +154,7 @@ func unmountEphemeralSnapDir(umountBin, snapDir string) error {
 		low := strings.ToLower(msg)
 		if strings.Contains(low, "not currently mounted") ||
 			strings.Contains(low, "not mounted") ||
+			strings.Contains(low, "no mount point specified") ||
 			strings.Contains(low, "invalid argument") ||
 			strings.Contains(low, "no such file") {
 			return nil
@@ -165,7 +172,9 @@ func unmountEphemeralSnapDir(umountBin, snapDir string) error {
 	low := strings.ToLower(fMsg)
 	if strings.Contains(low, "not currently mounted") ||
 		strings.Contains(low, "not mounted") ||
-		strings.Contains(low, "invalid argument") {
+		strings.Contains(low, "no mount point specified") ||
+		strings.Contains(low, "invalid argument") ||
+		strings.Contains(low, "no such file") {
 		return nil
 	}
 	if lastMsg != "" {
@@ -350,6 +359,10 @@ func sweepStaleHAMMER2Snapshots(cfg *Config, hammer2Bin, umountBin, mountPoint, 
 }
 
 func buildSnapshotIncrementalList(snapDir string, since time.Time, dbDir string) (string, error) {
+	return buildSnapshotIncrementalListWithSkip(snapDir, since, dbDir, "")
+}
+
+func buildSnapshotIncrementalListWithSkip(snapDir string, since time.Time, dbDir string, extraSkipName string) (string, error) {
 	var rootStat unix.Stat_t
 	// Traverse trailing "/." so OpenZFS `.zfs/snapshot/<name>` automounts cross into the mounted snapshot st_dev.
 	snapRootDot := strings.TrimRight(snapDir, "/") + "/."
@@ -357,6 +370,7 @@ func buildSnapshotIncrementalList(snapDir string, since time.Time, dbDir string)
 		return "", fmt.Errorf("stat snapshot root %s: %w", snapDir, err)
 	}
 	snapDevID := uint64(rootStat.Dev)
+	extraSkipName = strings.Trim(strings.TrimSpace(extraSkipName), "/")
 
 	if err := os.MkdirAll(dbDir, 0700); err != nil {
 		return "", fmt.Errorf("mkdir db dir %s: %w", dbDir, err)
@@ -413,6 +427,7 @@ func buildSnapshotIncrementalList(snapDir string, since time.Time, dbDir string)
 			if name == ".zfs" ||
 				name == ".snap" ||
 				name == ".kerr_snaps" ||
+				(extraSkipName != "" && name == extraSkipName) ||
 				strings.HasPrefix(name, ".kerr_stage_") ||
 				strings.HasPrefix(name, ".kerr_btrfs_snap_") ||
 				strings.HasPrefix(name, "xfsrestorehousekeeping") {
@@ -476,9 +491,13 @@ func buildSnapshotIncrementalList(snapDir string, since time.Time, dbDir string)
 }
 
 func buildTarDumpArgs(dialect TarDialect, incListPath string, fullDump bool, level int) []string {
+	return buildTarDumpArgsWithExcludes(dialect, incListPath, fullDump, level)
+}
+
+func buildTarDumpArgsWithExcludes(dialect TarDialect, incListPath string, fullDump bool, level int, extraExcludes ...string) []string {
 	if dialect == TarBSD {
 		if fullDump || level == 0 {
-			return []string{
+			args := []string{
 				"--format", "pax",
 				"--numeric-owner",
 				"--acls",
@@ -491,9 +510,15 @@ func buildTarDumpArgs(dialect TarDialect, incListPath string, fullDump bool, lev
 				"--exclude", "./.kerr_stage_*",
 				"--exclude", "./.kerr_btrfs_snap_*",
 				"--exclude", "./xfsrestorehousekeeping*",
-				"-cf", "-",
-				".",
 			}
+			for _, ex := range extraExcludes {
+				ex = strings.Trim(strings.TrimSpace(ex), "/")
+				if ex != "" {
+					args = append(args, "--exclude", "./"+ex, "--exclude", ex)
+				}
+			}
+			args = append(args, "-cf", "-", ".")
+			return args
 		}
 		return []string{
 			"--format", "pax",
@@ -509,30 +534,39 @@ func buildTarDumpArgs(dialect TarDialect, incListPath string, fullDump bool, lev
 	}
 
 	if fullDump || level == 0 {
-		return []string{
+		args := []string{
 			"--format=pax",
 			"--numeric-owner",
 			"--xattrs",
 			"--xattrs-include=*",
+			"--xattrs-exclude=ceph.*",
 			"--acls",
 			"--sparse",
 			"--one-file-system",
 			"--warning=no-file-ignored",
 			"--exclude=./.zfs",
 			"--exclude=./.snap",
+			"--exclude=.snap",
 			"--exclude=.kerr_snaps",
 			"--exclude=./.kerr_stage_*",
 			"--exclude=./.kerr_btrfs_snap_*",
 			"--exclude=./xfsrestorehousekeeping*",
-			"-cf", "-",
-			".",
 		}
+		for _, ex := range extraExcludes {
+			ex = strings.Trim(strings.TrimSpace(ex), "/")
+			if ex != "" && ex != ".snap" {
+				args = append(args, "--exclude=./"+ex, "--exclude="+ex)
+			}
+		}
+		args = append(args, "-cf", "-", ".")
+		return args
 	}
 	return []string{
 		"--format=pax",
 		"--numeric-owner",
 		"--xattrs",
 		"--xattrs-include=*",
+		"--xattrs-exclude=ceph.*",
 		"--acls",
 		"--sparse",
 		"--no-recursion",
@@ -579,6 +613,7 @@ func buildTarRestoreArgs(dialect TarDialect, stageDir string, markedPaths []stri
 		"--numeric-owner",
 		"--xattrs",
 		"--xattrs-include=*",
+		"--xattrs-exclude=ceph.*",
 		"--acls",
 		"--delay-directory-restore",
 		"--no-wildcards",
@@ -845,6 +880,11 @@ func buildHAMMER2TarDumpPipeline(
 }
 
 func parseTarTOCOutput(r io.Reader, catalogRoot string, countAtomic *atomic.Int64) ([]CatalogEntry, error) {
+	return parseTarTOCOutputWithSkip(r, catalogRoot, countAtomic, "")
+}
+
+func parseTarTOCOutputWithSkip(r io.Reader, catalogRoot string, countAtomic *atomic.Int64, extraSkipName string) ([]CatalogEntry, error) {
+	extraSkipName = strings.Trim(strings.TrimSpace(extraSkipName), "/")
 	var entries []CatalogEntry
 	seen := make(map[string]struct{})
 	br := bufio.NewReaderSize(r, 128*1024)
@@ -861,11 +901,18 @@ func parseTarTOCOutput(r io.Reader, catalogRoot string, countAtomic *atomic.Int6
 				rel := strings.TrimPrefix(clean, "./")
 				rel = strings.TrimLeft(rel, "/")
 				rel = strings.TrimRight(rel, "/")
-				if rel != "" && rel != "." &&
+				skipCustom := extraSkipName != "" &&
+					(rel == extraSkipName ||
+						strings.HasPrefix(rel, extraSkipName+"/") ||
+						strings.HasSuffix(rel, "/"+extraSkipName) ||
+						strings.Contains(rel, "/"+extraSkipName+"/"))
+				if !skipCustom && rel != "" && rel != "." &&
 					rel != ".zfs" &&
 					!strings.HasPrefix(rel, ".zfs/") &&
 					rel != ".snap" &&
 					!strings.HasPrefix(rel, ".snap/") &&
+					!strings.HasSuffix(rel, "/.snap") &&
+					!strings.Contains(rel, "/.snap/") &&
 					rel != ".kerr_snaps" &&
 					!strings.HasPrefix(rel, ".kerr_snaps/") &&
 					!strings.Contains(rel, "/.kerr_snaps/") &&

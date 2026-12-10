@@ -324,7 +324,7 @@ func StreamFamilyForMount(goos, fsType string) string {
 	switch fs {
 	case "zfs", "btrfs", "hammer2", "gefs":
 		return StreamPAX
-	case "vfat":
+	case "vfat", "nilfs2", "ceph", "fuse.ceph-fuse":
 		if osName == "linux" {
 			return StreamPAX
 		}

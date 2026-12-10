@@ -34,6 +34,12 @@ const (
 	recommendedPeerUser = "_kerr"
 )
 
+// Optional platform-specific filesystem scan hooks (wired by platform_linux.go for CephFS syncfs + ceph.dir.rctime pruning).
+var (
+	platformFlushMountForScan     func(mnt *MountInfo)
+	platformSubtreeUnchangedSince func(fsType, dirPath string, since time.Time) bool
+)
+
 // FileLock wraps an exclusive non-blocking flock(2) handle.
 type FileLock struct {
 	file *os.File
@@ -301,8 +307,12 @@ func terminateWorkerProcessGroup(pid int) error {
 }
 
 // ScanMountChanges walks mnt.MountPoint without crossing filesystem/subvolume/dataset boundaries (-xdev),
-// checking both mtime and ctime against since to match dump(8)/xfsdump(8) incremental semantics.
+// checking both mtime and ctime against since to match dump(8)/xfsdump(8) incremental semantics
+// (and pruning untouched CephFS subtrees via ceph.dir.rctime when available).
 func ScanMountChanges(mnt *MountInfo, since time.Time, fullDump bool) (bool, int64, error) {
+	if platformFlushMountForScan != nil {
+		platformFlushMountForScan(mnt)
+	}
 	var rootStat unix.Stat_t
 	if err := unix.Lstat(mnt.MountPoint, &rootStat); err != nil {
 		return false, 0, fmt.Errorf("lstat %s: %w", mnt.MountPoint, err)
@@ -310,6 +320,11 @@ func ScanMountChanges(mnt *MountInfo, since time.Time, fullDump bool) (bool, int
 	devID := uint64(rootStat.Dev)
 	changed := fullDump
 	var totalBytes int64
+
+	cephSnapDir := ""
+	if mnt.FSType == "ceph" || mnt.FSType == "fuse.ceph-fuse" {
+		cephSnapDir = mnt.CephSnapDirName()
+	}
 
 	var walkDir func(dir string) error
 	walkDir = func(dir string) error {
@@ -329,6 +344,7 @@ func ScanMountChanges(mnt *MountInfo, since time.Time, fullDump bool) (bool, int
 		for _, name := range names {
 			if name == ".zfs" ||
 				name == ".kerr_snaps" ||
+				(cephSnapDir != "" && name == cephSnapDir) ||
 				(name == ".snap" && dir == mnt.MountPoint && (mnt.FSType == "ufs" || mnt.FSType == "ffs")) ||
 				strings.HasPrefix(name, ".kerr_stage_") ||
 				strings.HasPrefix(name, ".kerr_btrfs_snap_") ||
@@ -357,6 +373,11 @@ func ScanMountChanges(mnt *MountInfo, since time.Time, fullDump bool) (bool, int
 				}
 			}
 			if ftype == unix.S_IFDIR {
+				if !fullDump && !entryChanged && !since.IsZero() &&
+					platformSubtreeUnchangedSince != nil &&
+					platformSubtreeUnchangedSince(mnt.FSType, fullPath, since) {
+					continue
+				}
 				if err := walkDir(fullPath); err != nil {
 					return err
 				}

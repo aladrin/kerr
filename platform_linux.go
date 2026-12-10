@@ -12,8 +12,10 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -29,7 +31,64 @@ const (
 
 	xfsDumpMagic       = "xFSdump0"
 	btrfsSubvolRootIno = 256
+	cephRctimeSkewPad  = 2 * time.Second
 )
+
+func init() {
+	platformFlushMountForScan = flushLinuxMountForScan
+	platformSubtreeUnchangedSince = isLinuxSubtreeUnchangedSince
+}
+
+var (
+	kernelVerOnce  sync.Once
+	kernelMajorVer int
+	kernelMinorVer int
+)
+
+func parseLinuxKernelMajorMinor(release string) (int, int, bool) {
+	s := strings.TrimSpace(release)
+	if s == "" {
+		return 0, 0, false
+	}
+	parts := strings.SplitN(s, ".", 3)
+	if len(parts) < 2 {
+		return 0, 0, false
+	}
+	maj, err := strconv.Atoi(parts[0])
+	if err != nil || maj <= 0 {
+		return 0, 0, false
+	}
+	minPart := parts[1]
+	digits := 0
+	for digits < len(minPart) && minPart[digits] >= '0' && minPart[digits] <= '9' {
+		digits++
+	}
+	if digits == 0 {
+		return 0, 0, false
+	}
+	minV, err := strconv.Atoi(minPart[:digits])
+	if err != nil || minV < 0 {
+		return 0, 0, false
+	}
+	return maj, minV, true
+}
+
+func linuxKernelAtLeast(wantMajor, wantMinor int) bool {
+	kernelVerOnce.Do(func() {
+		var uts unix.Utsname
+		if err := unix.Uname(&uts); err == nil {
+			rel := unix.ByteSliceToString(uts.Release[:])
+			if maj, minV, ok := parseLinuxKernelMajorMinor(rel); ok {
+				kernelMajorVer = maj
+				kernelMinorVer = minV
+			}
+		}
+	})
+	if kernelMajorVer != wantMajor {
+		return kernelMajorVer > wantMajor
+	}
+	return kernelMinorVer >= wantMinor
+}
 
 func getTermios(fd int) (*unix.Termios, error) {
 	return unix.IoctlGetTermios(fd, unix.TCGETS)
@@ -110,6 +169,30 @@ func resolveGNUTarBin() (string, error) {
 		return "", fmt.Errorf("%s is not GNU tar (install GNU tar package)", lastFound)
 	}
 	return "", errors.New("tar binary not found in system paths")
+}
+
+func resolveNILFS2Bins() (mkcpBin, lscpBin, chcpBin, mountBin, umountBin string, err error) {
+	mkcpBin, err = resolveSysBin("mkcp")
+	if err != nil {
+		return "", "", "", "", "", fmt.Errorf("nilfs-tools / nilfs-utils required: %w", err)
+	}
+	lscpBin, err = resolveSysBin("lscp")
+	if err != nil {
+		return "", "", "", "", "", fmt.Errorf("nilfs-tools / nilfs-utils required: %w", err)
+	}
+	chcpBin, err = resolveSysBin("chcp")
+	if err != nil {
+		return "", "", "", "", "", fmt.Errorf("nilfs-tools / nilfs-utils required: %w", err)
+	}
+	mountBin, err = resolveSysBin("mount")
+	if err != nil {
+		return "", "", "", "", "", err
+	}
+	umountBin, err = resolveSysBin("umount")
+	if err != nil {
+		return "", "", "", "", "", err
+	}
+	return mkcpBin, lscpBin, chcpBin, mountBin, umountBin, nil
 }
 
 // ResolveSSLRuntime locates and validates either LibreSSL or OpenSSL on Linux,
@@ -222,6 +305,41 @@ func unescapeMountField(s string) string {
 	return out.String()
 }
 
+// mergeLinuxMountOptions combines per-mount VFS options (leftFields[5]) and per-superblock options
+// (rightFields[2], such as nilfs2 `cp=<cno>` or ceph `snapdirname=<dir>`), preserving effective `ro` state.
+func mergeLinuxMountOptions(vfsOpts, sbOpts string) string {
+	var tokens []string
+	hasRO := false
+	for _, src := range []string{vfsOpts, sbOpts} {
+		for _, raw := range strings.Split(src, ",") {
+			tok := strings.TrimSpace(raw)
+			if tok == "" {
+				continue
+			}
+			if tok == "ro" {
+				hasRO = true
+			}
+			tokens = append(tokens, tok)
+		}
+	}
+	seen := make(map[string]bool, len(tokens))
+	out := make([]string, 0, len(tokens))
+	if hasRO {
+		seen["ro"] = true
+		out = append(out, "ro")
+	}
+	for _, tok := range tokens {
+		if hasRO && tok == "rw" {
+			continue
+		}
+		if !seen[tok] {
+			seen[tok] = true
+			out = append(out, tok)
+		}
+	}
+	return strings.Join(out, ",")
+}
+
 func loadLinuxUUIDMap() map[string]string {
 	uuidByCanon := make(map[string]string)
 	entries, err := os.ReadDir("/dev/disk/by-uuid")
@@ -237,7 +355,7 @@ func loadLinuxUUIDMap() map[string]string {
 	return uuidByCanon
 }
 
-// ListMounts parses Linux `/proc/self/mountinfo` and resolves LVM/mapper/UUID symlinks and ZFS datasets.
+// ListMounts parses Linux `/proc/self/mountinfo` and resolves LVM/mapper/UUID symlinks, ZFS datasets, and superblock options.
 func ListMounts() ([]MountInfo, error) {
 	raw, err := os.ReadFile("/proc/self/mountinfo")
 	if err != nil {
@@ -264,9 +382,14 @@ func ListMounts() ([]MountInfo, error) {
 
 		subvolRoot := filepath.Clean(unescapeMountField(leftFields[3]))
 		mntPoint := filepath.Clean(unescapeMountField(leftFields[4]))
-		mntOpts := leftFields[5]
+		vfsOpts := unescapeMountField(leftFields[5])
 		fsType := unescapeMountField(rightFields[0])
 		dev := unescapeMountField(rightFields[1])
+		sbOpts := ""
+		if len(rightFields) >= 3 {
+			sbOpts = unescapeMountField(rightFields[2])
+		}
+		mntOpts := mergeLinuxMountOptions(vfsOpts, sbOpts)
 
 		canonDev := dev
 		if strings.HasPrefix(dev, "/dev/") {
@@ -306,9 +429,17 @@ func isExtDumpFS(fsType string) bool {
 	}
 }
 
+func isCephFS(fsType string) bool {
+	return fsType == "ceph" || fsType == "fuse.ceph-fuse"
+}
+
+func isNILFS2FS(fsType string) bool {
+	return fsType == "nilfs2"
+}
+
 func isSnapshotTarFS(fsType string) bool {
 	switch fsType {
-	case "btrfs", "zfs":
+	case "btrfs", "zfs", "nilfs2", "ceph", "fuse.ceph-fuse":
 		return true
 	default:
 		return false
@@ -327,8 +458,102 @@ func isStageDirFAT(stageDir string) bool {
 	return int64(stfs.Type) == int64(unix.MSDOS_SUPER_MAGIC)
 }
 
+// cephDeviceMountPath extracts the remote CephFS subtree path from a kernel ceph device string
+// (`mon1:6789,mon2:6789:/sub/path` or `client@fsid.fsname=/sub/path`).
+func cephDeviceMountPath(dev string) string {
+	s := strings.TrimSpace(dev)
+	if s == "" {
+		return ""
+	}
+	if eq := strings.LastIndexByte(s, '='); eq >= 0 && eq+1 < len(s) && s[eq+1] == '/' {
+		return filepath.Clean(s[eq+1:])
+	}
+	if idx := strings.LastIndex(s, ":/"); idx >= 0 {
+		return filepath.Clean(s[idx+1:])
+	}
+	return ""
+}
+
+func pathContainsSnapComponent(p, snapDirName string) bool {
+	clean := strings.Trim(filepath.Clean(strings.TrimSpace(p)), "/")
+	if clean == "" || clean == "." {
+		return false
+	}
+	for _, seg := range strings.Split(clean, "/") {
+		if seg == ".snap" || (snapDirName != "" && seg == snapDirName) {
+			return true
+		}
+	}
+	return false
+}
+
+func flushLinuxMountForScan(mnt *MountInfo) {
+	if mnt == nil || !isCephFS(mnt.FSType) {
+		return
+	}
+	if f, err := os.Open(mnt.MountPoint); err == nil {
+		_ = unix.Syncfs(int(f.Fd()))
+		_ = f.Close()
+	}
+}
+
+func parseCephRctime(raw string) (time.Time, bool) {
+	s := strings.Trim(raw, " \t\r\n\x00")
+	if s == "" {
+		return time.Time{}, false
+	}
+	secPart, fracPart, hasDot := strings.Cut(s, ".")
+	sec, err := strconv.ParseInt(secPart, 10, 64)
+	if err != nil || sec <= 0 {
+		return time.Time{}, false
+	}
+	var nsec int64
+	if hasDot && fracPart != "" {
+		if len(fracPart) > 9 {
+			return time.Time{}, false
+		}
+		for i := 0; i < len(fracPart); i++ {
+			if fracPart[i] < '0' || fracPart[i] > '9' {
+				return time.Time{}, false
+			}
+		}
+		padded := fracPart + strings.Repeat("0", 9-len(fracPart))
+		v, pErr := strconv.ParseInt(padded, 10, 64)
+		if pErr != nil || v < 0 {
+			return time.Time{}, false
+		}
+		nsec = v
+	}
+	return time.Unix(sec, nsec), true
+}
+
+func readCephDirRctime(dirPath string) (time.Time, bool) {
+	var buf [64]byte
+	n, err := unix.Getxattr(dirPath, "ceph.dir.rctime", buf[:])
+	if err != nil || n <= 0 {
+		return time.Time{}, false
+	}
+	return parseCephRctime(string(buf[:n]))
+}
+
+func isLinuxSubtreeUnchangedSince(fsType, dirPath string, since time.Time) bool {
+	if since.IsZero() || !isCephFS(fsType) {
+		return false
+	}
+	// Kernel ceph acquired VXATTR_FLAG_RSTAT (forcing fresh MDS rstat getattr on getxattr) in Linux 6.1+.
+	if fsType == "ceph" && !linuxKernelAtLeast(6, 2) {
+		return false
+	}
+	rctime, ok := readCephDirRctime(dirPath)
+	if !ok {
+		return false
+	}
+	return rctime.Add(cephRctimeSkewPad).Before(since)
+}
+
 // ValidateDumpMount verifies the Linux mountpoint uses ext2/ext3/ext4, xfs, btrfs (subvolume root),
-// zfs (dataset root), or vfat (filesystem root) and that the required runtime tools are installed.
+// zfs (dataset root), nilfs2 (live filesystem root), ceph / fuse.ceph-fuse (CephFS root or subtree mount),
+// or vfat (filesystem root) and that the required runtime tools are installed.
 func ValidateDumpMount(mnt *MountInfo) error {
 	if mnt == nil {
 		return errors.New("nil mount info")
@@ -393,6 +618,52 @@ func ValidateDumpMount(mnt *MountInfo) error {
 		}
 		return nil
 
+	case isNILFS2FS(mnt.FSType):
+		if cpVal, hasCP := mnt.MountOptionValue("cp"); hasCP {
+			return fmt.Errorf("nilfs2 mount %s (cp=%s) is a read-only snapshot mount, not a live filesystem", mnt.MountPoint, cpVal)
+		}
+		if mnt.SubvolRoot != "" && mnt.SubvolRoot != "/" {
+			return fmt.Errorf("nilfs2 mount %s is a directory bind mount (root=%s of %s), not a filesystem root", mnt.MountPoint, mnt.SubvolRoot, mnt.Device)
+		}
+		if mnt.HasMountOption("ro") {
+			return fmt.Errorf("nilfs2 mount %s is mounted read-only (mkcp -s snapshot promotion requires a read-write mount)", mnt.MountPoint)
+		}
+		if _, _, _, _, _, err := resolveNILFS2Bins(); err != nil {
+			return fmt.Errorf("nilfs2 filesystem %s: %w", mnt.MountPoint, err)
+		}
+		if _, err := resolveGNUTarBin(); err != nil {
+			return fmt.Errorf("nilfs2 filesystem %s requires GNU tar: %w", mnt.MountPoint, err)
+		}
+		return nil
+
+	case isCephFS(mnt.FSType):
+		snapDirName := mnt.CephSnapDirName()
+		devPath := cephDeviceMountPath(mnt.Device)
+		if pathContainsSnapComponent(devPath, snapDirName) ||
+			pathContainsSnapComponent(mnt.SubvolRoot, snapDirName) ||
+			pathContainsSnapComponent(mnt.MountPoint, snapDirName) {
+			return fmt.Errorf("cephfs mount %s (%s) is a read-only snapshot mount, not a live CephFS tree", mnt.MountPoint, mnt.Device)
+		}
+		if mnt.FSType == "ceph" {
+			if devPath == "" {
+				return fmt.Errorf("cephfs mount %s has invalid device specification %q", mnt.MountPoint, mnt.Device)
+			}
+			if mnt.SubvolRoot != "" && mnt.SubvolRoot != "/" && mnt.SubvolRoot != devPath {
+				return fmt.Errorf("cephfs mount %s is a directory bind mount (root=%s of %s), not a CephFS mount root", mnt.MountPoint, mnt.SubvolRoot, mnt.Device)
+			}
+		} else {
+			if mnt.SubvolRoot != "" && mnt.SubvolRoot != "/" {
+				return fmt.Errorf("ceph-fuse mount %s is a directory bind mount (root=%s), not a CephFS mount root", mnt.MountPoint, mnt.SubvolRoot)
+			}
+		}
+		if mnt.HasMountOption("ro") {
+			return fmt.Errorf("cephfs mount %s is mounted read-only (creating %s snapshots requires a read-write mount)", mnt.MountPoint, snapDirName)
+		}
+		if _, err := resolveGNUTarBin(); err != nil {
+			return fmt.Errorf("cephfs filesystem %s requires GNU tar: %w", mnt.MountPoint, err)
+		}
+		return nil
+
 	case isVfatPAXFS(mnt.FSType):
 		if mnt.SubvolRoot != "" && mnt.SubvolRoot != "/" {
 			return fmt.Errorf("vfat mount %s is a directory bind mount (root=%s of %s), not a filesystem root", mnt.MountPoint, mnt.SubvolRoot, mnt.Device)
@@ -400,7 +671,7 @@ func ValidateDumpMount(mnt *MountInfo) error {
 		return nil
 
 	default:
-		return fmt.Errorf("%s is %s (Linux kerr supports ext2/ext3/ext4 via dump, xfs via xfsdump, btrfs via btrfs snapshot + GNU tar, zfs via zfs snapshot + GNU tar, and vfat via builtin PAX)", mnt.MountPoint, mnt.FSType)
+		return fmt.Errorf("%s is %s (Linux kerr supports ext2/ext3/ext4 via dump, xfs via xfsdump, btrfs/zfs/nilfs2/cephfs via snapshot + GNU tar, and vfat via builtin PAX)", mnt.MountPoint, mnt.FSType)
 	}
 }
 
@@ -690,8 +961,611 @@ func sweepStaleBtrfsSnapshots(cfg *Config, btrfsBin, mountPoint string) {
 	}
 }
 
+// ============================================================================
+// NILFS2 CONTINUOUS-SNAPSHOT CHECKPOINT DRIVER (`linux-nilfs2-tar`)
+// ============================================================================
+
+func parseNILFS2SnapshotCNOs(out []byte) []uint64 {
+	var cnos []uint64
+	seen := make(map[uint64]bool)
+	sc := bufio.NewScanner(bytes.NewReader(out))
+	for sc.Scan() {
+		fields := strings.Fields(sc.Text())
+		if len(fields) < 4 {
+			continue
+		}
+		cno, err := strconv.ParseUint(fields[0], 10, 64)
+		if err != nil || cno == 0 {
+			continue
+		}
+		isSnap := fields[3] == "ss"
+		if !isSnap {
+			for _, f := range fields[1:] {
+				if f == "ss" {
+					isSnap = true
+					break
+				}
+			}
+		}
+		if isSnap && !seen[cno] {
+			seen[cno] = true
+			cnos = append(cnos, cno)
+		}
+	}
+	sort.Slice(cnos, func(i, j int) bool { return cnos[i] < cnos[j] })
+	return cnos
+}
+
+func listNILFS2Snapshots(ctx context.Context, lscpBin, dev string) ([]uint64, error) {
+	lCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(lCtx, lscpBin, "-s", dev).CombinedOutput()
+	if err != nil {
+		return nil, fmt.Errorf("lscp -s %s: %w (%s)", dev, err, strings.TrimSpace(string(out)))
+	}
+	return parseNILFS2SnapshotCNOs(out), nil
+}
+
+func parseNILFS2LeaseName(name string) (pid int, snapShort string, cno uint64, ok bool) {
+	if !strings.HasPrefix(name, "nilfs2_") || !strings.HasSuffix(name, ".lease") {
+		return 0, "", 0, false
+	}
+	core := strings.TrimSuffix(strings.TrimPrefix(name, "nilfs2_"), ".lease")
+	parts := strings.Split(core, "_")
+	if len(parts) != 3 {
+		return 0, "", 0, false
+	}
+	pVal, err := strconv.Atoi(parts[0])
+	if err != nil || pVal <= 0 {
+		return 0, "", 0, false
+	}
+	if _, err := strconv.ParseInt(parts[1], 10, 64); err != nil {
+		return 0, "", 0, false
+	}
+	cVal, err := strconv.ParseUint(parts[2], 10, 64)
+	if err != nil || cVal == 0 {
+		return 0, "", 0, false
+	}
+	return pVal, "kerr_" + parts[0] + "_" + parts[1], cVal, true
+}
+
+func countWritableNILFS2Mounts() int {
+	mounts, err := ListMounts()
+	if err != nil {
+		return 0
+	}
+	seenDevs := make(map[string]bool)
+	for _, m := range mounts {
+		if m.FSType != "nilfs2" || m.HasMountOption("ro") {
+			continue
+		}
+		if _, hasCP := m.MountOptionValue("cp"); hasCP {
+			continue
+		}
+		d := m.CanonicalDevice
+		if d == "" {
+			d = m.Device
+		}
+		if d != "" {
+			seenDevs[d] = true
+		}
+	}
+	return len(seenDevs)
+}
+
+func syncNILFS2Checkpoint(mkcpBin, dev string) {
+	if mkcpBin == "" {
+		return
+	}
+	sCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	_, err := exec.CommandContext(sCtx, mkcpBin, dev).CombinedOutput()
+	cancel()
+	if err != nil && countWritableNILFS2Mounts() == 1 {
+		fCtx, fCancel := context.WithTimeout(context.Background(), 15*time.Second)
+		_, _ = exec.CommandContext(fCtx, mkcpBin).CombinedOutput()
+		fCancel()
+	}
+}
+
+func demoteNILFS2Snapshot(mkcpBin, chcpBin, dev string, cno uint64) error {
+	if chcpBin == "" || cno == 0 {
+		return nil
+	}
+	cnoStr := strconv.FormatUint(cno, 10)
+	var lastErr error
+	var lastMsg string
+
+	for attempt := 0; attempt < 5; attempt++ {
+		if attempt > 0 {
+			// Linux fs/nilfs2/super.c (nilfs_checkpoint_is_mounted) rejects ss->cp demotion with EBUSY
+			// while cno >= nilfs_last_cno(nilfs). Promoting cno via `mkcp -s` dirties cpfile without
+			// constructing segment cno+1 until segctord's 5s timer fires; running plain `mkcp` issues
+			// NILFS_IOCTL_SYNC to flush segment cno+1 and advance ns_last_cno past cno immediately.
+			syncNILFS2Checkpoint(mkcpBin, dev)
+			if attempt > 1 {
+				time.Sleep(time.Duration((attempt-1)*150) * time.Millisecond)
+			}
+		}
+
+		dCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		out, err := exec.CommandContext(dCtx, chcpBin, "cp", dev, cnoStr).CombinedOutput()
+		cancel()
+		if err == nil {
+			return nil
+		}
+		lastErr = err
+		lastMsg = strings.TrimSpace(string(out))
+		low := strings.ToLower(lastMsg)
+		if !strings.Contains(low, "cannot open") &&
+			(strings.Contains(low, "no checkpoint") ||
+				strings.Contains(low, "nonexistent") ||
+				strings.Contains(low, "no such") ||
+				strings.Contains(low, "not found")) {
+			return nil
+		}
+
+		// Work around nilfs-utils 2.2.12–2.2.14 chcp explicit-device argument regression when unambiguous.
+		if countWritableNILFS2Mounts() == 1 {
+			fCtx, fCancel := context.WithTimeout(context.Background(), 15*time.Second)
+			fOut, fErr := exec.CommandContext(fCtx, chcpBin, "cp", cnoStr).CombinedOutput()
+			fCancel()
+			if fErr == nil {
+				return nil
+			}
+			fMsg := strings.TrimSpace(string(fOut))
+			if fMsg != "" {
+				lastMsg = fMsg
+				low = strings.ToLower(lastMsg)
+			}
+		}
+
+		if !strings.Contains(low, "busy") {
+			break
+		}
+	}
+	return fmt.Errorf("chcp cp %s %d: %w (%s)", dev, cno, lastErr, lastMsg)
+}
+
+func destroyNILFS2Snapshot(mkcpBin, chcpBin, umountBin, dev string, cno uint64, snapDir, leasePath string) error {
+	uErr := unmountEphemeralSnapDir(umountBin, snapDir)
+	if snapDir != "" {
+		_ = os.Remove(snapDir)
+	}
+	cErr := demoteNILFS2Snapshot(mkcpBin, chcpBin, dev, cno)
+	if uErr == nil && cErr == nil && leasePath != "" {
+		_ = os.Remove(leasePath)
+	}
+	if uErr != nil {
+		return uErr
+	}
+	return cErr
+}
+
+func sweepStaleNILFS2Snapshots(cfg *Config, mkcpBin, chcpBin, umountBin, dev, dbDir string) {
+	snapsBase := filepath.Clean(filepath.Join(dbDir, ".kerr_snaps"))
+	if mounts, err := ListMounts(); err == nil {
+		prefix := snapsBase + "/"
+		for _, m := range mounts {
+			if m.FSType != "nilfs2" || !strings.HasPrefix(m.MountPoint, prefix) {
+				continue
+			}
+			shortName := filepath.Base(m.MountPoint)
+			pid, ok := parseKerrSnapPID(shortName, "kerr_")
+			if !ok || isProcessAliveKerr(pid) {
+				continue
+			}
+			if uErr := unmountEphemeralSnapDir(umountBin, m.MountPoint); uErr == nil {
+				_ = os.Remove(m.MountPoint)
+				Logf(cfg, "unmounted stale nilfs2 snapshot mount %s", m.MountPoint)
+			}
+		}
+	}
+
+	entries, err := os.ReadDir(snapsBase)
+	if err == nil {
+		for _, de := range entries {
+			if de.IsDir() {
+				continue
+			}
+			pid, snapShort, cno, ok := parseNILFS2LeaseName(de.Name())
+			if !ok || isProcessAliveKerr(pid) {
+				continue
+			}
+			leasePath := filepath.Join(snapsBase, de.Name())
+			leaseDev := dev
+			if raw, rErr := os.ReadFile(leasePath); rErr == nil {
+				first := strings.TrimSpace(strings.SplitN(string(raw), "\n", 2)[0])
+				if first != "" {
+					leaseDev = first
+				}
+			}
+			if leaseDev != dev {
+				continue
+			}
+			snapDir := filepath.Join(snapsBase, snapShort)
+			if dErr := destroyNILFS2Snapshot(mkcpBin, chcpBin, umountBin, leaseDev, cno, snapDir, leasePath); dErr != nil {
+				Logf(cfg, "warning: failed to clean stale nilfs2 snapshot cp=%d on %s: %v", cno, leaseDev, dErr)
+			} else {
+				Logf(cfg, "cleaned stale nilfs2 snapshot cp=%d on %s", cno, leaseDev)
+			}
+		}
+	}
+
+	sweepStaleSnapMountDirs(snapsBase)
+}
+
+func buildNILFS2TarDumpPipeline(
+	ctx context.Context,
+	cfg *Config,
+	mnt *MountInfo,
+	level int,
+	refTime time.Time,
+	fullDump bool,
+	dbDir string,
+) (*DumpPipeline, error) {
+	mkcpBin, lscpBin, chcpBin, mountBin, umountBin, err := resolveNILFS2Bins()
+	if err != nil {
+		return nil, err
+	}
+	tarBin, err := resolveGNUTarBin()
+	if err != nil {
+		return nil, err
+	}
+
+	dev := strings.TrimSpace(mnt.CanonicalDevice)
+	if dev == "" {
+		dev = strings.TrimSpace(mnt.Device)
+	}
+	if dev == "" {
+		return nil, fmt.Errorf("nilfs2 mount %s has empty block device", mnt.MountPoint)
+	}
+
+	sweepStaleNILFS2Snapshots(cfg, mkcpBin, chcpBin, umountBin, dev, dbDir)
+
+	snapsBase := filepath.Join(dbDir, ".kerr_snaps")
+	if err := os.MkdirAll(snapsBase, 0700); err != nil {
+		return nil, fmt.Errorf("mkdir %s: %w", snapsBase, err)
+	}
+
+	beforeList, err := listNILFS2Snapshots(ctx, lscpBin, dev)
+	if err != nil {
+		return nil, err
+	}
+	beforeSet := make(map[uint64]bool, len(beforeList))
+	for _, c := range beforeList {
+		beforeSet[c] = true
+	}
+
+	mkOut, err := exec.CommandContext(ctx, mkcpBin, "-s", dev).CombinedOutput()
+	if err != nil {
+		return nil, fmt.Errorf("mkcp -s %s: %w (%s)", dev, err, strings.TrimSpace(string(mkOut)))
+	}
+
+	afterList, err := listNILFS2Snapshots(ctx, lscpBin, dev)
+	if err != nil {
+		return nil, err
+	}
+	var snapCNO uint64
+	for i := len(afterList) - 1; i >= 0; i-- {
+		if !beforeSet[afterList[i]] {
+			snapCNO = afterList[i]
+			break
+		}
+	}
+	if snapCNO == 0 {
+		return nil, fmt.Errorf("mkcp -s %s succeeded but no new snapshot CNO appeared in lscp -s", dev)
+	}
+
+	pid := os.Getpid()
+	nonce := time.Now().UnixNano()
+	snapShort := fmt.Sprintf("kerr_%d_%d", pid, nonce)
+	snapDir := filepath.Join(snapsBase, snapShort)
+	leasePath := filepath.Join(snapsBase, fmt.Sprintf("nilfs2_%d_%d_%d.lease", pid, nonce, snapCNO))
+	_ = writeAtomic0600(leasePath, []byte(fmt.Sprintf("%s\n%d\n", dev, snapCNO)))
+
+	if err := os.MkdirAll(snapDir, 0700); err != nil {
+		_ = destroyNILFS2Snapshot(mkcpBin, chcpBin, umountBin, dev, snapCNO, snapDir, leasePath)
+		return nil, fmt.Errorf("mkdir %s: %w", snapDir, err)
+	}
+
+	mOut, mErr := exec.CommandContext(ctx, mountBin, "-t", "nilfs2", "-r", "-o", fmt.Sprintf("cp=%d", snapCNO), dev, snapDir).CombinedOutput()
+	if mErr != nil {
+		_ = destroyNILFS2Snapshot(mkcpBin, chcpBin, umountBin, dev, snapCNO, snapDir, leasePath)
+		return nil, fmt.Errorf("mount -t nilfs2 -r -o cp=%d %s -> %s: %w (%s)", snapCNO, dev, snapDir, mErr, strings.TrimSpace(string(mOut)))
+	}
+	if st, sErr := os.Stat(snapDir); sErr != nil || !st.IsDir() {
+		_ = destroyNILFS2Snapshot(mkcpBin, chcpBin, umountBin, dev, snapCNO, snapDir, leasePath)
+		if sErr != nil {
+			return nil, fmt.Errorf("stat nilfs2 snapshot mount %s: %w", snapDir, sErr)
+		}
+		return nil, fmt.Errorf("nilfs2 snapshot path %s is not a directory", snapDir)
+	}
+
+	var incListPath string
+	cleanupFn := func() error {
+		if incListPath != "" {
+			_ = os.Remove(incListPath)
+		}
+		return destroyNILFS2Snapshot(mkcpBin, chcpBin, umountBin, dev, snapCNO, snapDir, leasePath)
+	}
+
+	if !fullDump && level > 0 {
+		incListPath, err = buildSnapshotIncrementalList(snapDir, refTime, dbDir)
+		if err != nil {
+			_ = cleanupFn()
+			return nil, err
+		}
+	}
+
+	tarArgs := buildTarDumpArgs(TarGNU, incListPath, fullDump, level)
+	dumpCmd := exec.CommandContext(ctx, tarBin, tarArgs...)
+	dumpCmd.Dir = snapDir
+	dumpCmd.SysProcAttr = &unix.SysProcAttr{Setsid: true}
+
+	tocArgs := buildTarTOCArgs(TarGNU)
+	tocCmd := exec.CommandContext(ctx, tarBin, tocArgs...)
+	tocCmd.SysProcAttr = &unix.SysProcAttr{Setsid: true}
+
+	return &DumpPipeline{
+		DriverName:      "linux-nilfs2-tar",
+		DumpCmd:         dumpCmd,
+		TocCmd:          tocCmd,
+		ParseTOC:        parseTarTOCOutput,
+		CatalogRoot:     snapDir,
+		RecordDumpDates: true,
+		Cleanup:         cleanupFn,
+	}, nil
+}
+
+// ============================================================================
+// CEPHFS VFS `.snap` + `ceph.dir.rctime` DRIVER (`linux-cephfs-tar`)
+// ============================================================================
+
+func destroyCephSnapshot(snapDir string) error {
+	if snapDir == "" {
+		return nil
+	}
+	var lastErr error
+	for attempt := 0; attempt < 5; attempt++ {
+		if attempt > 0 {
+			time.Sleep(time.Duration(attempt*120) * time.Millisecond)
+		}
+		err := unix.Rmdir(snapDir)
+		if err == nil || errors.Is(err, unix.ENOENT) {
+			return nil
+		}
+		lastErr = err
+		if !errors.Is(err, unix.EBUSY) {
+			break
+		}
+	}
+	return fmt.Errorf("rmdir cephfs snapshot %s: %w", snapDir, lastErr)
+}
+
+func sweepStaleCephSnapshots(cfg *Config, mountPoint, snapDirName string) {
+	snapRoot := filepath.Join(mountPoint, snapDirName)
+	entries, err := os.ReadDir(snapRoot)
+	if err != nil {
+		return
+	}
+	for _, de := range entries {
+		name := de.Name()
+		// Inherited Ceph ancestor snapshots begin with '_' (`_<name>_<ino>`); parseKerrSnapPID
+		// strictly matches direct `kerr_<pid>_<ns>` snapshots created at this mount root.
+		pid, ok := parseKerrSnapPID(name, "kerr_")
+		if !ok || isProcessAliveKerr(pid) {
+			continue
+		}
+		full := filepath.Join(snapRoot, name)
+		if dErr := destroyCephSnapshot(full); dErr != nil {
+			Logf(cfg, "warning: failed to clean stale cephfs snapshot %s: %v", full, dErr)
+		} else {
+			Logf(cfg, "cleaned stale cephfs snapshot %s", full)
+		}
+	}
+}
+
+func buildCephFSIncrementalList(fsType, snapDir string, since time.Time, dbDir, snapDirName string) (string, error) {
+	var rootStat unix.Stat_t
+	snapRootDot := strings.TrimRight(snapDir, "/") + "/."
+	if err := unix.Stat(snapRootDot, &rootStat); err != nil {
+		return "", fmt.Errorf("stat cephfs snapshot root %s: %w", snapDir, err)
+	}
+	snapDevID := uint64(rootStat.Dev)
+
+	if err := os.MkdirAll(dbDir, 0700); err != nil {
+		return "", fmt.Errorf("mkdir db dir %s: %w", dbDir, err)
+	}
+	tmpFile, err := os.CreateTemp(dbDir, ".snap_inc_*.list")
+	if err != nil {
+		return "", fmt.Errorf("create incremental file list: %w", err)
+	}
+	listPath := tmpFile.Name()
+	ok := false
+	defer func() {
+		if !ok {
+			_ = tmpFile.Close()
+			_ = os.Remove(listPath)
+		}
+	}()
+	if err := tmpFile.Chmod(0600); err != nil {
+		return "", fmt.Errorf("chmod incremental file list: %w", err)
+	}
+
+	bw := bufio.NewWriterSize(tmpFile, 128*1024)
+	wroteCount := 0
+	writeEntry := func(rel string) error {
+		if _, err := bw.WriteString("./"); err != nil {
+			return err
+		}
+		if _, err := bw.WriteString(rel); err != nil {
+			return err
+		}
+		if err := bw.WriteByte(0); err != nil {
+			return err
+		}
+		wroteCount++
+		return nil
+	}
+
+	var walkDir func(absDir, relDir string) error
+	walkDir = func(absDir, relDir string) error {
+		f, err := os.Open(absDir)
+		if err != nil {
+			if os.IsPermission(err) || os.IsNotExist(err) {
+				return nil
+			}
+			return err
+		}
+		names, readErr := f.Readdirnames(-1)
+		_ = f.Close()
+		if readErr != nil {
+			return nil
+		}
+		sort.Strings(names)
+
+		for _, name := range names {
+			if name == ".zfs" ||
+				name == ".snap" ||
+				(snapDirName != "" && name == snapDirName) ||
+				name == ".kerr_snaps" ||
+				strings.HasPrefix(name, ".kerr_stage_") ||
+				strings.HasPrefix(name, ".kerr_btrfs_snap_") ||
+				strings.HasPrefix(name, "xfsrestorehousekeeping") {
+				continue
+			}
+			fullPath := filepath.Join(absDir, name)
+			var st unix.Stat_t
+			if err := unix.Lstat(fullPath, &st); err != nil {
+				continue
+			}
+			if uint64(st.Dev) != snapDevID {
+				continue
+			}
+			ftype := uint32(st.Mode) & unix.S_IFMT
+			if ftype == unix.S_IFSOCK {
+				continue
+			}
+
+			relPath := name
+			if relDir != "" {
+				relPath = relDir + "/" + name
+			}
+
+			_, mtime, ctime := statTimes(&st)
+			entryChanged := inodeModifiedSince(mtime, ctime, since)
+			if entryChanged {
+				if err := writeEntry(relPath); err != nil {
+					return err
+				}
+			}
+
+			if ftype == unix.S_IFDIR {
+				if !entryChanged && !since.IsZero() && isLinuxSubtreeUnchangedSince(fsType, fullPath, since) {
+					continue
+				}
+				if err := walkDir(fullPath, relPath); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}
+
+	if err := walkDir(snapDir, ""); err != nil {
+		return "", err
+	}
+	if wroteCount == 0 {
+		if _, err := bw.WriteString("."); err != nil {
+			return "", err
+		}
+		if err := bw.WriteByte(0); err != nil {
+			return "", err
+		}
+	}
+	if err := bw.Flush(); err != nil {
+		return "", err
+	}
+	if err := tmpFile.Close(); err != nil {
+		return "", err
+	}
+	ok = true
+	return listPath, nil
+}
+
+func buildCephFSTarDumpPipeline(
+	ctx context.Context,
+	cfg *Config,
+	mnt *MountInfo,
+	level int,
+	refTime time.Time,
+	fullDump bool,
+	dbDir string,
+) (*DumpPipeline, error) {
+	tarBin, err := resolveGNUTarBin()
+	if err != nil {
+		return nil, err
+	}
+
+	snapDirName := mnt.CephSnapDirName()
+	flushLinuxMountForScan(mnt)
+	sweepStaleCephSnapshots(cfg, mnt.MountPoint, snapDirName)
+
+	snapShort := fmt.Sprintf("kerr_%d_%d", os.Getpid(), time.Now().UnixNano())
+	snapDir := filepath.Join(mnt.MountPoint, snapDirName, snapShort)
+	if err := os.Mkdir(snapDir, 0755); err != nil {
+		return nil, fmt.Errorf("mkdir cephfs snapshot %s (ensure MDS allow_new_snaps is enabled on the CephFS volume): %w", snapDir, err)
+	}
+	if st, sErr := os.Stat(snapDir); sErr != nil || !st.IsDir() {
+		_ = destroyCephSnapshot(snapDir)
+		if sErr != nil {
+			return nil, fmt.Errorf("access cephfs snapshot %s: %w", snapDir, sErr)
+		}
+		return nil, fmt.Errorf("cephfs snapshot %s is not a directory", snapDir)
+	}
+
+	var incListPath string
+	cleanupFn := func() error {
+		if incListPath != "" {
+			_ = os.Remove(incListPath)
+		}
+		return destroyCephSnapshot(snapDir)
+	}
+
+	if !fullDump && level > 0 {
+		incListPath, err = buildCephFSIncrementalList(mnt.FSType, snapDir, refTime, dbDir, snapDirName)
+		if err != nil {
+			_ = cleanupFn()
+			return nil, err
+		}
+	}
+
+	tarArgs := buildTarDumpArgsWithExcludes(TarGNU, incListPath, fullDump, level, snapDirName)
+	dumpCmd := exec.CommandContext(ctx, tarBin, tarArgs...)
+	dumpCmd.Dir = snapDir
+	dumpCmd.SysProcAttr = &unix.SysProcAttr{Setsid: true}
+
+	tocArgs := buildTarTOCArgs(TarGNU)
+	tocCmd := exec.CommandContext(ctx, tarBin, tocArgs...)
+	tocCmd.SysProcAttr = &unix.SysProcAttr{Setsid: true}
+
+	parseFn := func(r io.Reader, catalogRoot string, countAtomic *atomic.Int64) ([]CatalogEntry, error) {
+		return parseTarTOCOutputWithSkip(r, catalogRoot, countAtomic, snapDirName)
+	}
+
+	return &DumpPipeline{
+		DriverName:      "linux-cephfs-tar",
+		DumpCmd:         dumpCmd,
+		TocCmd:          tocCmd,
+		ParseTOC:        parseFn,
+		CatalogRoot:     snapDir,
+		RecordDumpDates: true,
+		Cleanup:         cleanupFn,
+	}, nil
+}
+
 // BuildDumpPipeline constructs an ext2/3/4 `dump`/`restore` pipeline, an XFS `xfsdump`/`xfsrestore` pipeline,
-// a `vfat` in-process PAX pipeline, or an atomic read-only `btrfs` / `zfs` snapshot + GNU `tar` (`pax`) pipeline.
+// a `vfat` in-process PAX pipeline, or an atomic read-only `btrfs` / `zfs` / `nilfs2` / `cephfs` snapshot + GNU `tar` (`pax`) pipeline.
 func BuildDumpPipeline(ctx context.Context, cfg *Config, mnt *MountInfo, meta ArchiveMeta, level int, refTime time.Time, fullDump bool) (*DumpPipeline, error) {
 	if err := ValidateDumpMount(mnt); err != nil {
 		return nil, err
@@ -838,6 +1712,14 @@ func BuildDumpPipeline(ctx context.Context, cfg *Config, mnt *MountInfo, meta Ar
 		return buildZFSTarDumpPipeline(ctx, cfg, mnt, zfsBin, tarBin, TarGNU, "linux-zfs-tar", level, refTime, fullDump, dbDir)
 	}
 
+	if isNILFS2FS(mnt.FSType) {
+		return buildNILFS2TarDumpPipeline(ctx, cfg, mnt, level, refTime, fullDump, dbDir)
+	}
+
+	if isCephFS(mnt.FSType) {
+		return buildCephFSTarDumpPipeline(ctx, cfg, mnt, level, refTime, fullDump, dbDir)
+	}
+
 	// XFS pipeline via xfsdump / xfsrestore
 	xfsDumpBin, err := resolveSysBin("xfsdump")
 	if err != nil {
@@ -954,7 +1836,36 @@ func parseXfsRestoreTOCOutput(r io.Reader, mountPoint string, countAtomic *atomi
 	return entries, nil
 }
 
-// BuildRestoreCmd auto-detects XFS (`xFSdump0`), btrfs/zfs/vfat POSIX `tar` (`ustar`), or BSD/ext2-4 `dump` streams
+func stageDirSupportsXattrs(stageDir string) bool {
+	_, err := unix.Llistxattr(stageDir, nil)
+	if err != nil && (errors.Is(err, unix.EOPNOTSUPP) || errors.Is(err, unix.ENOTSUP)) {
+		return false
+	}
+	return true
+}
+
+func stripGNUTarXattrACLArgs(args []string) []string {
+	out := make([]string, 0, len(args))
+	afterDoubleDash := false
+	for _, a := range args {
+		if a == "--" {
+			afterDoubleDash = true
+			out = append(out, a)
+			continue
+		}
+		if !afterDoubleDash &&
+			(a == "--xattrs" ||
+				a == "--acls" ||
+				strings.HasPrefix(a, "--xattrs-include=") ||
+				strings.HasPrefix(a, "--xattrs-exclude=")) {
+			continue
+		}
+		out = append(out, a)
+	}
+	return out
+}
+
+// BuildRestoreCmd auto-detects XFS (`xFSdump0`), btrfs/zfs/nilfs2/cephfs/vfat POSIX `tar` (`ustar`), or BSD/ext2-4 `dump` streams
 // from the decompressed header and constructs the non-interactive extraction command targeting stageDir
 // (returning nil, nil when staging onto a FAT32/vfat filesystem so Engine extracts PAX streams in-process).
 func BuildRestoreCmd(ctx context.Context, magicHeader []byte, stageDir string, mountPoint string, markedPaths []string, fullSnapshot bool) (*exec.Cmd, error) {
@@ -1008,6 +1919,9 @@ func BuildRestoreCmd(ctx context.Context, magicHeader []byte, stageDir string, m
 			return nil, fmt.Errorf("archive is a POSIX tar stream: %w", err)
 		}
 		args := buildTarRestoreArgs(TarGNU, stageDir, markedPaths, fullSnapshot)
+		if !stageDirSupportsXattrs(stageDir) {
+			args = stripGNUTarXattrACLArgs(args)
+		}
 		cmd := exec.CommandContext(ctx, tarBin, args...)
 		cmd.Dir = stageDir
 		cmd.SysProcAttr = &unix.SysProcAttr{Setsid: true}
@@ -1039,7 +1953,7 @@ func IsBenignRestoreExit(cmd *exec.Cmd, waitErr error, stderr string, markedPath
 	return isBenignTarRestoreExit(TarGNU, cmd, waitErr, stderr, markedPaths, fullSnapshot)
 }
 
-// ProbeHostTools reports availability of ext2/3/4, XFS, Btrfs, OpenZFS, and builtin PAX runtime tools for `kerr -S`.
+// ProbeHostTools reports availability of ext2/3/4, XFS, Btrfs, OpenZFS, NILFS2, CephFS, and builtin PAX runtime tools for `kerr -S`.
 func ProbeHostTools() []string {
 	var lines []string
 	for _, item := range [][2]string{
@@ -1056,9 +1970,20 @@ func ProbeHostTools() []string {
 			lines = append(lines, fmt.Sprintf("%-11s: NOT INSTALLED (%s)", item[0], item[1]))
 		}
 	}
+	if mkcpPath, _, _, _, _, err := resolveNILFS2Bins(); err == nil {
+		lines = append(lines, fmt.Sprintf("%-11s: READY — %s (mkcp/lscp/chcp)", "nilfs2", mkcpPath))
+	} else {
+		lines = append(lines, fmt.Sprintf("%-11s: NOT INSTALLED (nilfs-tools: mkcp/lscp/chcp)", "nilfs2"))
+	}
 	if tarPath, err := resolveGNUTarBin(); err == nil {
+		if cfPath, cfErr := resolveSysBin("ceph-fuse"); cfErr == nil {
+			lines = append(lines, fmt.Sprintf("%-11s: READY — VFS .snap + %s (& %s)", "cephfs", tarPath, cfPath))
+		} else {
+			lines = append(lines, fmt.Sprintf("%-11s: READY — VFS .snap + %s (zero client pkgs)", "cephfs", tarPath))
+		}
 		lines = append(lines, fmt.Sprintf("%-11s: READY — %s (GNU tar)", "gnu tar", tarPath))
 	} else {
+		lines = append(lines, fmt.Sprintf("%-11s: NOT INSTALLED (%v)", "cephfs", err))
 		lines = append(lines, fmt.Sprintf("%-11s: NOT INSTALLED (%v)", "gnu tar", err))
 	}
 	lines = append(lines, fmt.Sprintf("%-11s: READY — builtin archive/tar (vfat & cross-OS PAX)", "pax engine"))
