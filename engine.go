@@ -2482,7 +2482,7 @@ func parseStageDirPID(name string) (int, bool) {
 
 func isLocalStageSweepFS(fsType string) bool {
 	switch strings.ToLower(strings.TrimSpace(fsType)) {
-	case "ffs", "ufs", "hammer2", "zfs", "ext2", "ext3", "ext4", "xfs", "btrfs", "gefs":
+	case "ffs", "ufs", "hammer2", "zfs", "ext2", "ext3", "ext4", "xfs", "btrfs", "vfat", "nilfs2", "gefs":
 		return true
 	default:
 		return false
@@ -3670,7 +3670,7 @@ func (e *Engine) stepJob(ctx context.Context, id string, onProgress func(Restore
 	}
 	defer closeZstd()
 
-	snap := e.updateJob(id, true, func(j *RestoreJob) {
+	snap := e.updateJob(id, func() bool { return true }(), func(j *RestoreJob) {
 		j.Status = JobDownloading
 		j.SourceURI = srcURI
 		j.TotalBytes = contentLen

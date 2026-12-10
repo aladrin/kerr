@@ -944,14 +944,58 @@ func Logf(cfg *Config, format string, args ...any) {
 // MountInfo represents a mounted filesystem on OpenBSD, FreeBSD, NetBSD, DragonFly, illumos, Linux, or Plan 9.
 type MountInfo struct {
 	MountPoint      string
-	Device          string // e.g. /dev/sd0a, /dev/vtbd0p2, /dev/vbd0@DATA, /dev/mapper/vg0-root, ZFS dataset, or /srv/<gefs>
-	CanonicalDevice string // symlink-resolved block device, dataset/PFS name, or /srv/<gefs>[@branch]
+	Device          string // e.g. /dev/sd0a, /dev/vtbd0p2, /dev/vbd0@DATA, /dev/mapper/vg0-root, ZFS dataset, Ceph spec, or /srv/<gefs>
+	CanonicalDevice string // symlink-resolved block device, dataset/PFS name, Ceph spec, or /srv/<gefs>[@branch]
 	RawDevice       string // BSD raw character device (e.g. /dev/rsd0a, /dev/rdk2)
 	DUID            string // OpenBSD disklabel DUID, FreeBSD/NetBSD/DragonFly fstab spec, or Linux filesystem UUID
-	FSType          string // ffs, ufs, hammer2, ext2, ext3, ext4, xfs, btrfs, zfs, gefs, etc.
+	FSType          string // ffs, ufs, hammer2, ext2, ext3, ext4, xfs, btrfs, zfs, vfat, nilfs2, ceph, fuse.ceph-fuse, gefs, etc.
 	SubvolRoot      string // Linux mountinfo root within filesystem (e.g. /, /@) or Plan 9 GEFS branch (e.g. main)
 	Options         string
 	DevID           uint64
+}
+
+// HasMountOption reports whether the comma-separated MountInfo.Options contains opt as an exact token.
+func (m MountInfo) HasMountOption(opt string) bool {
+	want := strings.TrimSpace(opt)
+	if want == "" || m.Options == "" {
+		return false
+	}
+	for _, tok := range strings.Split(m.Options, ",") {
+		if strings.TrimSpace(tok) == want {
+			return true
+		}
+	}
+	return false
+}
+
+// MountOptionValue returns the value of a key=value mount option (such as "snapdirname" or "cp"), if present.
+func (m MountInfo) MountOptionValue(key string) (string, bool) {
+	want := strings.TrimSpace(key)
+	if want == "" || m.Options == "" {
+		return "", false
+	}
+	prefix := want + "="
+	for _, tok := range strings.Split(m.Options, ",") {
+		tok = strings.TrimSpace(tok)
+		if strings.HasPrefix(tok, prefix) {
+			return strings.TrimPrefix(tok, prefix), true
+		}
+	}
+	return "", false
+}
+
+// CephSnapDirName returns the active CephFS virtual snapshot directory name (default ".snap",
+// or the custom `snapdirname=` mount option value when configured).
+func (m MountInfo) CephSnapDirName() string {
+	if m.FSType == "ceph" || m.FSType == "fuse.ceph-fuse" {
+		if v, ok := m.MountOptionValue("snapdirname"); ok {
+			clean := strings.Trim(strings.TrimSpace(v), "/")
+			if clean != "" && clean != "." && clean != ".." && !strings.ContainsRune(clean, '/') {
+				return clean
+			}
+		}
+	}
+	return ".snap"
 }
 
 func deriveRawDevice(dev string) string {
@@ -1059,6 +1103,14 @@ func (m MountInfo) normalizedSubvolRoot() string {
 	return escapeDumpToken(filepath.Clean(sub))
 }
 
+func (m MountInfo) normalizedMountQual() string {
+	mp := strings.TrimSpace(m.MountPoint)
+	if mp == "" || mp == "." {
+		return "/"
+	}
+	return escapeDumpToken(filepath.Clean(mp))
+}
+
 // DumpIdent returns the canonical single-token identifier written to dumpdates for this mount.
 func (m MountInfo) DumpIdent() string {
 	ident := m.CanonicalDevice
@@ -1067,6 +1119,9 @@ func (m MountInfo) DumpIdent() string {
 	}
 	if m.FSType == "btrfs" {
 		return escapeDumpToken(ident) + "[" + m.normalizedSubvolRoot() + "]"
+	}
+	if m.FSType == "fuse.ceph-fuse" {
+		return escapeDumpToken(ident) + "[" + m.normalizedMountQual() + "]"
 	}
 	return escapeDumpToken(ident)
 }
@@ -1093,7 +1148,7 @@ func (m MountInfo) matchDeviceOnly(devIdent string) bool {
 	return false
 }
 
-// MatchesDumpIdent reports whether a dumpdates device/DUID/UUID/LVM/subvolume/dataset/srv identifier matches this mount.
+// MatchesDumpIdent reports whether a dumpdates device/DUID/UUID/LVM/subvolume/dataset/Ceph/srv identifier matches this mount.
 func (m MountInfo) MatchesDumpIdent(ident string) bool {
 	ident = strings.TrimSpace(ident)
 	if ident == "" {
@@ -1113,6 +1168,9 @@ func (m MountInfo) MatchesDumpIdent(ident string) bool {
 			}
 		}
 		return false
+	}
+	if m.FSType == "fuse.ceph-fuse" {
+		return ident == m.DumpIdent() || ident == m.MountPoint || ident == escapeDumpToken(m.MountPoint)
 	}
 	if ident == m.DumpIdent() || ident == m.MountPoint || ident == escapeDumpToken(m.MountPoint) {
 		return true
@@ -1309,7 +1367,7 @@ func PruneDumpDatesAfter(path string, mnt *MountInfo, keepMaxLevel int, keepRefT
 	return os.WriteFile(path, []byte(content), 0664)
 }
 
-// UpdateDumpDate records a completed dump timestamp for drivers (such as ZFS, HAMMER2, Btrfs, GEFS, and Linux xfsdump)
+// UpdateDumpDate records a completed dump timestamp for drivers (such as ZFS, HAMMER2, Btrfs, NILFS2, CephFS, GEFS, and Linux xfsdump)
 // that do not write dumpdates directly, clearing any superseded higher-level entries for mnt.
 func UpdateDumpDate(path string, mnt *MountInfo, level int, ts time.Time) error {
 	if mnt == nil {

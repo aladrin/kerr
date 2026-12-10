@@ -455,7 +455,7 @@ func printUsage(w io.Writer, prog string) {
 	fmt.Fprintf(w, "  (no action)        launch interactive 5-view console UI when attached to an ANSI TTY\n")
 	fmt.Fprintf(w, "  -u, --ui           launch interactive console UI\n")
 	fmt.Fprintf(w, "  -d level           dump filesystem at -m (level 0..9) simultaneously to configured targets (max %d)\n", MaxTargets)
-	fmt.Fprintf(w, "                     (OpenBSD: ffs | FreeBSD: ufs,zfs | NetBSD: ffs,zfs | DragonFly: hammer2,ufs | illumos: zfs | Linux: ext2-4,xfs,btrfs,zfs | Plan 9: gefs)\n")
+	fmt.Fprintf(w, "                     (OpenBSD: ffs | FreeBSD: ufs,zfs | NetBSD: ffs,zfs | DragonFly: hammer2,ufs | illumos: zfs | Linux: ext2-4,xfs,btrfs,zfs,vfat,nilfs2,cephfs | Plan 9: gefs)\n")
 	fmt.Fprintf(w, "  -r archive         restore archive into -m (or onto -R dest_peer; prefers highest-ranked READY target)\n")
 	fmt.Fprintf(w, "  -J                 poll pending/thawing restore jobs (+ orphan sweep & peer escrow sync)\n")
 	fmt.Fprintf(w, "  -P                 abort/remove stale incomplete uploads & temp files (>1h old; -c ALL for all clients)\n")

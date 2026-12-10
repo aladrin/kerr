@@ -2273,7 +2273,7 @@ func (s *tuiState) buildAboutModal(maxCols int) ([]string, int) {
 		kvRow("BSD", "OpenBSD ffs │ FreeBSD ufs,zfs │ NetBSD ffs,zfs", RESET),
 		kvRow("DragonFly", "hammer2 (pfs-snap + bsdtar), ufs (dump/restore)", RESET),
 		kvRow("illumos", "zfs (.zfs/snapshot + bsdtar/gtar)", RESET),
-		kvRow("Linux", "ext2, ext3, ext4, xfs, btrfs, zfs", RESET),
+		kvRow("Linux", "ext2-4, xfs, btrfs, zfs, vfat, nilfs2, cephfs", RESET),
 		kvRow("Plan 9", "9front gefs (adm/ctl snap + builtin PAX)", RESET),
 		kvRow("Targets", "s3, local/nfs/cifs, ssh, ftps/ftp (max 2)", CYAN),
 		kvRow("Source", RepoURL, BLUE+BOLD),
