@@ -13,7 +13,7 @@ import (
 	"unicode/utf8"
 )
 
-const viewPeersIdx = 4
+const viewPeersIdx = viewPeers
 
 type peerModalKind int
 
@@ -61,11 +61,11 @@ type tuiPeerState struct {
 	reg             *PeerRegistry
 	originModeBadge string // SELF | ONLINE | ESCROW | TARGET
 	destClient      string // Restore Destination D (defaults to Origin O when online, else self)
-	jobsHost        string // Monitored host in View 3 (defaults to self)
+	jobsHost        string // Monitored host in View 2 (defaults to self)
 	remoteJobs      []RestoreJob
 	remoteJobsErr   string
 
-	// View 5: Peer Registry table cursor
+	// View 4: Peer Registry table cursor
 	peerSelected int
 	peerScroll   int
 
@@ -260,7 +260,7 @@ func (p *tuiPeerState) enforceDestModeGuardrails(s *tuiState, cfg *Config) {
 	}
 }
 
-// --- ASYNC DELEGATED / ESCROW OPERATIONS ---
+// --- ASYNC DELEGATED / ESCROW & UNIFIED CATALOG OPERATIONS ---
 
 func (p *tuiPeerState) triggerRefreshOriginSnapshots(s *tuiState, probeRestore bool, autoOpenBrowser bool) {
 	cfg := s.eng.ConfigSnapshot()
@@ -294,6 +294,7 @@ func (p *tuiPeerState) triggerRefreshOriginSnapshots(s *tuiState, probeRestore b
 			if err != nil {
 				st.snapshots = nil
 				st.mountSnaps = nil
+				st.clearBrowserState()
 				st.setStatus(fmt.Sprintf("Origin %s: %v", origin, err), true)
 				return
 			}
@@ -324,8 +325,37 @@ func (p *tuiPeerState) triggerRefreshOriginSnapshots(s *tuiState, probeRestore b
 			p.enforceDestModeGuardrails(st, cfg)
 			st.setStatus(fmt.Sprintf("Loaded %d snapshots for %s [%s, T%d]", len(snaps), origin, modeBadge, st.activeTargetSlot), false)
 
-			if autoOpenBrowser && len(snaps) > 0 {
-				p.openSnapshotInBrowserPeerAware(st, snaps[0], "")
+			if (autoOpenBrowser || (st.view == viewBrowser && !st.timelineSubView)) && len(snaps) > 0 {
+				targetSnap := preferredDefaultSnapshot(snaps)
+				if st.mountFilter != "" {
+					for _, cand := range snaps {
+						if strings.EqualFold(cand.Meta.MountGuess, st.mountFilter) {
+							targetSnap = cand
+							break
+						}
+					}
+				}
+				anchor := ""
+				if st.activeSnap != nil && st.activeSnap.Meta.Client == origin {
+					anchor = st.currentBrowserAnchorPath()
+					matchedExact := false
+					for _, cand := range snaps {
+						if cand.Meta.BaseName == st.activeSnap.Meta.BaseName {
+							targetSnap = cand
+							matchedExact = true
+							break
+						}
+					}
+					if !matchedExact {
+						for _, cand := range snaps {
+							if cand.Meta.MountSlug == st.activeSnap.Meta.MountSlug {
+								targetSnap = cand
+								break
+							}
+						}
+					}
+				}
+				p.openSnapshotInBrowserPeerAware(st, targetSnap, anchor)
 			}
 		})
 	}()
@@ -355,6 +385,48 @@ func (p *tuiPeerState) refreshActiveKeyFP(s *tuiState) {
 	s.keyFP = "NO-KEY"
 }
 
+func formatUnifiedChainStatus(snap SnapshotRecord, liveChain []SnapshotRecord, liveIdxs []*CatalogIndex, showDel bool, priorEpochs int, missingAncestors int) string {
+	loadedCnt := 0
+	var targetEntries int
+	for i, idx := range liveIdxs {
+		if idx != nil {
+			loadedCnt++
+			if liveChain[i].Meta.BaseName == snap.Meta.BaseName {
+				targetEntries = idx.EntryCount()
+			}
+		}
+	}
+	if len(liveChain) <= 1 {
+		msg := fmt.Sprintf("HMAC verified & indexed %d entries (%s)", targetEntries, snap.Meta.BaseName)
+		if showDel && priorEpochs > 0 {
+			msg += fmt.Sprintf(" [+%d prior L0 epoch(s) diffed]", priorEpochs)
+		}
+		return msg
+	}
+	msg := fmt.Sprintf("Merged %d/%d chain catalogs (%s L%d -> %s L%d)",
+		loadedCnt, len(liveChain),
+		liveChain[0].Meta.Timestamp.Format("01-02"), liveChain[0].Meta.Level,
+		snap.Meta.Timestamp.Format("01-02 15:04"), snap.Meta.Level)
+	if showDel && priorEpochs > 0 {
+		msg += fmt.Sprintf(" [+%d prior L0 epoch(s)]", priorEpochs)
+	}
+	if missingAncestors > 0 {
+		msg += fmt.Sprintf(" [warn: %d older catalog(s) missing]", missingAncestors)
+	}
+	return msg
+}
+
+func describeCatalogLoadStep(eng *Engine, rec SnapshotRecord, stepIdx, totalSteps int) string {
+	verb := "Fetching & indexing catalog"
+	if eng.HasLocalCatalogZstd(rec.Meta.Client, rec.Meta.BaseName) {
+		verb = "Building fast catalog index"
+	}
+	if totalSteps <= 1 {
+		return fmt.Sprintf("%s: %s (L%d) ...", verb, rec.Meta.BaseName, rec.Meta.Level)
+	}
+	return fmt.Sprintf("%s [%d/%d]: %s (L%d) ...", verb, stepIdx, totalSteps, rec.Meta.BaseName, rec.Meta.Level)
+}
+
 func (p *tuiPeerState) openSnapshotInBrowserPeerAware(s *tuiState, snap SnapshotRecord, anchorPath string) {
 	var sameMount []SnapshotRecord
 	for _, cand := range s.snapshots {
@@ -376,42 +448,227 @@ func (p *tuiPeerState) openSnapshotInBrowserPeerAware(s *tuiState, snap Snapshot
 	if s.activeSnap != nil &&
 		s.activeSnap.Meta.Client == snap.Meta.Client &&
 		s.activeSnap.Meta.MountSlug == snap.Meta.MountSlug &&
-		s.catalogTree != nil {
+		s.browserTree != nil {
 		s.captureTreeState()
-	} else {
-		s.expandedRelPaths = make(map[string]bool)
-		s.savedMarks = make(map[string]bool)
+	} else if s.activeSnap == nil ||
+		s.activeSnap.Meta.Client != snap.Meta.Client ||
+		s.activeSnap.Meta.MountSlug != snap.Meta.MountSlug {
+		s.savedExpanded = nil
+		s.savedMarks = nil
+		s.savedFullMarked = false
 	}
 
+	wasInBrowser := (s.view == viewBrowser && !s.timelineSubView && !s.lastTimelineSub)
+	s.browserLoadSeq++
+	loadSeq := s.browserLoadSeq
 	s.browserMountSnaps = sameMount
 	s.browserSnapIdx = idx
 	cp := snap
 	s.activeSnap = &cp
 	s.view = viewBrowser
-	if s.promptMode != promptFilter {
+	s.timelineSubView = false
+	if !wasInBrowser && s.promptMode != promptFilter {
 		s.filterText = ""
 	}
 	p.enforceDestModeGuardrails(s, s.eng.ConfigSnapshot())
 
-	if entries, ok := s.eng.CachedCatalogEntries(snap.Meta.BaseName); ok {
-		s.applyLoadedCatalog(snap, entries, anchorPath)
+	liveChain := SnapshotChainForTarget(sameMount, snap)
+	if len(liveChain) == 0 {
+		liveChain = []SnapshotRecord{snap}
+	}
+	showDel := s.browserShowDel
+	var priorChains [][]SnapshotRecord
+	var priorDeletedBy []SnapshotRecord
+	if showDel {
+		priorChains, priorDeletedBy = PriorEpochChainsForTarget(sameMount, liveChain)
+	}
+
+	// Non-blocking fast path: only succeeds synchronously when all required KERRIDX1 (.idx) headers are ready.
+	liveIdxs := make([]*CatalogIndex, len(liveChain))
+	allLocalReady := true
+	hasAnyLive := false
+	for i, cs := range liveChain {
+		if cIdx, ok := s.eng.tryOpenLocalCatalogIndex(cs.Meta); ok {
+			liveIdxs[i] = cIdx
+			hasAnyLive = true
+			continue
+		}
+		if cs.HasAuthenticatedCatalog() || cs.Meta.BaseName == snap.Meta.BaseName {
+			allLocalReady = false
+			break
+		}
+	}
+	var priorIdxs [][]*CatalogIndex
+	if allLocalReady && hasAnyLive && len(priorChains) > 0 {
+		priorIdxs = make([][]*CatalogIndex, len(priorChains))
+		for eIdx, pChain := range priorChains {
+			priorIdxs[eIdx] = make([]*CatalogIndex, len(pChain))
+			for sIdx, ps := range pChain {
+				if cIdx, ok := s.eng.tryOpenLocalCatalogIndex(ps.Meta); ok {
+					priorIdxs[eIdx][sIdx] = cIdx
+					continue
+				}
+				if ps.HasAuthenticatedCatalog() {
+					allLocalReady = false
+					break
+				}
+			}
+			if !allLocalReady {
+				break
+			}
+		}
+	}
+
+	if allLocalReady && hasAnyLive {
+		set := &PointInTimeSnapshotSet{
+			MountPoint:     snap.Meta.MountGuess,
+			Target:         snap,
+			LiveChain:      liveChain,
+			LiveIndexes:    liveIdxs,
+			PriorChains:    priorChains,
+			PriorIndexes:   priorIdxs,
+			PriorDeletedBy: priorDeletedBy,
+		}
+		s.applyUnifiedSnapshotSet(set, anchorPath)
+		s.setStatus(formatUnifiedChainStatus(snap, liveChain, liveIdxs, showDel, len(priorChains), 0), false)
 		p.prefetchOriginAdjacentCatalogs(s)
 		return
 	}
 
-	prefSlot := snap.TargetSlot
-	if prefSlot <= 0 {
-		prefSlot = s.activeTargetSlot
+	// Count unindexed catalogs up front so the operator immediately sees accurate [1/N] progress.
+	needSet := make(map[string]bool)
+	var firstPending *SnapshotRecord
+	notePending := func(rec SnapshotRecord, force bool) {
+		if (!rec.HasAuthenticatedCatalog() && !force) || needSet[rec.Meta.BaseName] {
+			return
+		}
+		if s.eng.HasIndexedCatalog(rec.Meta) {
+			return
+		}
+		needSet[rec.Meta.BaseName] = true
+		if firstPending == nil {
+			cpRec := rec
+			firstPending = &cpRec
+		}
 	}
-	s.busyLabel = fmt.Sprintf("Fetching & verifying catalog %s (%s) ...", snap.Meta.ListFile, snap.Meta.Client)
+	for _, cs := range liveChain {
+		notePending(cs, cs.Meta.BaseName == snap.Meta.BaseName)
+	}
+	for _, pc := range priorChains {
+		for _, ps := range pc {
+			notePending(ps, false)
+		}
+	}
+
+	totalPending := max(1, len(needSet))
+	s.browserTree = nil
+	s.visibleNodes = nil
+	fallbackSlot := s.activeTargetSlot
+	if firstPending != nil {
+		s.busyLabel = describeCatalogLoadStep(s.eng, *firstPending, 1, totalPending)
+	} else {
+		s.busyLabel = describeCatalogLoadStep(s.eng, snap, 1, 1)
+	}
+
 	go func() {
-		opCtx, cancel := context.WithTimeout(s.ctx, 45*time.Second)
-		defer cancel()
-		entries, err := s.eng.LoadOriginCatalog(opCtx, snap.Meta, prefSlot)
-		s.post(func(st *tuiState) {
-			st.busyLabel = ""
+		loadedByBase := make(map[string]*CatalogIndex, len(liveChain)+4)
+		stepCounter := 0
+
+		loadOne := func(rec SnapshotRecord) (*CatalogIndex, error) {
+			if existing, ok := loadedByBase[rec.Meta.BaseName]; ok {
+				return existing, nil
+			}
+			if cIdx, ok := s.eng.tryOpenLocalCatalogIndex(rec.Meta); ok {
+				loadedByBase[rec.Meta.BaseName] = cIdx
+				return cIdx, nil
+			}
+			stepCounter++
+			curStep := min(stepCounter, totalPending)
+			msg := describeCatalogLoadStep(s.eng, rec, curStep, totalPending)
+			s.post(func(st *tuiState) {
+				if st.browserLoadSeq == loadSeq {
+					st.busyLabel = msg
+				}
+			})
+
+			slot := rec.TargetSlot
+			if slot <= 0 {
+				slot = fallbackSlot
+			}
+			opCtx, cancel := context.WithTimeout(s.ctx, 60*time.Second)
+			defer cancel()
+			cIdx, err := s.eng.EnsureOriginCatalogIndex(opCtx, rec.Meta, slot)
+			if err == nil && cIdx != nil {
+				loadedByBase[rec.Meta.BaseName] = cIdx
+			}
+			return cIdx, err
+		}
+
+		resolvedLive := make([]*CatalogIndex, len(liveChain))
+		missingAncestors := 0
+		var fatalErr error
+		anyLoaded := false
+
+		for i, cs := range liveChain {
+			isTarget := (cs.Meta.BaseName == snap.Meta.BaseName)
+			if !cs.HasAuthenticatedCatalog() && !isTarget {
+				missingAncestors++
+				continue
+			}
+			cIdx, err := loadOne(cs)
 			if err != nil {
-				st.catalogTree = nil
+				if !isTarget && isCatalogNotFoundErr(err) {
+					missingAncestors++
+					continue
+				}
+				fatalErr = err
+				break
+			}
+			resolvedLive[i] = cIdx
+			anyLoaded = true
+		}
+		if fatalErr == nil && !anyLoaded {
+			fatalErr = fmt.Errorf("no authenticated catalog available for %s", snap.Meta.BaseName)
+		}
+
+		var resolvedPrior [][]*CatalogIndex
+		loadedPriorEpochs := 0
+		if fatalErr == nil && len(priorChains) > 0 {
+			resolvedPrior = make([][]*CatalogIndex, len(priorChains))
+			for eIdx, pChain := range priorChains {
+				resolvedPrior[eIdx] = make([]*CatalogIndex, len(pChain))
+				epochHasAny := false
+				for sIdx, ps := range pChain {
+					if !ps.HasAuthenticatedCatalog() {
+						continue
+					}
+					cIdx, err := loadOne(ps)
+					if err != nil {
+						if isCatalogNotFoundErr(err) {
+							continue
+						}
+						fatalErr = err
+						break
+					}
+					resolvedPrior[eIdx][sIdx] = cIdx
+					epochHasAny = true
+				}
+				if epochHasAny {
+					loadedPriorEpochs++
+				}
+				if fatalErr != nil {
+					break
+				}
+			}
+		}
+
+		s.post(func(st *tuiState) {
+			if st.browserLoadSeq != loadSeq {
+				return
+			}
+			st.busyLabel = ""
+			if fatalErr != nil {
+				st.browserTree = nil
 				st.visibleNodes = nil
 				cfg := st.eng.ConfigSnapshot()
 				if snap.Meta.Client != cfg.EffectiveClient() && !st.eng.HasUnsealedPeer(snap.Meta.Client) {
@@ -423,14 +680,22 @@ func (p *tuiPeerState) openSnapshotInBrowserPeerAware(s *tuiState, snap Snapshot
 						return
 					}
 				}
-				st.setStatus("Catalog load error: "+err.Error(), true)
+				st.setStatus("Catalog load error: "+fatalErr.Error(), true)
 				return
 			}
-			if st.activeSnap != nil && st.activeSnap.Meta.BaseName == snap.Meta.BaseName {
-				st.applyLoadedCatalog(snap, entries, anchorPath)
-				st.setStatus(fmt.Sprintf("HMAC verified & loaded %d entries (%s)", len(entries), snap.Meta.BaseName), false)
-				p.prefetchOriginAdjacentCatalogs(st)
+
+			set := &PointInTimeSnapshotSet{
+				MountPoint:     snap.Meta.MountGuess,
+				Target:         snap,
+				LiveChain:      liveChain,
+				LiveIndexes:    resolvedLive,
+				PriorChains:    priorChains,
+				PriorIndexes:   resolvedPrior,
+				PriorDeletedBy: priorDeletedBy,
 			}
+			st.applyUnifiedSnapshotSet(set, anchorPath)
+			st.setStatus(formatUnifiedChainStatus(snap, liveChain, resolvedLive, showDel, loadedPriorEpochs, missingAncestors), missingAncestors > 0)
+			p.prefetchOriginAdjacentCatalogs(st)
 		})
 	}()
 }
@@ -440,28 +705,46 @@ func (p *tuiPeerState) prefetchOriginAdjacentCatalogs(s *tuiState) {
 		meta ArchiveMeta
 		slot int
 	}
+	seen := make(map[string]bool)
 	var items []req
+	addSnap := func(c SnapshotRecord) {
+		if !c.HasAuthenticatedCatalog() || seen[c.Meta.BaseName] {
+			return
+		}
+		seen[c.Meta.BaseName] = true
+		if !s.eng.HasIndexedCatalog(c.Meta) {
+			items = append(items, req{meta: c.Meta, slot: c.TargetSlot})
+		}
+	}
+
 	for _, off := range []int{-1, 1, -2, 2} {
 		idx := s.browserSnapIdx + off
 		if idx >= 0 && idx < len(s.browserMountSnaps) {
-			c := s.browserMountSnaps[idx]
-			if c.HasAuthenticatedCatalog() {
-				if _, ok := s.eng.CachedCatalogEntries(c.Meta.BaseName); !ok {
-					items = append(items, req{meta: c.Meta, slot: c.TargetSlot})
-				}
+			neighbor := s.browserMountSnaps[idx]
+			for _, cs := range SnapshotChainForTarget(s.browserMountSnaps, neighbor) {
+				addSnap(cs)
 			}
 		}
 	}
 	if len(items) == 0 {
 		return
 	}
+	fallbackSlot := s.activeTargetSlot
 	go func() {
 		for _, it := range items {
-			opCtx, cancel := context.WithTimeout(s.ctx, 20*time.Second)
-			_, _ = s.eng.LoadOriginCatalog(opCtx, it.meta, it.slot)
+			slot := it.slot
+			if slot <= 0 {
+				slot = fallbackSlot
+			}
+			opCtx, cancel := context.WithTimeout(s.ctx, 35*time.Second)
+			_, _ = s.eng.EnsureOriginCatalogIndex(opCtx, it.meta, slot)
 			cancel()
 		}
-		s.post(func(_ *tuiState) {})
+		s.post(func(st *tuiState) {
+			if st.versionModalOpen {
+				st.refreshVersionModalHistory()
+			}
+		})
 	}()
 }
 
@@ -470,22 +753,87 @@ func (p *tuiPeerState) preloadAllOriginMountCatalogs(s *tuiState) {
 		return
 	}
 	snaps := append([]SnapshotRecord(nil), s.browserMountSnaps...)
-	s.busyLabel = fmt.Sprintf("Preloading %d snapshot catalogs...", len(snaps))
+	fallbackSlot := s.activeTargetSlot
+	s.busyLabel = fmt.Sprintf("Indexing 0/%d snapshot catalogs for %s ...", len(snaps), snaps[0].Meta.MountGuess)
 	go func() {
 		loaded := 0
-		for _, sn := range snaps {
+		for i, sn := range snaps {
 			if !sn.HasAuthenticatedCatalog() {
 				continue
 			}
-			opCtx, cancel := context.WithTimeout(s.ctx, 25*time.Second)
-			if _, err := s.eng.LoadOriginCatalog(opCtx, sn.Meta, sn.TargetSlot); err == nil {
+			if !s.eng.HasIndexedCatalog(sn.Meta) {
+				msg := describeCatalogLoadStep(s.eng, sn, i+1, len(snaps))
+				s.post(func(st *tuiState) {
+					st.busyLabel = msg
+				})
+			}
+			slot := sn.TargetSlot
+			if slot <= 0 {
+				slot = fallbackSlot
+			}
+			opCtx, cancel := context.WithTimeout(s.ctx, 45*time.Second)
+			if _, err := s.eng.EnsureOriginCatalogIndex(opCtx, sn.Meta, slot); err == nil {
 				loaded++
 			}
 			cancel()
 		}
 		s.post(func(st *tuiState) {
 			st.busyLabel = ""
-			st.setStatus(fmt.Sprintf("Cached & HMAC-verified %d/%d catalogs for %s", loaded, len(snaps), snaps[0].Meta.MountGuess), false)
+			st.setStatus(fmt.Sprintf("Indexed & HMAC-verified %d/%d catalogs for %s", loaded, len(snaps), snaps[0].Meta.MountGuess), false)
+			if st.versionModalOpen {
+				st.refreshVersionModalHistory()
+			}
+			if st.browserShowDel && st.activeSnap != nil {
+				st.openSnapshotInBrowser(*st.activeSnap, st.currentBrowserAnchorPath())
+			}
+		})
+	}()
+}
+
+func (p *tuiPeerState) preloadVersionTimelineCatalogs(s *tuiState) {
+	if len(s.browserMountSnaps) == 0 || s.versionModalLoading {
+		return
+	}
+	var pending []SnapshotRecord
+	for _, sn := range s.browserMountSnaps {
+		if sn.HasAuthenticatedCatalog() && !s.eng.HasIndexedCatalog(sn.Meta) {
+			pending = append(pending, sn)
+		}
+	}
+	if len(pending) == 0 {
+		s.refreshVersionModalHistory()
+		return
+	}
+	fallbackSlot := s.activeTargetSlot
+	s.versionModalLoading = true
+	s.versionModalLoadMsg = describeCatalogLoadStep(s.eng, pending[0], 1, len(pending))
+	go func() {
+		for i, sn := range pending {
+			msg := describeCatalogLoadStep(s.eng, sn, i+1, len(pending))
+			s.post(func(st *tuiState) {
+				if st.versionModalLoading {
+					st.versionModalLoadMsg = msg
+				}
+			})
+			slot := sn.TargetSlot
+			if slot <= 0 {
+				slot = fallbackSlot
+			}
+			opCtx, cancel := context.WithTimeout(s.ctx, 45*time.Second)
+			_, _ = s.eng.EnsureOriginCatalogIndex(opCtx, sn.Meta, slot)
+			cancel()
+			s.post(func(st *tuiState) {
+				if st.versionModalOpen {
+					st.refreshVersionModalHistory()
+				}
+			})
+		}
+		s.post(func(st *tuiState) {
+			st.versionModalLoading = false
+			st.versionModalLoadMsg = ""
+			if st.versionModalOpen {
+				st.refreshVersionModalHistory()
+			}
 		})
 	}()
 }
@@ -512,16 +860,31 @@ func (p *tuiPeerState) triggerThawOriginSnapshot(s *tuiState, snap SnapshotRecor
 					st.snapshots[i].GlacierState = state
 				}
 			}
+			for i := range st.browserMountSnaps {
+				if st.browserMountSnaps[i].Meta.BaseName == snap.Meta.BaseName {
+					st.browserMountSnaps[i].GlacierState = state
+				}
+			}
 			if st.activeSnap != nil && st.activeSnap.Meta.BaseName == snap.Meta.BaseName {
 				st.activeSnap.GlacierState = state
+			}
+			if st.browserTree != nil && st.browserTree.Set != nil {
+				for i := range st.browserTree.Set.LiveChain {
+					if st.browserTree.Set.LiveChain[i].Meta.BaseName == snap.Meta.BaseName {
+						st.browserTree.Set.LiveChain[i].GlacierState = state
+					}
+				}
+			}
+			if st.versionModalOpen {
+				st.refreshVersionModalHistory()
 			}
 			st.setStatus(fmt.Sprintf("Archive %s state: %s (%s tier)", snap.Meta.BaseName, state, tier), false)
 		})
 	}()
 }
 
-func (p *tuiPeerState) dispatchPoolRestoreFromBrowser(s *tuiState, includeChain bool) {
-	if s.activeSnap == nil || s.catalogTree == nil {
+func (p *tuiPeerState) dispatchPoolRestoreFromBrowser(s *tuiState, rawSingleArchive bool) {
+	if s.activeSnap == nil || s.browserTree == nil {
 		s.setStatus("No snapshot catalog loaded.", true)
 		return
 	}
@@ -556,22 +919,22 @@ func (p *tuiPeerState) dispatchPoolRestoreFromBrowser(s *tuiState, includeChain 
 		}
 	}
 
-	paths, fullSnap := s.catalogTree.EffectiveRestorePaths()
-	if !fullSnap && len(paths) == 0 && s.browserSelected >= 0 && s.browserSelected < len(s.visibleNodes) {
-		sel := s.visibleNodes[s.browserSelected]
-		if sel == s.catalogTree.Root {
-			fullSnap = true
-		} else if sel.RelPath != "" {
-			paths = []string{sel.RelPath}
-		}
+	var fallbackNode *BrowserNode
+	if s.browserSelected >= 0 && s.browserSelected < len(s.visibleNodes) {
+		fallbackNode = s.visibleNodes[s.browserSelected]
+	}
+	steps, allPaths, fullSnap, planErr := ResolveUnifiedRestorePlan(s.browserTree, fallbackNode, rawSingleArchive)
+	if planErr != nil {
+		s.setStatus(planErr.Error(), true)
+		return
 	}
 
 	if s.restoreMode == RestoreModeNewPath && strings.TrimSpace(s.restoreDest) == "" {
 		defDest := filepath.Join(s.activeSnap.Meta.MountGuess, "restore_"+s.activeSnap.Meta.Timestamp.Format("20060102_150405"))
 		if dest != orig {
 			defDest = filepath.Join(cfg.EffectivePeerRestoreRoot(), orig, "restore_"+s.activeSnap.Meta.Timestamp.Format("20060102_150405"))
-		} else if len(paths) == 1 && !fullSnap {
-			defDest = filepath.Base(paths[0]) + ".restored"
+		} else if len(allPaths) == 1 && !fullSnap {
+			defDest = filepath.Base(allPaths[0]) + ".restored"
 		}
 		s.promptMode = promptDestPath
 		s.promptMasked = false
@@ -580,40 +943,71 @@ func (p *tuiPeerState) dispatchPoolRestoreFromBrowser(s *tuiState, includeChain 
 		return
 	}
 
-	targets := []SnapshotRecord{*s.activeSnap}
-	if includeChain {
-		targets = SnapshotChainForTarget(s.browserMountSnaps, *s.activeSnap)
-	}
-
-	s.busyLabel = fmt.Sprintf("Dispatching %d restore job(s) onto %s ...", len(targets), dest)
 	mode := s.restoreMode
 	targetDest := s.restoreDest
+	destExact := false
+	if mode == RestoreModeNewPath && !fullSnap && len(allPaths) == 1 && len(steps) > 1 &&
+		dest == orig && dest == cfg.EffectiveClient() {
+		cleanMnt := filepath.Clean(s.activeSnap.Meta.MountGuess)
+		if cleanMnt == "" || cleanMnt == "." {
+			cleanMnt = "/"
+		}
+		targetDest = resolveNewPathTarget(cleanMnt, allPaths[0], targetDest, false)
+		destExact = true
+	}
+
 	tier := s.restoreTier
 	slotPin := s.restoreSlotPin
+	s.busyLabel = fmt.Sprintf("Dispatching %d ordered restore job(s) onto %s ...", len(steps), dest)
 
 	go func() {
 		var dispatched int
+		var firstJobID string
+		var prevJobID string
 		var firstErr error
-		for _, snap := range targets {
+
+		for i, step := range steps {
 			opCtx, cancel := context.WithTimeout(s.ctx, 30*time.Second)
-			_, err := s.eng.DispatchPoolRestore(opCtx, dest, PeerRestoreJobSpec{
-				OriginClient: orig,
-				TargetSlot:   slotPin,
-				Archive:      snap.Meta,
-				MountPoint:   snap.Meta.MountGuess,
-				Tier:         tier,
-				Mode:         mode,
-				TargetDest:   targetDest,
-				MarkedPaths:  paths,
-				FullSnapshot: fullSnap,
-			})
+			spec := PeerRestoreJobSpec{
+				DependsOnJobID:  prevJobID,
+				OriginClient:    orig,
+				TargetSlot:      slotPin,
+				Archive:         step.Snapshot.Meta,
+				MountPoint:      step.Snapshot.Meta.MountGuess,
+				Tier:            tier,
+				Mode:            mode,
+				TargetDest:      targetDest,
+				TargetDestExact: destExact,
+				MarkedPaths:     step.MarkedPaths,
+				FullSnapshot:    step.FullSnapshot,
+			}
+			var job *RestoreJob
+			var err error
+			if len(steps) == 1 {
+				job, err = s.eng.DispatchPoolRestore(opCtx, dest, spec)
+			} else {
+				job, err = s.eng.DispatchPoolRestoreDeferred(opCtx, dest, spec)
+			}
 			cancel()
 			if err != nil {
 				firstErr = err
 				break
 			}
+			if i == 0 && job != nil {
+				firstJobID = job.ID
+			}
+			if job != nil {
+				prevJobID = job.ID
+			}
 			dispatched++
 		}
+
+		if firstErr == nil && len(steps) > 1 && firstJobID != "" {
+			startCtx, startCancel := context.WithTimeout(s.ctx, 20*time.Second)
+			firstErr = s.eng.StartPeerRestoreJob(startCtx, dest, firstJobID)
+			startCancel()
+		}
+
 		s.post(func(st *tuiState) {
 			st.busyLabel = ""
 			if firstErr != nil {
@@ -623,7 +1017,14 @@ func (p *tuiPeerState) dispatchPoolRestoreFromBrowser(s *tuiState, includeChain 
 			p.jobsHost = dest
 			st.view = viewJobs
 			st.jobsSelected = 0
-			st.setStatus(fmt.Sprintf("Dispatched %d restore job(s) [Origin:%s -> Dest:%s, %s]", dispatched, orig, dest, mode), false)
+			kind := "smart chain"
+			if rawSingleArchive {
+				kind = "single archive"
+			} else if dispatched == 1 && !fullSnap {
+				kind = fmt.Sprintf("direct L%d", steps[0].Snapshot.Meta.Level)
+			}
+			st.setStatus(fmt.Sprintf("Dispatched %d restore job(s) [%s, Origin:%s -> Dest:%s, %s]",
+				dispatched, kind, orig, dest, mode), false)
 			p.triggerRefreshPeerJobs(st, false, true)
 		})
 	}()
@@ -820,7 +1221,7 @@ func (p *tuiPeerState) openPeerPrompt(kind peerPromptKind, title, initial string
 	p.promptMasked = masked
 }
 
-// --- OVERLAY & VIEW 5 INPUT HANDLERS ---
+// --- OVERLAY & VIEW 4 INPUT HANDLERS ---
 
 func (p *tuiPeerState) handleOverlayInput(s *tuiState, ev tuiEvent) {
 	if p.promptKind != peerPromptNone {
@@ -935,6 +1336,9 @@ func (p *tuiPeerState) handleOverlayInput(s *tuiState, ev tuiEvent) {
 					cand := p.originItems[p.modalSelected]
 					if !cand.IsSelf && cand.Managed {
 						p.modal = peerModalNone
+						if s.view == viewBrowser {
+							s.resetTargetSelectionForOrigin(cand.Client)
+						}
 						p.startUnsealPeerFlow(s, cand.Client, s.view == viewBrowser)
 					}
 				}
@@ -946,14 +1350,14 @@ func (p *tuiPeerState) handleOverlayInput(s *tuiState, ev tuiEvent) {
 				s.resetTargetSelectionForOrigin(cand.Client)
 				s.timelineSelected = 0
 				s.timelineScroll = 0
-				inBrowser := (s.view == viewBrowser)
+				autoOpen := (s.view == viewBrowser && !s.timelineSubView)
 				if cand.NeedUnseal && !s.eng.HasUnsealedPeer(cand.Client) {
 					p.pendingPeerID = cand.Client
-					p.reopenBrowser = inBrowser
+					p.reopenBrowser = autoOpen
 					p.openPeerPrompt(peerPromptUnsealOrigin, fmt.Sprintf("Enter Pool Escrow Passphrase to unseal offline peer %s", cand.Client), "", true)
 					return
 				}
-				p.triggerRefreshOriginSnapshots(s, true, inBrowser)
+				p.triggerRefreshOriginSnapshots(s, true, autoOpen)
 			}
 		}
 
@@ -1240,7 +1644,7 @@ func (p *tuiPeerState) startUnsealPeerFlow(s *tuiState, client string, reloadOri
 		return
 	}
 	p.pendingPeerID = client
-	p.reopenBrowser = (s.view == viewBrowser)
+	p.reopenBrowser = (s.view == viewBrowser && !s.timelineSubView)
 	if reloadOriginAfter {
 		p.openPeerPrompt(peerPromptUnsealOrigin, "Enter Pool Escrow Passphrase to unseal "+client, "", true)
 	} else {
@@ -1375,7 +1779,7 @@ func (p *tuiPeerState) triggerSyncSinglePeer(s *tuiState, peer PeerRecord) {
 	}()
 }
 
-// --- VIEW 5 (`PEER POOL & ESCROW`) INPUT & RENDERING ---
+// --- VIEW 4 (`PEER POOL & ESCROW`) INPUT & RENDERING ---
 
 func cyclePeerAccessTier(cur string) string {
 	switch NormalizePeerAccess(cur) {
@@ -1484,12 +1888,21 @@ func (p *tuiPeerState) handlePeersViewInput(s *tuiState, ev tuiEvent) {
 
 		case 'h':
 			if p.peerSelected >= 0 && p.peerSelected < len(peers) {
-				chosen := peers[p.peerSelected].Client
+				cand := peers[p.peerSelected]
+				chosen := cand.Client
 				s.resetTargetSelectionForOrigin(chosen)
-				s.view = viewTimeline
+				s.view = viewBrowser
+				s.timelineSubView = false
 				s.timelineSelected = 0
 				s.timelineScroll = 0
-				p.triggerRefreshOriginSnapshots(s, true, false)
+				if chosen != cfg.EffectiveClient() && !cand.Online && cand.HasEscrow &&
+					NormalizePeerTrustMode(cand.TrustMode) == PeerTrustSealed && !s.eng.HasUnsealedPeer(chosen) {
+					p.pendingPeerID = chosen
+					p.reopenBrowser = true
+					p.openPeerPrompt(peerPromptUnsealOrigin, fmt.Sprintf("Enter Pool Escrow Passphrase to unseal offline peer %s", chosen), "", true)
+					return
+				}
+				p.triggerRefreshOriginSnapshots(s, true, true)
 			}
 
 		case 'D':

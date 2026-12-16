@@ -13,7 +13,6 @@ import (
 	"io"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"runtime"
 	"sort"
 	"strings"
@@ -492,17 +491,14 @@ func executePrivMethodInProcess(ctx context.Context, eng *Engine, method string,
 		if p.Meta.Client == "" {
 			p.Meta.Client = selfClient
 		}
-		entries, lErr := eng.LoadCatalog(ctx, p.Meta, p.PreferredSlot)
+		compressed, _, lErr := eng.LoadCatalogZstd(ctx, p.Meta, p.PreferredSlot)
 		if lErr != nil {
 			return nil, lErr
 		}
-		compressed, cErr := encodeCatalogZstd(entries)
-		if cErr != nil {
-			return nil, cErr
-		}
+		entryCnt, _ := countEntriesInZstd(compressed)
 		return PrivLoadCatalogResult{
 			CatalogZstdB64: base64.StdEncoding.EncodeToString(compressed),
-			EntryCount:     len(entries),
+			EntryCount:     entryCnt,
 		}, nil
 
 	case "priv.request_thaw":
@@ -569,6 +565,29 @@ func executePrivMethodInProcess(ctx context.Context, eng *Engine, method string,
 		}
 		return job, nil
 
+	case "priv.start_job":
+		var p privJobIDParams
+		if err := json.Unmarshal(rawParams, &p); err != nil {
+			return nil, err
+		}
+		if err := eng.LoadJobs(); err != nil {
+			return nil, err
+		}
+		eng.reconcileDependentJobs(ctx)
+		for _, j := range eng.JobsSnapshot() {
+			if j.ID == p.JobID {
+				if (j.Status == JobQueued || j.Status == JobThawing) &&
+					!eng.isJobBlockedByDependency(j) &&
+					(j.WorkerPID <= 0 || !isProcessAliveKerr(j.WorkerPID)) {
+					if dErr := eng.DispatchJobWorker(ctx, j.ID); dErr != nil {
+						return nil, dErr
+					}
+				}
+				break
+			}
+		}
+		return map[string]string{"started": p.JobID}, nil
+
 	case "priv.list_jobs":
 		if err := eng.LoadJobs(); err != nil {
 			return nil, err
@@ -579,10 +598,13 @@ func executePrivMethodInProcess(ctx context.Context, eng *Engine, method string,
 		if err := eng.LoadJobs(); err != nil {
 			return nil, err
 		}
+		eng.reconcileDependentJobs(ctx)
 		jobs := eng.JobsSnapshot()
 		for i := len(jobs) - 1; i >= 0; i-- {
 			j := jobs[i]
-			if (j.Status == JobQueued || j.Status == JobThawing) && (j.WorkerPID <= 0 || !isProcessAliveKerr(j.WorkerPID)) {
+			if (j.Status == JobQueued || j.Status == JobThawing) &&
+				!eng.isJobBlockedByDependency(j) &&
+				(j.WorkerPID <= 0 || !isProcessAliveKerr(j.WorkerPID)) {
 				_ = eng.DispatchJobWorker(ctx, j.ID)
 			}
 		}
@@ -1557,11 +1579,12 @@ func (e *Engine) ListOriginSnapshots(ctx context.Context, originClient string, t
 	return snaps, clients, modeBadge, err
 }
 
-// LoadOriginCatalog loads and verifies a snapshot catalog, delegating over SSH to an online Origin peer
-// when the peer's key is sealed (zero passphrase required while Origin is online).
-func (e *Engine) LoadOriginCatalog(ctx context.Context, meta ArchiveMeta, preferredSlot int) ([]CatalogEntry, error) {
-	if entries, ok := e.CachedCatalogEntries(meta.BaseName); ok {
-		return entries, nil
+// EnsureOriginCatalogIndex opens or builds a low-RAM KERRIDX1 catalog index for meta,
+// checking local disk cache first, delegating raw zstd bytes over SSH to an online Origin peer
+// when sealed, and falling back to direct target store verification.
+func (e *Engine) EnsureOriginCatalogIndex(ctx context.Context, meta ArchiveMeta, preferredSlot int) (*CatalogIndex, error) {
+	if idx, ok := e.tryOpenLocalCatalogIndex(meta); ok {
+		return idx, nil
 	}
 	cfg := e.ConfigSnapshot()
 	selfClient := cfg.EffectiveClient()
@@ -1575,24 +1598,26 @@ func (e *Engine) LoadOriginCatalog(ctx context.Context, meta ArchiveMeta, prefer
 					Meta:          meta,
 					PreferredSlot: preferredSlot,
 				}, &res); err == nil && res.CatalogZstdB64 != "" {
-					compressed, dErr := base64.StdEncoding.DecodeString(res.CatalogZstdB64)
-					if dErr == nil {
-						if entries, zErr := decodeCatalogZstd(compressed); zErr == nil {
-							if hasLocalConfigAccess(cfg) {
-								localCachePath := strings.TrimSpace(cfg.CatalogCacheDir(meta.Client))
-								if localCachePath != "" {
-									_ = writeAtomic0600(filepath.Join(localCachePath, meta.BaseName+"_list.zst"), compressed)
-								}
-							}
-							e.CacheCatalogEntries(meta.BaseName, entries)
-							return entries, nil
+					if compressed, dErr := base64.StdEncoding.DecodeString(res.CatalogZstdB64); dErr == nil {
+						if idx, iErr := e.IndexCatalogZstdBytes(meta, compressed); iErr == nil {
+							return idx, nil
 						}
 					}
 				}
 			}
 		}
 	}
-	return e.LoadCatalog(ctx, meta, preferredSlot)
+	return e.EnsureCatalogIndex(ctx, meta, preferredSlot)
+}
+
+// LoadOriginCatalog loads and verifies a snapshot catalog, delegating over SSH to an online Origin peer
+// when the peer's key is sealed (zero passphrase required while Origin is online).
+func (e *Engine) LoadOriginCatalog(ctx context.Context, meta ArchiveMeta, preferredSlot int) ([]CatalogEntry, error) {
+	idx, err := e.EnsureOriginCatalogIndex(ctx, meta, preferredSlot)
+	if err != nil {
+		return nil, err
+	}
+	return idx.ReadAllEntries()
 }
 
 // RequestOriginThaw submits a Glacier RestoreObject request via online Origin delegation or direct target fallback.
@@ -1723,10 +1748,47 @@ func (e *Engine) DispatchPoolRestore(ctx context.Context, destClient string, spe
 	return e.dispatchPoolRestoreInternal(ctx, destClient, spec, false)
 }
 
-// DispatchPoolRestoreDeferred enqueues a subsequent restore job in a thawing remote `-X` chain without
-// launching an out-of-order extraction worker, pre-submitting any S3 Glacier thaw request on destClient.
+// DispatchPoolRestoreDeferred enqueues a restore job without immediately starting an extraction worker,
+// pre-submitting any S3 Glacier thaw request on destClient so multi-archive chains execute strictly in order.
 func (e *Engine) DispatchPoolRestoreDeferred(ctx context.Context, destClient string, spec PeerRestoreJobSpec) (*RestoreJob, error) {
 	return e.dispatchPoolRestoreInternal(ctx, destClient, spec, true)
+}
+
+// StartPeerRestoreJob launches the detached worker for jobID on self or a remote Destination peer,
+// falling back to priv.poll_jobs if a remote peer is running an older binary without priv.start_job.
+func (e *Engine) StartPeerRestoreJob(ctx context.Context, destClient, jobID string) error {
+	cfg := e.ConfigSnapshot()
+	cleanDest := strings.TrimSpace(destClient)
+	if cleanDest == "" || cleanDest == cfg.EffectiveClient() {
+		_ = e.LoadJobs()
+		e.reconcileDependentJobs(ctx)
+		for _, j := range e.JobsSnapshot() {
+			if j.ID == jobID {
+				if (j.Status == JobQueued || j.Status == JobThawing) &&
+					!e.isJobBlockedByDependency(j) &&
+					(j.WorkerPID <= 0 || !isProcessAliveKerr(j.WorkerPID)) {
+					return e.DispatchJobWorker(ctx, jobID)
+				}
+				return nil
+			}
+		}
+		return fmt.Errorf("restore job %q not found", jobID)
+	}
+
+	reg, err := LoadPeerRegistry(cfg)
+	if err != nil {
+		return err
+	}
+	peer, ok := reg.Peers[cleanDest]
+	if !ok || strings.TrimSpace(peer.Host) == "" {
+		return fmt.Errorf("peer %q has no SSH endpoint", cleanDest)
+	}
+	err = e.callPeerRPC(ctx, peer, "priv.start_job", privJobIDParams{JobID: jobID}, nil)
+	if err != nil && strings.Contains(err.Error(), "unknown privileged RPC method") {
+		_, fErr := e.FetchPeerJobs(ctx, cleanDest, true)
+		return fErr
+	}
+	return err
 }
 
 // WaitForPeerRestoreJob polls destClient until jobID reaches COMPLETED, THAWING, FAILED, or CANCELLED,

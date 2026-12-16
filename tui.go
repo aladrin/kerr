@@ -44,8 +44,7 @@ const (
 )
 
 const (
-	viewTimeline = iota
-	viewBrowser
+	viewBrowser = iota
 	viewJobs
 	viewSettings
 	viewPeers
@@ -139,24 +138,26 @@ type settingRow struct {
 }
 
 type tuiState struct {
-	ctx         context.Context
-	eng         *Engine
-	ttyFD       int
-	asyncC      chan func(*tuiState)
-	cols, rows  int
-	view        int
-	lastView    int
-	lastFrame   string
-	sslSummary  string
-	keyFP       string
-	localMounts []MountInfo
+	ctx             context.Context
+	eng             *Engine
+	ttyFD           int
+	asyncC          chan func(*tuiState)
+	cols, rows      int
+	view            int
+	lastView        int
+	lastTimelineSub bool
+	lastFrame       string
+	sslSummary      string
+	keyFP           string
+	localMounts     []MountInfo
 
 	statusMsg   string
 	statusIsErr bool
 	busyLabel   string
 	aboutOpen   bool
 
-	// View 0: Dump Timeline
+	// View 0: Unified Point-in-Time Snapshot Browser (default) & Hidden Archive Inventory ('i')
+	timelineSubView  bool
 	activeTargetSlot int  // 0 = auto-selecting highest-ranked ready target; 1 or 2 = active 1-based slot
 	targetSlotPinned bool // true when -g 1|2 was passed or operator manually cycled slot with 'g'
 	activeClient     string
@@ -167,26 +168,40 @@ type tuiState struct {
 	timelineSelected int
 	timelineScroll   int
 
-	// View 1: Snapshot Browser & Time-Travel
 	browserMountSnaps []SnapshotRecord
 	browserSnapIdx    int
 	activeSnap        *SnapshotRecord
-	catalogTree       *CatalogTree
-	visibleNodes      []*CatalogNode
+	browserTree       *UnifiedBrowserTree
+	visibleNodes      []*BrowserNode
 	browserSelected   int
 	browserScroll     int
-	expandedRelPaths  map[string]bool
-	savedMarks        map[string]bool
-	restoreMode       string
-	restoreDest       string
-	restoreTier       string
-	restoreSlotPin    int // 0 = AUTO (Highest-ranked READY), 1 = Slot 1, 2 = Slot 2
+	browserShowDel    bool
+	savedExpanded     []string
+	savedMarks        []string
+	savedFullMarked   bool
+	browserLoadSeq    uint64
 
-	// View 2: Jobs & Glacier Monitor
+	versionModalOpen    bool
+	versionModalPath    string
+	versionModalAll     []FileVersionInfo
+	versionModalItems   []FileVersionInfo
+	versionModalIdxs    []int
+	versionModalShowAll bool
+	versionModalSel     int
+	versionModalScroll  int
+	versionModalLoading bool
+	versionModalLoadMsg string
+
+	restoreMode    string
+	restoreDest    string
+	restoreTier    string
+	restoreSlotPin int // 0 = AUTO (Highest-ranked READY), 1 = Slot 1, 2 = Slot 2
+
+	// View 1: Jobs & Glacier Monitor
 	jobsSelected int
 	jobsScroll   int
 
-	// View 3: Targets & System Config
+	// View 2: Targets & System Config
 	cfgDraft        *Config
 	cfgDirty        bool
 	editSlotIdx     int // 0 = Slot 1, 1 = Slot 2
@@ -194,7 +209,7 @@ type tuiState struct {
 	settingScroll   int
 	pendingField    settingFieldID
 
-	// View 4: Peer Pool, Hybrid Escrow, & Cross-Peer Modals
+	// View 3: Peer Pool, Hybrid Escrow, & Cross-Peer Modals
 	peers tuiPeerState
 
 	// Shared filter & modal prompt
@@ -483,7 +498,7 @@ func compactSSLSummary(summary string) string {
 	return strings.Join(strings.Fields(s), " ")
 }
 
-// RunTUI launches the 5-view Kerr terminal console on OpenBSD, FreeBSD, NetBSD, DragonFly, illumos, Linux, or Plan 9.
+// RunTUI launches the 4-view restore-first Kerr terminal console on OpenBSD, FreeBSD, NetBSD, DragonFly, illumos, Linux, or Plan 9.
 func RunTUI(ctx context.Context, eng *Engine, initialSlot int) error {
 	sess, err := openRawTTYSession()
 	if err != nil {
@@ -522,13 +537,11 @@ func RunTUI(ctx context.Context, eng *Engine, initialSlot int) error {
 		asyncC:           make(chan func(*tuiState), 64),
 		cols:             cols,
 		rows:             rows,
-		view:             viewTimeline,
+		view:             viewBrowser,
 		lastView:         -1,
 		activeTargetSlot: startSlot,
 		targetSlotPinned: slotPinned,
 		activeClient:     cfg.EffectiveClient(),
-		expandedRelPaths: make(map[string]bool),
-		savedMarks:       make(map[string]bool),
 		restoreMode:      RestoreModeOverwrite,
 		restoreTier:      cfg.EffectiveTier(""),
 		restoreSlotPin:   initialSlot,
@@ -551,10 +564,10 @@ func RunTUI(ctx context.Context, eng *Engine, initialSlot int) error {
 	if cfg.ValidateTargets() != nil {
 		if st.peers.reg != nil && len(st.peers.reg.Peers) > 1 {
 			st.view = viewPeers
-			st.setStatus("No local targets configured — select an Origin peer ('h') or configure targets in View 4.", false)
+			st.setStatus("No local targets configured — select an Origin peer ('h') or configure targets in View 3.", false)
 		} else {
 			st.view = viewSettings
-			st.setStatus("Configure up to 2 backup targets (View 4) or enroll peers (View 5) & press 's' to save.", false)
+			st.setStatus("Configure up to 2 backup targets (View 3) or enroll peers (View 4) & press 's' to save.", false)
 		}
 	} else {
 		st.triggerRefreshSnapshots(true)
@@ -646,11 +659,86 @@ func (s *tuiState) setStatus(msg string, isErr bool) {
 	s.statusIsErr = isErr
 }
 
+func preferredDefaultSnapshot(snaps []SnapshotRecord) SnapshotRecord {
+	for _, sn := range snaps {
+		if filepath.Clean(sn.Meta.MountGuess) == "/" {
+			return sn
+		}
+	}
+	return snaps[0]
+}
+
+func (s *tuiState) clearBrowserState() {
+	s.browserLoadSeq++
+	s.browserMountSnaps = nil
+	s.browserSnapIdx = 0
+	s.activeSnap = nil
+	s.browserTree = nil
+	s.visibleNodes = nil
+	s.browserSelected = 0
+	s.browserScroll = 0
+	s.savedExpanded = nil
+	s.savedMarks = nil
+	s.savedFullMarked = false
+	s.versionModalOpen = false
+	s.versionModalAll = nil
+	s.versionModalItems = nil
+	s.versionModalIdxs = nil
+	s.versionModalLoading = false
+	s.versionModalLoadMsg = ""
+}
+
 func (s *tuiState) resetTargetSelectionForOrigin(client string) {
-	s.activeClient = strings.TrimSpace(client)
+	clean := strings.TrimSpace(client)
+	if clean != s.activeClient {
+		s.clearBrowserState()
+		s.mountFilter = ""
+	}
+	s.activeClient = clean
 	s.activeTargetSlot = 0
 	s.targetSlotPinned = false
 	s.restoreSlotPin = 0
+}
+
+func (s *tuiState) ensureBrowserInitialized() {
+	if s.activeSnap != nil || len(s.snapshots) == 0 || s.busyLabel != "" {
+		return
+	}
+	if s.mountFilter != "" {
+		list := s.filteredTimelineSnapshots()
+		if len(list) > 0 {
+			idx := s.timelineSelected
+			if idx < 0 || idx >= len(list) {
+				idx = 0
+			}
+			s.openSnapshotInBrowser(list[idx], "")
+			return
+		}
+	}
+	s.openSnapshotInBrowser(preferredDefaultSnapshot(s.snapshots), "")
+}
+
+func (s *tuiState) toggleTimelineSubView() {
+	if !s.timelineSubView {
+		s.timelineSubView = true
+		s.filterText = ""
+		if s.browserTree != nil {
+			s.browserTree.InvalidateFilter()
+		}
+		if s.activeSnap != nil {
+			list := s.filteredTimelineSnapshots()
+			for i, rec := range list {
+				if rec.Meta.BaseName == s.activeSnap.Meta.BaseName {
+					s.timelineSelected = i
+					break
+				}
+			}
+		}
+		return
+	}
+	s.timelineSubView = false
+	s.filterText = ""
+	s.ensureBrowserInitialized()
 }
 
 func (s *tuiState) originAvailableSlots(cfg *Config) []OriginTargetSlot {
@@ -860,10 +948,10 @@ func clampViewport(sel, scroll, total, height int) (int, int) {
 	return sel, scroll
 }
 
-// --- ASYNC OPERATIONS ---
+// --- ASYNC OPERATIONS & UNIFIED SNAPSHOT BROWSER STATE ---
 
 func (s *tuiState) triggerRefreshSnapshots(probeRestore bool) {
-	s.peers.triggerRefreshOriginSnapshots(s, probeRestore, false)
+	s.peers.triggerRefreshOriginSnapshots(s, probeRestore, !s.timelineSubView)
 }
 
 func (s *tuiState) cycleActiveTargetSlot() {
@@ -889,6 +977,7 @@ func (s *tuiState) cycleActiveTargetSlot() {
 	s.targetSlotPinned = true
 	s.timelineSelected = 0
 	s.timelineScroll = 0
+	s.clearBrowserState()
 	s.triggerRefreshSnapshots(true)
 }
 
@@ -898,7 +987,7 @@ func (s *tuiState) filteredTimelineSnapshots() []SnapshotRecord {
 		if s.mountFilter != "" && !strings.EqualFold(snap.Meta.MountGuess, s.mountFilter) {
 			continue
 		}
-		if s.filterText != "" && s.view == viewTimeline {
+		if s.filterText != "" && s.view == viewBrowser && s.timelineSubView {
 			hay := snap.Meta.BaseName + " " + snap.Meta.MountGuess + " " + snap.GlacierState + " " + snap.DataClass
 			if rx, err := regexp.Compile("(?i)" + s.filterText); err == nil {
 				if !rx.MatchString(hay) {
@@ -914,77 +1003,52 @@ func (s *tuiState) filteredTimelineSnapshots() []SnapshotRecord {
 }
 
 func (s *tuiState) captureTreeState() {
-	if s.catalogTree == nil || s.catalogTree.Root == nil {
+	if s.browserTree == nil || s.browserTree.Root == nil {
 		return
 	}
-	exp := make(map[string]bool)
-	marks := make(map[string]bool)
-	var walk func(n *CatalogNode)
-	walk = func(n *CatalogNode) {
-		if n != s.catalogTree.Root {
-			if n.IsDir && n.Expanded {
-				exp[n.RelPath] = true
-			}
-			if n.Marked && len(n.Children) == 0 {
-				marks[n.RelPath] = true
-			}
-		}
-		for _, ch := range n.Children {
-			walk(ch)
-		}
-	}
-	walk(s.catalogTree.Root)
-	s.expandedRelPaths = exp
-	s.savedMarks = marks
+	s.savedExpanded, s.savedMarks, s.savedFullMarked = s.browserTree.CaptureUIState()
 }
 
 func (s *tuiState) openSnapshotInBrowser(snap SnapshotRecord, anchorPath string) {
+	s.timelineSubView = false
 	s.peers.openSnapshotInBrowserPeerAware(s, snap, anchorPath)
 }
 
-func (s *tuiState) applyLoadedCatalog(snap SnapshotRecord, entries []CatalogEntry, anchorPath string) {
-	tree := BuildCatalogTree(snap.Meta.MountGuess, entries)
-	for _, ch := range tree.Root.Children {
-		ch.Expanded = false
+func (s *tuiState) applyUnifiedSnapshotSet(set *PointInTimeSnapshotSet, anchorPath string) {
+	tree, err := NewUnifiedBrowserTree(set, s.browserShowDel)
+	if err != nil {
+		s.browserTree = nil
+		s.visibleNodes = nil
+		s.setStatus("Catalog merge error: "+err.Error(), true)
+		return
 	}
-	for rel := range s.expandedRelPaths {
-		if n, ok := tree.ByPath[rel]; ok && n.IsDir {
-			n.Expanded = true
+	tree.RestoreUIState(s.savedExpanded, s.savedMarks, s.savedFullMarked)
+
+	resolvedAnchor := anchorPath
+	if resolvedAnchor != "" {
+		if node, lErr := tree.ExpandPath(resolvedAnchor); lErr == nil && node != nil {
+			resolvedAnchor = node.RelPath
 		}
 	}
-	for rel := range s.savedMarks {
-		if n, ok := tree.ByPath[rel]; ok {
-			tree.SetMark(n, true)
-		}
+	s.browserTree = tree
+	s.refreshVisibleNodes(resolvedAnchor)
+	if s.versionModalOpen {
+		s.refreshVersionModalHistory()
 	}
-	for probe := anchorPath; probe != ""; {
-		if n, ok := tree.ByPath[probe]; ok {
-			tree.ExpandAncestors(n)
-			anchorPath = probe
-			break
-		}
-		if idx := strings.LastIndexByte(probe, '/'); idx != -1 {
-			probe = probe[:idx]
-		} else {
-			probe = ""
-		}
-	}
-	s.catalogTree = tree
-	s.refreshVisibleNodes(anchorPath)
 }
 
 func (s *tuiState) refreshVisibleNodes(anchorPath string) {
-	if s.catalogTree == nil {
+	if s.browserTree == nil {
 		s.visibleNodes = nil
 		s.browserSelected = 0
 		s.browserScroll = 0
 		return
 	}
 	f := ""
-	if s.view == viewBrowser {
+	if s.view == viewBrowser && !s.timelineSubView {
 		f = s.filterText
 	}
-	s.visibleNodes = s.catalogTree.Flatten(f)
+	s.visibleNodes = s.browserTree.Flatten(f)
 	if anchorPath != "" {
 		for i, n := range s.visibleNodes {
 			if n.RelPath == anchorPath {
@@ -996,6 +1060,13 @@ func (s *tuiState) refreshVisibleNodes(anchorPath string) {
 	s.browserSelected, s.browserScroll = clampViewport(s.browserSelected, s.browserScroll, len(s.visibleNodes), s.browserTreeRows())
 }
 
+func (s *tuiState) currentBrowserAnchorPath() string {
+	if s.browserSelected >= 0 && s.browserSelected < len(s.visibleNodes) {
+		return s.visibleNodes[s.browserSelected].RelPath
+	}
+	return ""
+}
+
 func (s *tuiState) stepSnapshotDate(delta int) {
 	if len(s.browserMountSnaps) <= 1 {
 		s.setStatus("Only 1 snapshot available for this mountpoint.", false)
@@ -1003,18 +1074,155 @@ func (s *tuiState) stepSnapshotDate(delta int) {
 	}
 	next := s.browserSnapIdx + delta
 	if next < 0 {
-		s.setStatus("Already at newest dump date for this mount.", false)
+		s.setStatus("Already at newest capture date for this mount.", false)
 		return
 	}
 	if next >= len(s.browserMountSnaps) {
-		s.setStatus("Already at oldest dump date for this mount.", false)
+		s.setStatus("Already at oldest capture date for this mount.", false)
 		return
 	}
-	anchor := ""
-	if s.browserSelected >= 0 && s.browserSelected < len(s.visibleNodes) {
-		anchor = s.visibleNodes[s.browserSelected].RelPath
+	s.openSnapshotInBrowser(s.browserMountSnaps[next], s.currentBrowserAnchorPath())
+}
+
+func (s *tuiState) switchBrowserMount(mountGuess string) {
+	for _, sn := range s.snapshots {
+		if strings.EqualFold(sn.Meta.MountGuess, mountGuess) {
+			s.mountFilter = sn.Meta.MountGuess
+			s.timelineSelected = 0
+			s.openSnapshotInBrowser(sn, "")
+			return
+		}
 	}
-	s.openSnapshotInBrowser(s.browserMountSnaps[next], anchor)
+}
+
+func (s *tuiState) cycleBrowserMount() {
+	if len(s.mountSnaps) <= 1 {
+		s.setStatus("Only 1 mountpoint available for this origin.", false)
+		return
+	}
+	curMount := ""
+	if s.activeSnap != nil {
+		curMount = s.activeSnap.Meta.MountGuess
+	}
+	nextIdx := 0
+	for i, m := range s.mountSnaps {
+		if strings.EqualFold(m, curMount) {
+			nextIdx = (i + 1) % len(s.mountSnaps)
+			break
+		}
+	}
+	s.switchBrowserMount(s.mountSnaps[nextIdx])
+}
+
+func (s *tuiState) toggleShowDeleted() {
+	if s.activeSnap == nil {
+		return
+	}
+	s.browserShowDel = !s.browserShowDel
+	anchor := s.currentBrowserAnchorPath()
+	s.openSnapshotInBrowser(*s.activeSnap, anchor)
+	if s.browserShowDel {
+		s.setStatus("Showing deleted historical entries [DEL] from prior L0 baselines ('.' to hide).", false)
+	} else {
+		s.setStatus("Hiding deleted historical entries ('.' to show).", false)
+	}
+}
+
+// selectCaptureEvents filters a full mountpoint FileHistory down to only the snapshots
+// that directly captured (L0 baseline, added, modified) or first deleted the path.
+func selectCaptureEvents(all []FileVersionInfo) ([]FileVersionInfo, []int) {
+	var items []FileVersionInfo
+	var idxs []int
+	for i, h := range all {
+		if h.CatalogLoaded && h.DirectEvent {
+			items = append(items, h)
+			idxs = append(idxs, i)
+		}
+	}
+	if len(items) == 0 {
+		seenSource := make(map[string]bool)
+		for i, h := range all {
+			if h.CatalogLoaded && h.Present && h.SourceArchive.BaseName == h.Snapshot.Meta.BaseName && !seenSource[h.SourceArchive.BaseName] {
+				seenSource[h.SourceArchive.BaseName] = true
+				items = append(items, h)
+				idxs = append(idxs, i)
+			}
+		}
+	}
+	return items, idxs
+}
+
+func (s *tuiState) refreshVersionModalHistory() {
+	var preferBase string
+	if s.versionModalSel >= 0 && s.versionModalSel < len(s.versionModalItems) {
+		preferBase = s.versionModalItems[s.versionModalSel].Snapshot.Meta.BaseName
+	} else if s.browserSelected >= 0 && s.browserSelected < len(s.visibleNodes) {
+		preferBase = s.visibleNodes[s.browserSelected].SourceSnap.Meta.BaseName
+	}
+	if preferBase == "" && s.activeSnap != nil {
+		preferBase = s.activeSnap.Meta.BaseName
+	}
+
+	s.versionModalAll = s.eng.FileHistory(s.browserMountSnaps, s.versionModalPath)
+	if s.versionModalShowAll {
+		s.versionModalItems = append([]FileVersionInfo(nil), s.versionModalAll...)
+		s.versionModalIdxs = make([]int, len(s.versionModalAll))
+		for i := range s.versionModalAll {
+			s.versionModalIdxs[i] = i
+		}
+	} else {
+		s.versionModalItems, s.versionModalIdxs = selectCaptureEvents(s.versionModalAll)
+	}
+
+	sel := 0
+	if preferBase != "" {
+		found := false
+		for i, it := range s.versionModalItems {
+			if it.Snapshot.Meta.BaseName == preferBase {
+				sel = i
+				found = true
+				break
+			}
+		}
+		if !found && s.activeSnap != nil {
+			for i, it := range s.versionModalItems {
+				if it.Snapshot.Meta.BaseName == s.activeSnap.Meta.BaseName {
+					sel = i
+					break
+				}
+			}
+		}
+	}
+	s.versionModalSel = sel
+	if s.versionModalSel >= len(s.versionModalItems) {
+		s.versionModalSel = max(0, len(s.versionModalItems)-1)
+	}
+}
+
+func (s *tuiState) openVersionTimelineModal() {
+	if s.activeSnap == nil || len(s.browserMountSnaps) == 0 {
+		s.setStatus("No active snapshot loaded.", true)
+		return
+	}
+	s.versionModalPath = s.currentBrowserAnchorPath()
+	s.versionModalShowAll = false
+	s.versionModalItems = nil
+	s.versionModalIdxs = nil
+	s.versionModalSel = 0
+	s.versionModalScroll = 0
+	s.refreshVersionModalHistory()
+	s.versionModalOpen = true
+
+	needLoad := false
+	for _, sn := range s.browserMountSnaps {
+		if sn.HasAuthenticatedCatalog() && !s.eng.HasIndexedCatalog(sn.Meta) {
+			needLoad = true
+			break
+		}
+	}
+	if needLoad && !s.versionModalLoading {
+		s.peers.preloadVersionTimelineCatalogs(s)
+	}
 }
 
 func (s *tuiState) triggerThawSnapshot(snap SnapshotRecord) {
@@ -1057,8 +1265,8 @@ func (s *tuiState) cycleRestoreSlotPin() {
 	}
 }
 
-func (s *tuiState) dispatchRestoreFromBrowser(includeChain bool) {
-	s.peers.dispatchPoolRestoreFromBrowser(s, includeChain)
+func (s *tuiState) dispatchRestoreFromBrowser(rawSingleArchive bool) {
+	s.peers.dispatchPoolRestoreFromBrowser(s, rawSingleArchive)
 }
 
 func (s *tuiState) triggerPollJobs(silent bool) {
@@ -1089,6 +1297,9 @@ func (s *tuiState) triggerDeleteSnapshot(snap SnapshotRecord) {
 			if err != nil {
 				st.setStatus("Delete error: "+err.Error(), true)
 				return
+			}
+			if st.activeSnap != nil && st.activeSnap.Meta.BaseName == snap.Meta.BaseName {
+				st.clearBrowserState()
 			}
 			st.setStatus(fmt.Sprintf("Deleted snapshot %s from target %d (%s).", snap.Meta.BaseName, slot, strings.ToUpper(stores[0].Driver())), false)
 			st.triggerRefreshSnapshots(false)
@@ -1263,7 +1474,7 @@ func (s *tuiState) buildSettingRows() []settingRow {
 		settingRow{id: fieldActionTest, label: "[ Test Configured Target(s) & ChaCha20+HMAC Self-Test ]", isAction: true, gapAbove: true},
 		settingRow{id: fieldActionSave, label: "[ Save Configuration to Disk (0600) ]", isAction: true},
 		settingRow{id: fieldActionGenKey, label: "[ Generate / Verify Client 0400 Keyfile ]", isAction: true},
-		settingRow{id: fieldActionPeersView, label: "[ Manage Peer Pool, Hybrid Escrow & Passphrase (View 5) -> ]", isAction: true},
+		settingRow{id: fieldActionPeersView, label: "[ Manage Peer Pool, Hybrid Escrow & Passphrase (View 4) -> ]", isAction: true},
 		settingRow{id: fieldActionAbout, label: fmt.Sprintf("[ About Kerr v%s ]", Version()), isAction: true},
 	)
 	return rows
@@ -1287,6 +1498,95 @@ func cycleSlotDriverType(slotIdx int, current string) string {
 
 // --- INPUT DISPATCH ---
 
+func (s *tuiState) triggerThawActiveChain() {
+	if s.activeSnap == nil {
+		return
+	}
+	var chain []SnapshotRecord
+	if s.browserTree != nil && s.browserTree.Set != nil && len(s.browserTree.Set.LiveChain) > 0 {
+		chain = append(chain, s.browserTree.Set.LiveChain...)
+	} else {
+		chain = []SnapshotRecord{*s.activeSnap}
+	}
+
+	var toThaw []SnapshotRecord
+	for _, sn := range chain {
+		if sn.GlacierState != GlacierReady {
+			toThaw = append(toThaw, sn)
+		}
+	}
+	if len(toThaw) <= 1 {
+		target := *s.activeSnap
+		if len(toThaw) == 1 {
+			target = toThaw[0]
+		}
+		s.triggerThawSnapshot(target)
+		return
+	}
+
+	tier := s.restoreTier
+	fallbackSlot := max(1, s.activeTargetSlot)
+	s.busyLabel = fmt.Sprintf("Submitting Glacier thaw (%s) for %d chain archive(s) ...", tier, len(toThaw))
+
+	go func() {
+		statesByBase := make(map[string]string, len(toThaw))
+		var firstErr error
+		lastState := ""
+		for _, sn := range toThaw {
+			slot := sn.TargetSlot
+			if slot <= 0 {
+				slot = fallbackSlot
+			}
+			opCtx, cancel := context.WithTimeout(s.ctx, 30*time.Second)
+			st, err := s.eng.RequestOriginThaw(opCtx, sn, slot, tier)
+			cancel()
+			if err != nil {
+				if firstErr == nil {
+					firstErr = err
+				}
+				continue
+			}
+			statesByBase[sn.Meta.BaseName] = st
+			lastState = st
+		}
+
+		s.post(func(st *tuiState) {
+			st.busyLabel = ""
+			for base, newState := range statesByBase {
+				for i := range st.snapshots {
+					if st.snapshots[i].Meta.BaseName == base {
+						st.snapshots[i].GlacierState = newState
+					}
+				}
+				for i := range st.browserMountSnaps {
+					if st.browserMountSnaps[i].Meta.BaseName == base {
+						st.browserMountSnaps[i].GlacierState = newState
+					}
+				}
+				if st.activeSnap != nil && st.activeSnap.Meta.BaseName == base {
+					st.activeSnap.GlacierState = newState
+				}
+				if st.browserTree != nil && st.browserTree.Set != nil {
+					for i := range st.browserTree.Set.LiveChain {
+						if st.browserTree.Set.LiveChain[i].Meta.BaseName == base {
+							st.browserTree.Set.LiveChain[i].GlacierState = newState
+						}
+					}
+				}
+			}
+			if st.versionModalOpen {
+				st.refreshVersionModalHistory()
+			}
+			if firstErr != nil {
+				st.setStatus(firstErr.Error(), true)
+				return
+			}
+			st.setStatus(fmt.Sprintf("Submitted Glacier thaw (%s) for %d chain archive(s) [state: %s]",
+				tier, len(statesByBase), lastState), false)
+		})
+	}()
+}
+
 func (s *tuiState) handleInput(ev tuiEvent) bool {
 	if ev.Kind == keyQuit {
 		return true
@@ -1303,6 +1603,10 @@ func (s *tuiState) handleInput(ev tuiEvent) bool {
 		}
 		return false
 	}
+	if s.versionModalOpen {
+		s.handleVersionModalInput(ev)
+		return false
+	}
 	if s.peers.hasActiveOverlay() {
 		s.peers.handleOverlayInput(s, ev)
 		return false
@@ -1313,15 +1617,31 @@ func (s *tuiState) handleInput(ev tuiEvent) bool {
 	}
 	switch ev.Kind {
 	case keyLeft:
+		s.timelineSubView = false
 		s.view = (s.view - 1 + totalViews) % totalViews
+		if s.view == viewBrowser {
+			s.ensureBrowserInitialized()
+		}
 		return false
 	case keyRight, keyTab:
+		s.timelineSubView = false
 		s.view = (s.view + 1) % totalViews
+		if s.view == viewBrowser {
+			s.ensureBrowserInitialized()
+		}
 		return false
 	case keyEsc:
 		if s.filterText != "" {
 			s.filterText = ""
+			if s.browserTree != nil {
+				s.browserTree.InvalidateFilter()
+			}
 			s.refreshVisibleNodes("")
+			return false
+		}
+		if s.view == viewBrowser && s.timelineSubView {
+			s.timelineSubView = false
+			s.ensureBrowserInitialized()
 		}
 		return false
 	case keyRune:
@@ -1334,10 +1654,12 @@ func (s *tuiState) handleInput(ev tuiEvent) bool {
 		}
 	}
 	switch s.view {
-	case viewTimeline:
-		s.handleTimelineInput(ev)
 	case viewBrowser:
-		s.handleBrowserInput(ev)
+		if s.timelineSubView {
+			s.handleTimelineInput(ev)
+		} else {
+			s.handleBrowserInput(ev)
+		}
 	case viewJobs:
 		s.handleJobsInput(ev)
 	case viewSettings:
@@ -1346,6 +1668,57 @@ func (s *tuiState) handleInput(ev tuiEvent) bool {
 		s.peers.handlePeersViewInput(s, ev)
 	}
 	return false
+}
+
+func (s *tuiState) handleVersionModalInput(ev tuiEvent) {
+	total := len(s.versionModalItems)
+	switch ev.Kind {
+	case keyEsc:
+		s.versionModalOpen = false
+	case keyUp:
+		s.versionModalSel = moveCursor(s.versionModalSel, -1, total)
+	case keyDown:
+		s.versionModalSel = moveCursor(s.versionModalSel, 1, total)
+	case keyPageUp:
+		s.versionModalSel = moveCursor(s.versionModalSel, -6, total)
+	case keyPageDown:
+		s.versionModalSel = moveCursor(s.versionModalSel, 6, total)
+	case keyHome:
+		s.versionModalSel = 0
+	case keyEnd:
+		s.versionModalSel = max(0, total-1)
+	case keyEnter:
+		if s.versionModalSel >= 0 && s.versionModalSel < total {
+			chosen := s.versionModalItems[s.versionModalSel]
+			anchor := s.versionModalPath
+			if chosen.CatalogLoaded && !chosen.Present && chosen.State == VersionDeleted {
+				s.browserShowDel = true
+			}
+			s.versionModalOpen = false
+			s.openSnapshotInBrowser(chosen.Snapshot, anchor)
+		}
+	case keyRune:
+		switch ev.Ch {
+		case 'v', 'V', ' ':
+			s.versionModalOpen = false
+		case 'a', 'A':
+			s.versionModalShowAll = !s.versionModalShowAll
+			s.versionModalScroll = 0
+			s.refreshVersionModalHistory()
+		case '[', '<':
+			s.versionModalSel = moveCursor(s.versionModalSel, 1, total)
+		case ']', '>':
+			s.versionModalSel = moveCursor(s.versionModalSel, -1, total)
+		case 'p', 'P':
+			if !s.versionModalLoading {
+				s.peers.preloadVersionTimelineCatalogs(s)
+			}
+		case 'T':
+			if s.versionModalSel >= 0 && s.versionModalSel < total {
+				s.triggerThawSnapshot(s.versionModalItems[s.versionModalSel].Snapshot)
+			}
+		}
+	}
 }
 
 func (s *tuiState) handlePromptInput(ev tuiEvent) {
@@ -1366,6 +1739,9 @@ func (s *tuiState) handlePromptInput(ev tuiEvent) {
 	case keyEsc:
 		if s.promptMode == promptFilter {
 			s.filterText = ""
+			if s.browserTree != nil {
+				s.browserTree.InvalidateFilter()
+			}
 			s.refreshVisibleNodes("")
 		}
 		s.promptMode = promptNone
@@ -1374,6 +1750,9 @@ func (s *tuiState) handlePromptInput(ev tuiEvent) {
 		s.promptBuf = ""
 		if s.promptMode == promptFilter {
 			s.filterText = ""
+			if s.browserTree != nil {
+				s.browserTree.InvalidateFilter()
+			}
 			s.refreshVisibleNodes("")
 		}
 	case keyBackspace:
@@ -1449,8 +1828,10 @@ func (s *tuiState) handleTimelineInput(ev tuiEvent) {
 		}
 	case keyRune:
 		switch ev.Ch {
+		case 'i', 'I':
+			s.toggleTimelineSubView()
 		case '/':
-			s.promptMode, s.promptMasked, s.promptTitle, s.promptBuf = promptFilter, false, "Filter snapshots (regex/substring)", s.filterText
+			s.promptMode, s.promptMasked, s.promptTitle, s.promptBuf = promptFilter, false, "Filter archive inventory (regex/substring)", s.filterText
 		case 'w':
 			s.timelineSelected = moveCursor(s.timelineSelected, -step, len(list))
 		case 's':
@@ -1499,6 +1880,9 @@ func (s *tuiState) handleTimelineInput(ev tuiEvent) {
 }
 
 func (s *tuiState) handleBrowserInput(ev tuiEvent) {
+	if s.activeSnap == nil && len(s.snapshots) > 0 {
+		s.ensureBrowserInitialized()
+	}
 	total := len(s.visibleNodes)
 	step := max(5, s.browserTreeRows()-2)
 	switch ev.Kind {
@@ -1515,39 +1899,63 @@ func (s *tuiState) handleBrowserInput(ev tuiEvent) {
 	case keyEnd:
 		s.browserSelected = max(0, total-1)
 	case keyEnter:
-		if s.catalogTree != nil && s.browserSelected >= 0 && s.browserSelected < total {
+		if s.browserTree != nil && s.browserSelected >= 0 && s.browserSelected < total {
 			node := s.visibleNodes[s.browserSelected]
 			if s.filterText != "" {
+				targetRel := node.RelPath
 				s.filterText = ""
-				s.catalogTree.ExpandAncestors(node)
-				s.refreshVisibleNodes(node.RelPath)
+				s.browserTree.InvalidateFilter()
+				if located, err := s.browserTree.ExpandPath(targetRel); err == nil && located != nil {
+					targetRel = located.RelPath
+				}
+				s.refreshVisibleNodes(targetRel)
 				return
 			}
-			if node.IsDir && len(node.Children) > 0 {
-				node.Expanded = !node.Expanded
-				s.refreshVisibleNodes(node.RelPath)
-			} else if node != s.catalogTree.Root {
-				s.catalogTree.ToggleMark(node)
+			if node.IsDir {
+				if node != s.browserTree.Root {
+					if err := s.browserTree.ToggleExpand(node); err != nil {
+						s.setStatus("Directory index read error: "+err.Error(), true)
+						return
+					}
+					s.refreshVisibleNodes(node.RelPath)
+				}
+			} else {
+				s.browserTree.ToggleMark(node)
 			}
 		}
 	case keyRune:
 		switch ev.Ch {
 		case ' ':
-			if s.catalogTree != nil && s.browserSelected >= 0 && s.browserSelected < total {
-				s.catalogTree.ToggleMark(s.visibleNodes[s.browserSelected])
+			if s.browserTree != nil && s.browserSelected >= 0 && s.browserSelected < total {
+				s.browserTree.ToggleMark(s.visibleNodes[s.browserSelected])
 			}
 		case 'u':
-			if s.catalogTree != nil {
-				s.catalogTree.ClearMarks()
-				s.savedMarks = make(map[string]bool)
+			if s.browserTree != nil {
+				s.browserTree.ClearMarks()
+				s.savedMarks = nil
+				s.savedFullMarked = false
 				s.setStatus("Cleared all restore marks.", false)
 			}
-		case '[':
+		case '[', '<':
 			s.stepSnapshotDate(+1)
-		case ']':
+		case ']', '>':
 			s.stepSnapshotDate(-1)
+		case 'v', 'V':
+			s.openVersionTimelineModal()
+		case '.':
+			s.toggleShowDeleted()
+		case 'i', 'I':
+			s.toggleTimelineSubView()
+		case 'r':
+			s.triggerRefreshSnapshots(true)
+		case 'M':
+			s.cycleBrowserMount()
+		case '1', '2', '3', '4', '5', '6', '7', '8', '9':
+			if idx := int(ev.Ch - '1'); idx < len(s.mountSnaps) {
+				s.switchBrowserMount(s.mountSnaps[idx])
+			}
 		case '/':
-			s.promptMode, s.promptMasked, s.promptTitle, s.promptBuf = promptFilter, false, "Filter snapshot files (regex/substring)", s.filterText
+			s.promptMode, s.promptMasked, s.promptTitle, s.promptBuf = promptFilter, false, "Filter merged point-in-time files (regex/substring)", s.filterText
 		case 'w':
 			s.browserSelected = moveCursor(s.browserSelected, -step, total)
 		case 's':
@@ -1596,9 +2004,7 @@ func (s *tuiState) handleBrowserInput(ev tuiEvent) {
 			}
 			s.setStatus("Glacier thaw tier set to "+s.restoreTier, false)
 		case 'T':
-			if s.activeSnap != nil {
-				s.triggerThawSnapshot(*s.activeSnap)
-			}
+			s.triggerThawActiveChain()
 		case 'p':
 			s.peers.preloadAllOriginMountCatalogs(s)
 		case 'x':
@@ -2217,7 +2623,7 @@ func clampANSILine(line string, maxCols int) string {
 	return sb.String()
 }
 
-// --- ABOUT KERR MODAL OVERLAY ---
+// --- ABOUT KERR & VERSION TIMELINE MODAL OVERLAYS ---
 
 func (s *tuiState) buildAboutModal(maxCols int) ([]string, int) {
 	boxWidth := min(76, max(26, maxCols-4))
@@ -2269,6 +2675,7 @@ func (s *tuiState) buildAboutModal(maxCols int) ([]string, int) {
 		kvRow("Crypto", "ChaCha20 + PBKDF2-100k + KERR-V2 HMAC-SHA256", RESET),
 		kvRow("Provider", s.sslSummary, LIME),
 		kvRow("Key ID", s.keyFP, RESET),
+		kvRow("Browser", "Restore-First Unified L0..Ln Merger (KERRIDX1)", CYAN),
 		kvRow("Peer Pool", "SSH --peer-stdio + Hybrid Sealed/Unlocked Escrow", CYAN),
 		kvRow("BSD", "OpenBSD ffs │ FreeBSD ufs,zfs │ NetBSD ffs,zfs", RESET),
 		kvRow("DragonFly", "hammer2 (pfs-snap + bsdtar), ufs (dump/restore)", RESET),
@@ -2287,6 +2694,172 @@ func (s *tuiState) buildAboutModal(maxCols int) ([]string, int) {
 func (s *tuiState) applyAboutOverlay(lines []string, maxCols int) []string {
 	boxLines, boxWidth := s.buildAboutModal(maxCols)
 	return overlayCenteredBox(lines, boxLines, boxWidth, maxCols, s.rows)
+}
+
+func (s *tuiState) applyVersionModalOverlay(lines []string, maxCols int) []string {
+	boxW, _, topFn, div, bot, _, rowFn := makeBoxHelpers(maxCols, 96)
+	mntGuess := "/"
+	if s.activeSnap != nil && s.activeSnap.Meta.MountGuess != "" {
+		mntGuess = s.activeSnap.Meta.MountGuess
+	}
+	fullPath := filepath.Join(mntGuess, s.versionModalPath)
+
+	totalDates := len(s.versionModalAll)
+	captureCnt := 0
+	unchangedCnt := 0
+	for _, h := range s.versionModalAll {
+		if !h.CatalogLoaded {
+			continue
+		}
+		if h.Present && !h.Inherited {
+			captureCnt++
+		} else if h.Present && h.Inherited {
+			unchangedCnt++
+		}
+	}
+
+	var modeLine string
+	if s.versionModalShowAll {
+		modeLine = fmt.Sprintf("View: ALL %d MOUNT DATES (%d archive capture(s), %d unchanged — press 'a' for captures only)",
+			totalDates, captureCnt, unchangedCnt)
+	} else {
+		modeLine = fmt.Sprintf("View: CAPTURES ONLY — backed up in %d archive(s) across %d mount dates (press 'a' for all dates)",
+			captureCnt, totalDates)
+	}
+
+	box := []string{
+		topFn(" INODE CAPTURE HISTORY & DATE PICKER "),
+		rowFn("Path: "+fullPath, CYAN+BOLD),
+		rowFn(modeLine, DIM),
+		div,
+		rowFn(fmt.Sprintf("   %-5s │ %-19s │ %-3s │ %-12s │ %-10s │ %-16s │ %s",
+			"DATE#", "CAPTURE TIMESTAMP", "LVL", "BACKUP EVENT", "SIZE", "MTIME", "STATE"), BOLD),
+		div,
+	}
+
+	var activeSourceBase string
+	if s.browserSnapIdx >= 0 && s.browserSnapIdx < len(s.versionModalAll) {
+		curH := s.versionModalAll[s.browserSnapIdx]
+		if curH.Present {
+			activeSourceBase = curH.SourceArchive.BaseName
+		}
+	}
+
+	items := s.versionModalItems
+	maxVis := max(4, s.rows-13)
+	if len(items) == 0 {
+		waitMsg := "  (no captures indexed yet — indexing mountpoint catalogs in background...)"
+		if !s.versionModalLoading {
+			waitMsg = "  (not captured in indexed snapshots — press 'a' to inspect all mount dates)"
+		}
+		box = append(box, rowFn(waitMsg, DIM))
+	} else {
+		s.versionModalSel, s.versionModalScroll = clampViewport(s.versionModalSel, s.versionModalScroll, len(items), maxVis)
+		end := min(len(items), s.versionModalScroll+maxVis)
+
+		for i := s.versionModalScroll; i < end; i++ {
+			h := items[i]
+			origIdx := i
+			if i < len(s.versionModalIdxs) {
+				origIdx = s.versionModalIdxs[i]
+			}
+			cur := "  "
+			if i == s.versionModalSel {
+				cur = "> "
+			}
+			activeMark := " "
+			if origIdx == s.browserSnapIdx || (!s.versionModalShowAll && activeSourceBase != "" && h.Snapshot.Meta.BaseName == activeSourceBase) {
+				activeMark = "*"
+			}
+			idxTag := fmt.Sprintf("%s%d/%d", activeMark, origIdx+1, max(1, totalDates))
+			lvlTag := fmt.Sprintf("L%d", h.Snapshot.Meta.Level)
+			if h.Snapshot.Meta.Level > 0 {
+				lvlTag = fmt.Sprintf("+L%d", h.Snapshot.Meta.Level)
+			}
+
+			statusTxt := "NOT INDEXED"
+			sizeTxt := "—"
+			mtimeTxt := "—"
+			rowStyle := DIM
+
+			if h.CatalogLoaded {
+				sz := h.Entry.Size
+				if h.Entry.Type == "d" {
+					sz = h.SubtreeSize
+				}
+				switch h.State {
+				case VersionBaseline:
+					statusTxt = "BASELINE L0"
+					sizeTxt = FormatBytes(sz)
+					if h.Entry.Mtime > 0 {
+						mtimeTxt = time.Unix(h.Entry.Mtime, 0).Format("2006-01-02 15:04")
+					}
+					rowStyle = LIME + BOLD
+				case VersionCreated:
+					statusTxt = "ADDED"
+					sizeTxt = FormatBytes(sz)
+					if h.Entry.Mtime > 0 {
+						mtimeTxt = time.Unix(h.Entry.Mtime, 0).Format("2006-01-02 15:04")
+					}
+					rowStyle = LIME + BOLD
+				case VersionModified:
+					statusTxt = "MODIFIED"
+					sizeTxt = FormatBytes(sz)
+					if h.Entry.Mtime > 0 {
+						mtimeTxt = time.Unix(h.Entry.Mtime, 0).Format("2006-01-02 15:04")
+					}
+					rowStyle = LIME
+				case VersionInherited:
+					statusTxt = fmt.Sprintf("UNCHG (L%d)", h.SourceArchive.Level)
+					rowStyle = DIM
+				case VersionDeleted:
+					if h.FirstDeleted {
+						statusTxt = "DELETED"
+						rowStyle = YELLOW + BOLD
+					} else {
+						statusTxt = "ABSENT (DEL)"
+						rowStyle = DIM + YELLOW
+					}
+				default:
+					statusTxt = "NOT PRESENT"
+					rowStyle = DIM
+				}
+			}
+			if i == s.versionModalSel {
+				rowStyle = WHITE_BG + BOLD
+			}
+
+			glacierPlain := h.Snapshot.GlacierState
+			if glacierPlain == "" {
+				glacierPlain = "UNKNOWN"
+			}
+			line := fmt.Sprintf("%s%-6s │ %-19s │ %-3s │ %-12s │ %10s │ %-16s │ %s",
+				cur,
+				idxTag,
+				h.Snapshot.Meta.Timestamp.Format("2006-01-02 15:04:05"),
+				lvlTag,
+				statusTxt,
+				sizeTxt,
+				mtimeTxt,
+				glacierPlain,
+			)
+			box = append(box, rowFn(line, rowStyle))
+		}
+	}
+
+	box = append(box, div)
+	if s.versionModalLoading {
+		msg := s.versionModalLoadMsg
+		if msg == "" {
+			msg = "Indexing remaining mountpoint catalogs in background..."
+		}
+		box = append(box, rowFn("[*] "+msg, YELLOW+BOLD))
+	}
+	box = append(box,
+		rowFn("[ ENTER: Jump Date │ a: All Dates │ ▲/▼: Move │ p: Index All │ T: Thaw │ ESC/v: Close ]", YELLOW+BOLD),
+		bot,
+	)
+	return overlayCenteredBox(lines, box, boxW, maxCols, s.rows)
 }
 
 // --- FRAME RENDERING ---
@@ -2352,10 +2925,12 @@ func (s *tuiState) renderFrame(tty *os.File, force bool) {
 	maxCols := max(1, cols-1)
 
 	switch s.view {
-	case viewTimeline:
-		s.renderTimeline(&raw, cfg, cols)
 	case viewBrowser:
-		s.renderBrowser(&raw, cfg, cols)
+		if s.timelineSubView {
+			s.renderTimeline(&raw, cfg, cols)
+		} else {
+			s.renderBrowser(&raw, cfg, cols)
+		}
 	case viewJobs:
 		s.renderJobs(&raw, cfg, cols)
 	case viewSettings:
@@ -2397,20 +2972,25 @@ func (s *tuiState) renderFrame(tty *os.File, force bool) {
 			raw.WriteString("\n")
 		}
 		hints := [totalViews]string{
-			"[ ◄/►: Views │ ▲/▼: Select │ ENTER: Browse │ h: Origin │ g: Target │ 1-9/0: Mount │ /: Filter │ T: Thaw │ r: Refresh │ D: Del │ ?: About │ q: Quit ]",
-			"[ [/]: Date │ SPACE: Mark │ h: Origin │ d: Dest │ m: Mode │ o: Path │ x: Restore (X: Chain) │ /: Filter │ p: Preload │ ?: About │ q: Quit ]",
+			"[ [/]: Date │ v: Captures │ .: Del │ SPACE: Mark │ x: Restore (X: Raw) │ M/1-9: Mount │ h/d: Peers │ m/o: Mode │ /: Filter │ r: Refresh │ i: Archives │ q: Quit ]",
 			"[ ◄/►: Views │ ▲/▼: Select │ h: Host │ r: Poll Now │ C: Cancel Active │ R: Retry │ d: Remove Record │ ?: About │ q: Quit ]",
 			"[ ◄/►: Views │ 1/2: Target Slot │ ▲/▼: Field │ ENTER/SPACE: Edit │ t: Self-Test │ s: Save (0600) │ ?: About │ q: Quit ]",
 			"[ ◄/►: Views │ 1-4: Policy │ w: Save │ a: Add │ e: Edit │ t: Probe │ s/S: Sync │ u/U: Unseal/Wipe │ p: Passwd │ k: Key │ h: Browse │ D: Del ]",
 		}
-		raw.WriteString(DIM + trimDisplayWidth(hints[s.view], maxCols) + RESET)
+		activeHint := hints[s.view]
+		if s.view == viewBrowser && s.timelineSubView {
+			activeHint = "[ i/ESC: Back to Browser │ ENTER: Open Date │ ▲/▼: Select │ h: Origin │ g: Target Slot │ 1-9/0: Mount │ /: Filter │ T: Thaw │ r: Refresh │ D: Del │ q: Quit ]"
+		}
+		raw.WriteString(DIM + trimDisplayWidth(activeHint, maxCols) + RESET)
 	}
 
 	lines := strings.Split(raw.String(), "\n")
 	if len(lines) > s.rows {
 		lines = lines[:s.rows]
 	}
-	if s.peers.modal != peerModalNone {
+	if s.versionModalOpen {
+		lines = s.applyVersionModalOverlay(lines, maxCols)
+	} else if s.peers.modal != peerModalNone {
 		lines = s.peers.applyModalOverlay(s, lines, maxCols)
 	}
 	if s.aboutOpen {
@@ -2431,12 +3011,13 @@ func (s *tuiState) renderFrame(tty *os.File, force bool) {
 	}
 
 	frameBody := clamped.String()
-	viewChanged := (s.view != s.lastView)
+	viewChanged := (s.view != s.lastView) || (s.timelineSubView != s.lastTimelineSub)
 	if !force && !viewChanged && frameBody == s.lastFrame {
 		return
 	}
 
 	s.lastView = s.view
+	s.lastTimelineSub = s.timelineSubView
 	s.lastFrame = frameBody
 
 	prefix := ansiHome
@@ -2448,7 +3029,7 @@ func (s *tuiState) renderFrame(tty *os.File, force bool) {
 
 func (s *tuiState) renderTimeline(out *strings.Builder, cfg *Config, cols int) {
 	maxCols := max(20, cols-1)
-	drawTUIHeader(out, "DUMP TIMELINE", viewTimeline, s.headerTargetDisplay(cfg), s.sslSummary, s.keyFP, cols)
+	drawTUIHeader(out, "SNAPSHOT BROWSER :: ARCHIVES [i/ESC]", viewBrowser, s.headerTargetDisplay(cfg), s.sslSummary, s.keyFP, cols)
 
 	out.WriteString(fmt.Sprintf("%s[%s]%s ", CYAN+BOLD, sanitizeDisplay(s.peers.originHeaderLabel(s, cfg)), RESET))
 	allCol := DIM
@@ -2473,7 +3054,7 @@ func (s *tuiState) renderTimeline(out *strings.Builder, cfg *Config, cols int) {
 	list := s.filteredTimelineSnapshots()
 	maxRows := s.viewportRows()
 	if len(list) == 0 {
-		out.WriteString(DIM + "  No snapshots matching current origin/target/filter (press 'h' to switch Origin host)." + RESET + strings.Repeat("\n", maxRows+1))
+		out.WriteString(DIM + "  No snapshots matching current origin/target/filter (press 'h' to switch Origin host or 'i' to return)." + RESET + strings.Repeat("\n", maxRows+1))
 		return
 	}
 
@@ -2491,7 +3072,7 @@ func (s *tuiState) renderTimeline(out *strings.Builder, cfg *Config, cols int) {
 			lvlStr = LIME + BOLD + "L0  " + RESET
 		}
 		catStr := RED + "MISSING   " + RESET
-		if _, cached := s.eng.CachedCatalogEntries(rec.Meta.BaseName); cached {
+		if s.eng.HasCachedCatalog(rec.Meta.Client, rec.Meta.BaseName) {
 			catStr = LIME + "CACHED    " + RESET
 		} else if rec.HasAuthenticatedCatalog() {
 			catStr = GREEN + fmt.Sprintf("%-10s", FormatBytes(rec.ListSize)) + RESET
@@ -2523,14 +3104,19 @@ func (s *tuiState) renderBrowser(out *strings.Builder, cfg *Config, cols int) {
 	maxCols := max(20, cols-1)
 	drawTUIHeader(out, "SNAPSHOT BROWSER", viewBrowser, s.headerTargetDisplay(cfg), s.sslSummary, s.keyFP, cols)
 	if s.activeSnap == nil {
-		out.WriteString(DIM + "  Select a snapshot on View 1 (DUMP TIMELINE) and press ENTER (or press 'h' to pick Origin host)." + RESET + strings.Repeat("\n", max(1, s.rows-7)))
+		if s.busyLabel != "" {
+			out.WriteString("  " + YELLOW + BOLD + "[*] " + trimDisplayWidth(s.busyLabel, maxCols-6) + RESET + strings.Repeat("\n", max(1, s.rows-7)))
+			return
+		}
+		msg := "  No snapshots loaded yet — press 'h' to select Origin host, 'r' to refresh, or 'i' for archive inventory."
+		out.WriteString(DIM + trimDisplayWidth(msg, maxCols) + RESET + strings.Repeat("\n", max(1, s.rows-7)))
 		return
 	}
 
 	snap := s.activeSnap
 	markedCnt, markedBytes := 0, int64(0)
-	if s.catalogTree != nil {
-		markedCnt, markedBytes = s.catalogTree.MarkedSummary()
+	if s.browserTree != nil {
+		markedCnt, markedBytes = s.browserTree.MarkedSummary()
 	}
 	markedPlain := fmt.Sprintf("%d items (%s)", markedCnt, FormatBytes(markedBytes))
 
@@ -2548,6 +3134,12 @@ func (s *tuiState) renderBrowser(out *strings.Builder, cfg *Config, cols int) {
 		srcBadge = fmt.Sprintf("T%d", s.restoreSlotPin)
 	}
 
+	chainBadge := fmt.Sprintf("L%d", snap.Meta.Level)
+	if s.browserTree != nil && s.browserTree.Set != nil && len(s.browserTree.Set.LiveChain) > 1 {
+		firstLvl := s.browserTree.Set.LiveChain[0].Meta.Level
+		chainBadge = fmt.Sprintf("L%d..L%d", firstLvl, snap.Meta.Level)
+	}
+
 	mntBudget := 10
 	if maxCols < 90 {
 		mntBudget = 8
@@ -2555,29 +3147,37 @@ func (s *tuiState) renderBrowser(out *strings.Builder, cfg *Config, cols int) {
 	mntCell := trimDisplayWidth(snap.Meta.MountGuess, mntBudget)
 	mntPad := max(0, mntBudget-displayWidth(mntCell))
 
-	out.WriteString(fmt.Sprintf("%sOrig:%s %s │ %sMount:%s %s%s │ %sDate [%d/%d]:%s %s%s (L%d)%s │ %s │ %sSrc:%s %s\n",
+	out.WriteString(fmt.Sprintf("%sOrig:%s %s │ %sMount:%s %s%s │ %sDate [%d/%d]:%s %s%s (%s)%s │ %s │ %sSrc:%s %s\n",
 		BOLD, RESET, CYAN+BOLD+sanitizeDisplay(snap.Meta.Client)+RESET,
 		BOLD, RESET, mntCell, strings.Repeat(" ", mntPad), BOLD, s.browserSnapIdx+1, len(s.browserMountSnaps), RESET,
-		CYAN+BOLD, snap.Meta.Timestamp.Format("2006-01-02 15:04:05"), snap.Meta.Level, RESET,
+		CYAN+BOLD, snap.Meta.Timestamp.Format("2006-01-02 15:04:05"), chainBadge, RESET,
 		formatGlacierBadge(snap.GlacierState), DIM, RESET, srcBadge))
 	out.WriteString(fmt.Sprintf("%sDest:%s %s │ %sMode:%s %s │ %sTier:%s %s │ %sMarked:%s %s%s%s",
 		BOLD, RESET, destBadge, BOLD, RESET, modeBadge, DIM, RESET, s.restoreTier, BOLD, RESET, LIME+BOLD, markedPlain, RESET))
+	if s.browserShowDel {
+		out.WriteString(fmt.Sprintf(" │ %s[DEL: ON]%s", YELLOW+BOLD, RESET))
+	}
 	if s.filterText != "" {
 		out.WriteString(fmt.Sprintf(" │ %s[FILTER: /%s]%s", YELLOW, sanitizeDisplay(s.filterText), RESET))
 	}
 	out.WriteString("\n" + strings.Repeat("─", maxCols) + "\n")
 
 	treeRows := s.browserTreeRows()
-	if s.catalogTree == nil || len(s.visibleNodes) == 0 {
-		msg := "No files match filter."
-		if s.catalogTree == nil {
-			msg = "Loading catalog from origin / target store..."
+	if s.browserTree == nil || len(s.visibleNodes) == 0 {
+		if s.browserTree == nil {
+			msg := "Synthesizing merged point-in-time catalog chain..."
+			if s.busyLabel != "" {
+				msg = "[*] " + s.busyLabel
+			}
+			out.WriteString("  " + YELLOW + BOLD + trimDisplayWidth(msg, maxCols-4) + RESET + "\n")
+			out.WriteString("  " + DIM + "(One-time KERRIDX1 binary index build; subsequent opens are <1ms)" + RESET + strings.Repeat("\n", max(1, treeRows-1)))
+		} else {
+			out.WriteString("  " + DIM + "No files match filter." + RESET + strings.Repeat("\n", treeRows))
 		}
-		out.WriteString("  " + DIM + msg + RESET + strings.Repeat("\n", treeRows))
 	} else {
 		s.browserSelected, s.browserScroll = clampViewport(s.browserSelected, s.browserScroll, len(s.visibleNodes), treeRows)
 		end := min(len(s.visibleNodes), s.browserScroll+treeRows)
-		nameWidth := max(16, maxCols-47)
+		nameWidth := max(14, maxCols-52)
 
 		rendered := 0
 		for i := s.browserScroll; i < end; i++ {
@@ -2603,14 +3203,14 @@ func (s *tuiState) renderBrowser(out *strings.Builder, cfg *Config, cols int) {
 			}
 			if node.IsDir {
 				nameCol = BOLD + BLUE
-				if len(node.Children) > 0 {
+				if !node.ChildrenLoaded || len(node.Children) > 0 {
 					if node.Expanded {
 						sym = "▼"
 					} else {
 						sym = "►"
 					}
 				}
-				if node != s.catalogTree.Root && !strings.HasSuffix(disp, "/") {
+				if node != s.browserTree.Root && !strings.HasSuffix(disp, "/") {
 					disp += "/"
 				}
 			} else if node.Entry.Type == "l" {
@@ -2619,12 +3219,27 @@ func (s *tuiState) renderBrowser(out *strings.Builder, cfg *Config, cols int) {
 					disp += " -> " + sanitizeDisplay(node.Entry.LinkTarget)
 				}
 			}
+			if node.Deleted {
+				nameCol = DIM + YELLOW
+				disp += " [DEL]"
+			}
 			if rowHi != "" {
 				nameCol = rowHi
 			}
 
 			cell := trimDisplayWidth(indent+sym+" "+disp, nameWidth)
 			padSpaces := max(0, nameWidth-displayWidth(cell))
+
+			srcPlain := fmt.Sprintf("%-4s", node.SourceBadge())
+			srcStyled := DIM + srcPlain + RESET
+			if node.Deleted {
+				srcStyled = YELLOW + BOLD + srcPlain + RESET
+			} else if node.SourceSnap.Meta.Level > 0 {
+				srcStyled = CYAN + srcPlain + RESET
+			} else {
+				srcStyled = GREEN + srcPlain + RESET
+			}
+
 			sz := node.Entry.Size
 			if node.IsDir {
 				sz = node.SubtreeSize
@@ -2633,13 +3248,17 @@ func (s *tuiState) renderBrowser(out *strings.Builder, cfg *Config, cols int) {
 			if node.Entry.Mtime > 0 {
 				mtimeStr = time.Unix(node.Entry.Mtime, 0).Format("2006-01-02 15:04")
 			}
-			out.WriteString(fmt.Sprintf("%s %s %s%s%s%s %10s  %10s  %s\n",
+			metaCol := DIM
+			if node.Deleted {
+				metaCol = DIM + YELLOW
+			}
+			out.WriteString(fmt.Sprintf("%s %s %s%s%s%s %s %s%10s  %10s  %s%s\n",
 				cursor, markBox, nameCol, cell, RESET, strings.Repeat(" ", padSpaces),
-				node.Entry.ModeString(), FormatBytes(sz), DIM+mtimeStr+RESET))
+				srcStyled, metaCol, node.Entry.ModeString(), FormatBytes(sz), mtimeStr, RESET))
 			rendered++
 		}
 
-		if len(s.catalogTree.Root.Children) == 0 && s.filterText == "" && rendered < treeRows {
+		if len(s.browserTree.Root.Children) == 0 && s.filterText == "" && rendered < treeRows {
 			out.WriteString(DIM + "      (snapshot catalog has 0 file entries — run a new dump to populate)" + RESET + "\n")
 			rendered++
 		}
@@ -2655,55 +3274,84 @@ func (s *tuiState) renderBrowser(out *strings.Builder, cfg *Config, cols int) {
 	}
 
 	sel := s.visibleNodes[s.browserSelected]
-	metaSuffix := fmt.Sprintf("(ino:%d uid:%d gid:%d)", sel.Entry.Inode, sel.Entry.UID, sel.Entry.GID)
+	provTag := fmt.Sprintf("backed up in L%d %s", sel.SourceSnap.Meta.Level, sel.SourceSnap.Meta.Timestamp.Format("2006-01-02"))
+	if sel.Deleted {
+		if sel.DeletedBySnap != nil {
+			provTag = fmt.Sprintf("last:L%d %s, del<%s",
+				sel.SourceSnap.Meta.Level,
+				sel.SourceSnap.Meta.Timestamp.Format("01-02"),
+				sel.DeletedBySnap.Meta.Timestamp.Format("01-02"))
+		} else {
+			provTag = "deleted"
+		}
+	}
+	metaSuffix := fmt.Sprintf("(ino:%d uid:%d gid:%d %s)", sel.Entry.Inode, sel.Entry.UID, sel.Entry.GID, provTag)
 	pathBudget := max(12, maxCols-11-len(metaSuffix))
 	fullSelPath := sanitizeDisplay(filepath.Join(snap.Meta.MountGuess, sel.RelPath))
 	out.WriteString(fmt.Sprintf("%s[ PATH ]%s %s  %s%s%s\n",
 		BOLD, RESET, trimDisplayWidth(fullSelPath, pathBudget),
 		DIM, metaSuffix, RESET))
 
-	history := s.eng.FileHistory(s.browserMountSnaps, sel.RelPath)
-	const versionsPrefixCols = 19
-	const maxVersionChips = 5
+	fullHistory := s.eng.FileHistory(s.browserMountSnaps, sel.RelPath)
+	captures, _ := selectCaptureEvents(fullHistory)
+	indexedSnaps := 0
+	for _, sn := range s.browserMountSnaps {
+		if s.eng.HasIndexedCatalog(sn.Meta) {
+			indexedSnaps++
+		}
+	}
 
-	plainChips := make([]string, len(history))
-	styledChips := make([]string, len(history))
-	for i, h := range history {
-		stTag := "?"
-		if h.CatalogLoaded {
-			if !h.Present {
-				stTag = "--"
-			} else if h.Entry.Type == "d" {
+	const capturesPrefix = "[ CAPTURES (v) ]"
+	const capturesPrefixCols = 17
+	const maxCaptureChips = 5
+
+	plainChips := make([]string, len(captures))
+	styledChips := make([]string, len(captures))
+	anchorIdx := 0
+
+	for i, h := range captures {
+		lvlStr := fmt.Sprintf("L%d", h.Snapshot.Meta.Level)
+		if h.Snapshot.Meta.Level > 0 {
+			lvlStr = fmt.Sprintf("+L%d", h.Snapshot.Meta.Level)
+		}
+		var stTag string
+		if !h.Present {
+			stTag = "DEL"
+		} else {
+			sz := h.Entry.Size
+			if h.Entry.Type == "d" {
+				sz = h.SubtreeSize
+			}
+			if h.Entry.Type == "d" && sz == 0 {
 				stTag = "dir"
 			} else {
-				stTag = FormatBytes(h.Entry.Size)
+				stTag = FormatBytes(sz)
 			}
 		}
-		plain := fmt.Sprintf("[%s L%d: %s]", h.Snapshot.Meta.Timestamp.Format("01-02 15:04"), h.Snapshot.Meta.Level, stTag)
+		plain := fmt.Sprintf("[%s %s: %s]", h.Snapshot.Meta.Timestamp.Format("01-02 15:04"), lvlStr, stTag)
 		plainChips[i] = plain
-		if i == s.browserSnapIdx {
+
+		isActiveCapture := (!sel.Deleted && h.Snapshot.Meta.BaseName == sel.SourceSnap.Meta.BaseName) ||
+			(sel.Deleted && sel.DeletedBySnap != nil && h.Snapshot.Meta.BaseName == sel.DeletedBySnap.Meta.BaseName)
+		if isActiveCapture {
+			anchorIdx = i
 			styledChips[i] = WHITE_BG + BOLD + plain + RESET
-		} else if h.CatalogLoaded && h.Present {
-			styledChips[i] = LIME + plain + RESET
+		} else if !h.Present {
+			styledChips[i] = YELLOW + BOLD + plain + RESET
 		} else {
-			styledChips[i] = DIM + plain + RESET
+			styledChips[i] = LIME + BOLD + plain + RESET
 		}
 	}
 
 	var chips []string
-	if len(history) > 0 {
-		anchor := s.browserSnapIdx
-		if anchor < 0 {
-			anchor = 0
-		} else if anchor >= len(history) {
-			anchor = len(history) - 1
-		}
-		left, right := anchor, anchor
-		usedCols := versionsPrefixCols + len(plainChips[anchor])
+	usedCols := capturesPrefixCols
+	if len(captures) > 0 {
+		left, right := anchorIdx, anchorIdx
+		usedCols += len(plainChips[anchorIdx])
 
-		for (right - left + 1) < maxVersionChips {
+		for (right - left + 1) < maxCaptureChips {
 			progressed := false
-			if left > 0 && (right-left+1) < maxVersionChips {
+			if left > 0 && (right-left+1) < maxCaptureChips {
 				w := 1 + len(plainChips[left-1])
 				if usedCols+w <= maxCols {
 					left--
@@ -2711,7 +3359,7 @@ func (s *tuiState) renderBrowser(out *strings.Builder, cfg *Config, cols int) {
 					progressed = true
 				}
 			}
-			if right+1 < len(history) && (right-left+1) < maxVersionChips {
+			if right+1 < len(captures) && (right-left+1) < maxCaptureChips {
 				w := 1 + len(plainChips[right+1])
 				if usedCols+w <= maxCols {
 					right++
@@ -2725,7 +3373,15 @@ func (s *tuiState) renderBrowser(out *strings.Builder, cfg *Config, cols int) {
 		}
 		chips = styledChips[left : right+1]
 	}
-	out.WriteString(fmt.Sprintf("%s[ VERSIONS ([/]) ]%s %s\n", BOLD, RESET, strings.Join(chips, " ")))
+
+	unindexedHint := ""
+	if indexedSnaps < len(s.browserMountSnaps) {
+		hintPlain := fmt.Sprintf("  (%d/%d dates indexed — press 'v' or 'p' for full history)", indexedSnaps, len(s.browserMountSnaps))
+		if usedCols+len(hintPlain) <= maxCols {
+			unindexedHint = DIM + hintPlain + RESET
+		}
+	}
+	out.WriteString(fmt.Sprintf("%s%s%s %s%s\n", BOLD, capturesPrefix, RESET, strings.Join(chips, " "), unindexedHint))
 }
 
 func (s *tuiState) renderJobs(out *strings.Builder, cfg *Config, cols int) {

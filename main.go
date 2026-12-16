@@ -452,7 +452,7 @@ func printUsage(w io.Writer, prog string) {
 	fmt.Fprintf(w, "       %*s [-q ALL|STANDARD|DEEP_ARCHIVE|LOCAL|SSH|FTPS|FTP|MULTIPART] [-D archive_or_object]\n", len(prog), "")
 	fmt.Fprintf(w, "       %*s [--peer-list | --peer-add [user@]host[:port] | --peer-sync | --peer-passwd | --peer-remove client]\n\n", len(prog), "")
 	fmt.Fprintf(w, "modes:\n")
-	fmt.Fprintf(w, "  (no action)        launch interactive 5-view console UI when attached to an ANSI TTY\n")
+	fmt.Fprintf(w, "  (no action)        launch interactive 4-view console UI when attached to an ANSI TTY\n")
 	fmt.Fprintf(w, "  -u, --ui           launch interactive console UI\n")
 	fmt.Fprintf(w, "  -d level           dump filesystem at -m (level 0..9) simultaneously to configured targets (max %d)\n", MaxTargets)
 	fmt.Fprintf(w, "                     (OpenBSD: ffs | FreeBSD: ufs,zfs | NetBSD: ffs,zfs | DragonFly: hammer2,ufs | illumos: zfs | Linux: ext2-4,xfs,btrfs,zfs,vfat,nilfs2,cephfs | Plan 9: gefs)\n")
@@ -799,7 +799,7 @@ func runSelfTest(ctx context.Context, eng *Engine, targetSlot int) error {
 		return err
 	}
 	if len(configured) == 0 {
-		fmt.Printf("%-11s: SKIPPED — no backup targets configured yet (use -b, config.json, or TUI View 4)\n", "targets")
+		fmt.Printf("%-11s: SKIPPED — no backup targets configured yet (use -b, config.json, or TUI View 3)\n", "targets")
 		return nil
 	}
 

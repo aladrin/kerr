@@ -1,7 +1,7 @@
 ![kerr](screenshot.png)
 # Kerr
 
-**Kerr** is a single-binary, zero-CGO command-line utility and 5-view interactive terminal UI for incremental backups, distributed peer escrow, and selective local or cross-peer restores across BSD, illumos, Linux, and Plan 9 (9front) systems. It compresses, encrypts, and authenticates native OS filesystem dumps and atomic snapshots in a single pass—streaming simultaneously to **up to 2 targets** across Amazon S3 `DEEP_ARCHIVE`, local disks / OS-mounted NFS, CIFS, & 9P shares, remote SSH hosts, and Explicit FTPS servers.
+**Kerr** is a single-binary, zero-CGO command-line utility and 4-view restore-first interactive terminal UI for incremental backups, distributed peer escrow, and selective local or cross-peer restores across BSD, illumos, Linux, and Plan 9 (9front) systems. It compresses, encrypts, and authenticates native OS filesystem dumps and atomic snapshots in a single pass—streaming simultaneously to **up to 2 targets** across Amazon S3 `DEEP_ARCHIVE`, local disks / OS-mounted NFS, CIFS, & 9P shares, remote SSH hosts, and Explicit FTPS servers.
 
 ### Supported Platforms & Filesystems
 
@@ -30,7 +30,8 @@ See [ROADMAP.md](ROADMAP.md) for more details (including explicit non-goals such
 ### Key Architecture & Features
 
 - **Security First:** Applies end-to-end encryption using pure-Go `zstd`, `ChaCha20` (`PBKDF2-HMAC-SHA256` with 100,000 iterations via `fd:3` on POSIX SSL hosts, plus universal built-in `GoChaCha20` cross-dialect decryption across all 7 OSes), and domain-bound `HMAC-SHA256` authentication records (`KERR-V2`). Everything is encrypted and authenticated before leaving the host, and full-archive `HMAC-SHA256` is verified in staging before any restored file touches live paths.
-- **Distributed SSH Peer Pool & Hybrid Escrow (`sealed` / `unlocked`):** Peers synchronize host capabilities and encrypted `.escrow` bundles (`{client}.key` + optional S3/FTPS target secrets) over on-demand `ssh <peer> kerr --peer-stdio` with **zero listening daemons**. Each host chooses `"sealed"` (PBKDF2-100k Pool Escrow Passphrase with live rotation via `--peer-passwd` / TUI View 5) or `"unlocked"` (`0400` `pool.key`), and bounds inbound remote access via 3-tier `peer_access` (`"escrow_only"`, `"sandbox"` default, or `"full"`).
+- **Restore-First Unified Point-in-Time Browser (`KERRIDX1`):** Opens directly into the merged `L0 -> L1 -> ... -> Ln` filesystem tree for `/` at the latest capture date—surfacing unmodified `L0` baseline files on incremental dates, tracking real per-inode archive captures (`v`), optionally diffing prior `L0` epochs to recover deleted `[DEL]` files (`.`), and planning minimal chronological archive restores automatically (`x`). Backed by 16 KiB-paged `KERRIDX1` (`_list.idx`) binary indexes (`O(log B)` `pread`), keeping in-RAM overhead to tens of KiB per catalog even across multi-million-inode filesystems.
+- **Distributed SSH Peer Pool & Hybrid Escrow (`sealed` / `unlocked`):** Peers synchronize host capabilities and encrypted `.escrow` bundles (`{client}.key` + optional S3/FTPS target secrets) over on-demand `ssh <peer> kerr --peer-stdio` with **zero listening daemons**. Each host chooses `"sealed"` (PBKDF2-100k Pool Escrow Passphrase with live rotation via `--peer-passwd` / TUI View 4) or `"unlocked"` (`0400` `pool.key`), and bounds inbound remote access via 3-tier `peer_access` (`"escrow_only"`, `"sandbox"` default, or `"full"`).
 - **3-Role Cross-Peer Recovery (`Controller -> Origin -> Destination`):** Browse any online or offline Origin (`O`) from any Controller (`C`) and dispatch restores back to `O`, locally to `self`, or onto any compatible standby peer (`D`), with automatic cross-OS extractor grouping, distro-specific missing-package hints, detached `--run-job` workers (surviving dropped SSH sessions), and self-wiping `0600` `{job_id}.lease` wrappers for multi-hour cron (`kerr -J`) Glacier thaws.
 - **Simultaneous Dual-Target Fan-Out (Max 2 Targets):** Compresses and encrypts the dump stream **once**, fanning ciphertext out concurrently across up to **2 configured targets** (`s3`, `local` / NFS / CIFS / 9P, `ssh`, `ftps`/`ftp`) under a dedicated `kerr/<client>/` target namespace with strict atomic rollback so partial uploads never commit.
 - **Self-Healing Multi-Target Baseline Sync:** Before any incremental dump runs, Kerr audits snapshot chains across all configured targets and silently aligns on the newest shared incremental, falls back to the newest shared `L0` full, or promotes the run to a fresh `L0` full—so adding a second target mid-month converges automatically with zero manual intervention.
@@ -41,12 +42,11 @@ See [ROADMAP.md](ROADMAP.md) for more details (including explicit non-goals such
 
 ### Terminal Interface Layout
 
-The interactive terminal UI is organized into five main views (plus an **About Kerr** dialog via `?`):
-1. **Dump Timeline (`1/5`):** Automatically selects the highest-ranked `READY` target on launch and peer switches (`h`), with instant manual slot cycling via `g` (Target 1 / Target 2).
-2. **Snapshot Browser (`2/5`):** Interactively browse directory trees, compare file versions across dates, switch Origin (`h`), pick any compatible Restore Destination peer (`d`) with package-install guidance, and mark individual files or folders for restore.
-3. **Jobs & Glacier Monitor (`3/5`):** Monitor local or remote peer (`h`) restore workers and thawing Glacier jobs, retry failed runs (`R`), or cancel active workers (`C`) with automatic staging and `.lease` cleanup.
-4. **Targets & System Config (`4/5`):** Configure Target Slot 1 and Target Slot 2 (`s3`, `local`, `ssh`, `ftps`/`ftp`), keyfiles, and run live cryptographic and target connectivity self-tests.
-5. **Peer Pool & Escrow (`5/5`):** Manage local `peer_trust_mode` (`sealed` / `unlocked`), `escrow_target_secrets`, and 3-tier `peer_access` (`escrow_only` / `sandbox` / `full`), rotate the Pool Escrow Passphrase (`p`), generate Ed25519 peer SSH keys & view `_kerr` onboarding snippets (`k`), pin SSH host-key `SHA256` fingerprints, and enroll/probe/sync/unseal pool peers.
+The interactive terminal UI is organized into four restore-focused views (plus an on-demand **Archive Inventory** sub-view via `i` and an **About Kerr** dialog via `?`):
+1. **Snapshot Browser (`1/4`, Default):** Automatically selects the highest-ranked `READY` target and opens the newest merged `L0..Ln` point-in-time tree for `/` on launch and peer switches (`h`). Step across dates (`[` / `]`), inspect real archive capture events per inode (`v`), toggle historical deleted `[DEL]` entries (`.`), switch mounts (`M` / `1`–`9`), pick any compatible Restore Destination peer (`d`) with package-install guidance, mark files or subtrees (`Space`), dispatch smart minimal-chain restores (`x`), or press `i` to inspect raw archive sizes, target slots (`g`), and snapshot deletion (`D`).
+2. **Jobs & Glacier Monitor (`2/4`):** Monitor local or remote peer (`h`) restore workers, dependent `L0 -> Ln` chain jobs, and thawing Glacier jobs; retry failed runs (`R`) or cancel active workers (`C`) with automatic staging and `.lease` cleanup.
+3. **Targets & System Config (`3/4`):** Configure Target Slot 1 and Target Slot 2 (`s3`, `local`, `ssh`, `ftps`/`ftp`), keyfiles, and run live cryptographic and target connectivity self-tests.
+4. **Peer Pool & Escrow (`4/4`):** Manage local `peer_trust_mode` (`sealed` / `unlocked`), `escrow_target_secrets`, and 3-tier `peer_access` (`escrow_only` / `sandbox` / `full`), rotate the Pool Escrow Passphrase (`p`), generate Ed25519 peer SSH keys & view `_kerr` onboarding snippets (`k`), pin SSH host-key `SHA256` fingerprints, and enroll/probe/sync/unseal pool peers.
 
 ### Emergency Recovery
 
@@ -143,7 +143,7 @@ Kerr requires **zero third-party packages at runtime** on 9front (`amd64`):
   - `gefs` (`gefs(4)` / `gefs(8)`) branches discovered from `/proc/<pid>/ns` (`#s/gefs...` / `/srv/gefs...`). Kerr temporarily mounts the `adm` tree to inspect `adm/status` (reaping any stale `kerr_<deadpid>_*` snapshots left by an interrupted run), writes `sync` and `snap <branch> kerr_<pid>_<ns>` at offset 0 to `adm/ctl`, mounts the read-only snapshot via the permissive `%kerr_<pid>_<ns>` attach specifier, streams via Kerr's built-in Go `archive/tar` (`FormatPAX`) engine (preserving `0400` read-only permissions, `DMAPPEND`, `DMEXCL`, `DMTMP`, `mtime`, and Plan 9 `uid`/`gid`/`muid` metadata via `syscall.Dir` / `Wstat`), and deletes the snapshot via `delsnap` (with retry backoff for async kernel `Tclunk` drain)
 - **SSL / Crypto Engine:** Built-in pure-Go **`GoChaCha20`** (`stdlib PBKDF2-SHA256 + EVP_chacha20`, `-chacha20`), 100% wire-compatible with `openssl enc -chacha20 -pbkdf2 -iter 100000 -salt` on Linux, FreeBSD, NetBSD, and illumos; loads `/sys/lib/tls/ca.pem` automatically for `s3` and verified `ftps` targets
 - **SSH Target & Outbound Peer Client:** 9front base `/bin/ssh` (`-R -T 0`, authenticating via `factotum(4)` with optional `-u user`, `-t thumbfile` via `ssh_key`, and `tcp!host!port` dial strings when `port` is non-22) streaming to POSIX SSH backup hosts and syncing peer escrow bundles
-- **Console & TUI:** Headless CLI flags run directly in `rc`; the interactive 5-view TUI runs over `/dev/cons` + `/dev/consctl` (`rawon`) inside `vt(1)` or serial/SSH ANSI consoles (launch with `kerr -u`, or set `TERM=xterm-256color` for bare `kerr`)
+- **Console & TUI:** Headless CLI flags run directly in `rc`; the interactive 4-view TUI runs over `/dev/cons` + `/dev/consctl` (`rawon`) inside `vt(1)` or serial/SSH ANSI consoles (launch with `kerr -u`, or set `TERM=xterm-256color` for bare `kerr`)
 - **Dump State & Lock:** `/cfg/kerr/dumpdates` and `/cfg/kerr/kerr.lock` (`DMEXCL`)
 
 > **Note on OpenSSL / LibreSSL / `GoChaCha20` Interoperability:**  
@@ -252,13 +252,13 @@ chmod 700 /cfg/kerr /cfg/kerr/db /cfg/kerr/db/jobs /cfg/kerr/db/peers
 
 | Path | Mode | Purpose |
 | :--- | :--- | :--- |
-| `/usr/local/sbin/kerr` | `0755` | Main CLI, 5-view TUI, `--peer-stdio`, & `--peer-priv` binary |
+| `/usr/local/sbin/kerr` | `0755` | Main CLI, 4-view restore-first TUI, `--peer-stdio`, & `--peer-priv` binary |
 | `/etc/kerr.d/config.json` | `0600` | Target slots (max 2), credentials, peer policy, SSL paths, & default tier |
 | `/etc/kerr.d/{client}.key` | `0400` | 128-hex-char master keyfile (256-bit encryption secret + 256-bit MAC key) |
 | `/etc/kerr.d/pool.key` | `0400` | Shared pool key when `peer_trust_mode` is `"unlocked"` |
 | `/etc/kerr.d/id_ed25519_peer` | `0400` | Dedicated Ed25519 SSH client key for outbound `--peer-stdio` RPC |
 | `/etc/kerr.d/peer_known_hosts` | `0600` | Pinned `SHA256` SSH host keys for enrolled pool peers |
-| `/var/db/kerr/{client}/` | `0700` | Local `zstd` cache of HMAC-verified snapshot catalogs |
+| `/var/db/kerr/{client}/` | `0700` | Local `zstd` cache (`*_list.zst`) & `KERRIDX1` binary indexes (`*_list.idx`) of verified catalogs |
 | `/var/db/kerr/peers/` | `0700` | Peer registry (`peers.json`) & encrypted `{peer}.escrow` bundles (`_kerr` owned if `_kerr` exists) |
 | `/var/db/kerr/restores/` | `0700` | Default confined destination root (`peer_restore_root`) when `peer_access` is `"sandbox"` |
 | `/var/db/kerr/jobs/` | `0700` | Persistent JSON job state + self-wiping `0600` `{job_id}.lease` Glacier wrappers |
@@ -275,11 +275,11 @@ chmod 700 /cfg/kerr /cfg/kerr/db /cfg/kerr/db/jobs /cfg/kerr/db/peers
 
 | Path | Mode | Purpose |
 | :--- | :--- | :--- |
-| `/amd64/bin/kerr` | `0755` | Main CLI and interactive terminal UI binary (`plan9/amd64`) |
+| `/amd64/bin/kerr` | `0755` | Main CLI and 4-view interactive terminal UI binary (`plan9/amd64`) |
 | `/cfg/kerr/config.json` | `0600` | Target slots (max 2), credentials, peer policy, and default Glacier tier |
 | `/cfg/kerr/{client}.key` | `0400` | 128-hex-char master keyfile (256-bit encryption secret + 256-bit MAC key) |
 | `/cfg/kerr/pool.key` | `0400` | Shared pool key when `peer_trust_mode` is `"unlocked"` |
-| `/cfg/kerr/db/{client}/` | `0700` | Local `zstd` cache of HMAC-verified snapshot catalogs |
+| `/cfg/kerr/db/{client}/` | `0700` | Local `zstd` cache (`*_list.zst`) & `KERRIDX1` binary indexes (`*_list.idx`) of verified catalogs |
 | `/cfg/kerr/db/peers/` | `0700` | Peer registry (`peers.json`) & encrypted `{peer}.escrow` bundles |
 | `/cfg/kerr/db/restores/` | `0700` | Default confined destination root for cross-peer restores |
 | `/cfg/kerr/db/jobs/` | `0700` | Persistent JSON state & self-wiping `{job_id}.lease` wrappers |
@@ -305,7 +305,7 @@ make -j4
 sudo make install
 ```
 
-Kerr automatically probes `/opt/kerr/bin/openssl` and injects `LD_LIBRARY_PATH=/opt/kerr/lib` exclusively into the `openssl` subprocess environment. You can also override `openssl_bin` and `ld_library_path` explicitly in `/etc/kerr.d/config.json` or TUI View 4.
+Kerr automatically probes `/opt/kerr/bin/openssl` and injects `LD_LIBRARY_PATH=/opt/kerr/lib` exclusively into the `openssl` subprocess environment. You can also override `openssl_bin` and `ld_library_path` explicitly in `/etc/kerr.d/config.json` or TUI View 3.
 
 ---
 
@@ -379,15 +379,15 @@ For an incremental archive to restore cleanly on any target independently, every
    ```
 
 2. **`local` (Local Disk, USB, or OS-Mounted NFS / CIFS / 9P):**
-- Writes atomically via same-directory `.tmp` + `fsync` + `rename` under `<path>/kerr/<client>/` (isolating Kerr archives from `lost+found` or other directories at the mount root).
+  - Writes atomically via same-directory `.tmp` + `fsync` + `rename` under `<path>/kerr/<client>/` (isolating Kerr archives from `lost+found` or other directories at the mount root).
   - Set `"require_mount": true` when pointing `<path>` at an **NFS**, **CIFS/SMB**, **9P**, or removable disk mountpoint so Kerr verifies `<path>` in the live OS mount table and aborts immediately if unmounted instead of filling `/`.
   - Set `"shared_mount": true` when `<path>` is a cluster-shared NFS/CIFS/9P mount accessible across multiple pool peers for cross-peer restores.
 
 3. **`ssh` (Remote POSIX SSH Host):**
-- Streams over system `/usr/bin/ssh` (`-o BatchMode=yes`, TCP keepalives, optional `user`, `port`, and `ssh_key`) on POSIX—or 9front `/bin/ssh` (`-R -T 0`, authenticating via `factotum(4)` with optional `-u user`, `tcp!host!port`, and `-t thumbfile` via `ssh_key`) on Plan 9—into a `0600` `.tmp` file under `<path>/kerr/<client>/` on the remote POSIX host, verifies exact byte count, and commits atomically via `mv -f`.
+  - Streams over system `/usr/bin/ssh` (`-o BatchMode=yes`, TCP keepalives, optional `user`, `port`, and `ssh_key`) on POSIX—or 9front `/bin/ssh` (`-R -T 0`, authenticating via `factotum(4)` with optional `-u user`, `tcp!host!port`, and `-t thumbfile` via `ssh_key`) on Plan 9—into a `0600` `.tmp` file under `<path>/kerr/<client>/` on the remote POSIX host, verifies exact byte count, and commits atomically via `mv -f`.
 
 4. **`ftps` / `ftp` (Pure-Go Explicit FTPS Default):**
-- Connects via Explicit FTPS (`AUTH TLS` + `PBSZ 0` + `PROT P` with TLS 1.2+ session reuse across control and passive `EPSV`/`PASV` data channels), streams `STOR` under `<path>/kerr/<client>/` to a `.tmp` file, verifies `SIZE`, and commits via `RNFR`/`RNTO`.
+  - Connects via Explicit FTPS (`AUTH TLS` + `PBSZ 0` + `PROT P` with TLS 1.2+ session reuse across control and passive `EPSV`/`PASV` data channels), streams `STOR` under `<path>/kerr/<client>/` to a `.tmp` file, verifies `SIZE`, and commits via `RNFR`/`RNTO`.
   - `"tls"` defaults to **`true`** (`ftps`); set `"tls": false` (`ftp`) only if unencrypted FTP transport on an isolated LAN is explicitly desired.
 
 ---
@@ -409,7 +409,7 @@ sudo /usr/local/sbin/kerr
 kerr -u
 ```
 
-Open **View 4 (`TARGETS & SYSTEM CONFIG`)**:
+Open **View 3 (`TARGETS & SYSTEM CONFIG`)**:
 1. Press **`1`** or **`2`** to select **Target Slot 1** or **Target Slot 2**, then press `Enter`/`Space` on **Target Driver** to choose `S3`, `LOCAL`, `SSH`, `FTPS`, `FTP`, or `NONE` (Slot 2).
 2. Fill in the target fields and **Client Identifier**.
 3. Select **`[ Generate / Verify Client 0400 Keyfile ]`** to atomically create `/etc/kerr.d/{client}.key` (or `/cfg/kerr/{client}.key` on Plan 9) with `0400` permissions from OS CSPRNG.
@@ -466,7 +466,7 @@ Kerr decouples multi-host recovery into **three roles**—**Controller (`C`)**, 
 Each host exports two layers into the distributed pool (`/var/db/kerr/peers/`):
 1. **Cleartext Operational Metadata (`peers.json`):** Hostname, OS/distro/arch, cipher flag (`-chacha` vs `-chacha20`), live extractor inventory (`bsd-restore`, `ext-restore`, `xfsrestore`, `bsdtar`, `gtar`, `builtin-pax`), mount stream families, and sanitized target URIs.
 2. **Authenticated `.escrow` Envelope (`{client}.escrow`):** Contains `{client}.key` plus (when `"escrow_target_secrets": true`) static S3/FTPS target secrets, encrypted and signed with domain-bound `KERR-V2` `HMAC-SHA256`:
-  - **`"sealed"` (Default):** Encrypted via `PBKDF2-HMAC-SHA256` (100,000 iterations) + `GoChaCha20` under your **Pool Escrow Passphrase**. While Origin `O` is **online** and `D == O`, Controller `C` delegates catalog decryption and restores directly to `O` over SSH **without ever prompting for the passphrase**. Passphrase unsealing is only requested when `O` is dead/offline or when restoring `O` onto another host (`D != O`), keeping the unsealed key in `C`'s RAM only for that session. Rotate the passphrase across all cached `.escrow` bundles at any time via `kerr --peer-passwd` or TUI **View 5 (`p`)**.
+  - **`"sealed"` (Default):** Encrypted via `PBKDF2-HMAC-SHA256` (100,000 iterations) + `GoChaCha20` under your **Pool Escrow Passphrase**. While Origin `O` is **online** and `D == O`, Controller `C` delegates catalog decryption and restores directly to `O` over SSH **without ever prompting for the passphrase**. Passphrase unsealing is only requested when `O` is dead/offline or when restoring `O` onto another host (`D != O`), keeping the unsealed key in `C`'s RAM only for that session. Rotate the passphrase across all cached `.escrow` bundles at any time via `kerr --peer-passwd` or TUI **View 4 (`p`)**.
   - **`"unlocked"`:** Sealed under a `0400` `/etc/kerr.d/pool.key` exchanged over SSH during enrollment, allowing zero-prompt cross-peer disaster recovery in trusted internal labs.
 
 ### Inbound SSH Privilege Model (`_kerr` Recommended, Not Mandated)
@@ -481,7 +481,7 @@ Local CLI, TUI, and `cron` backups run as **`root`** (`glenda`/hostowner on 9fro
 
 #### Recommended Hardened POSIX Setup (`_kerr` Transport Account)
 
-Generate a dedicated peer keypair (`kerr` View 5 -> **`k`**, creating `/etc/kerr.d/id_ed25519_peer`), then on each POSIX peer:
+Generate a dedicated peer keypair (`kerr` View 4 -> **`k`**, creating `/etc/kerr.d/id_ed25519_peer`), then on each POSIX peer:
 
 ```sh
 # 1. Create unprivileged _kerr transport user (/bin/sh required for sshd forced command)
@@ -513,7 +513,7 @@ doas /usr/local/sbin/kerr -S   # or sudo /usr/local/sbin/kerr -S
 
 ### Cross-OS Restore Compatibility & Interrupted Restore Cleanup
 
-- **Destination Compatibility Grouping (`d` in View 2):** Automatically classifies every peer into `ORIGIN HOST`, `READY — NATIVE` (strict same-OS matching for BSD `ffs`/`ufs` `dump`/`restore`), `READY — CROSS-OS PAX` (extracting ZFS, Btrfs, HAMMER2, NILFS2, CephFS, Linux `vfat`, and Plan 9 GEFS `PAX` streams on any of the 7 OSes in `NEW_PATH` mode), `NEEDS PACKAGE` (displaying exact `apt`/`dnf`/`pacman`/`apk`/`pkg` commands + `r` re-probe), and `UNSUPPORTED OS`.
+- **Destination Compatibility Grouping (`d` in View 1):** Automatically classifies every peer into `ORIGIN HOST`, `READY — NATIVE` (strict same-OS matching for BSD `ffs`/`ufs` `dump`/`restore`), `READY — CROSS-OS PAX` (extracting ZFS, Btrfs, HAMMER2, NILFS2, CephFS, Linux `vfat`, and Plan 9 GEFS `PAX` streams on any of the 7 OSes in `NEW_PATH` mode), `NEEDS PACKAGE` (displaying exact `apt`/`dnf`/`pacman`/`apk`/`pkg` commands + `r` re-probe), and `UNSUPPORTED OS`.
 - **Detached Workers & Self-Wiping Glacier Leases:** Restores run in detached `--run-job` worker sessions so dropped SSH controller links never abort extraction or strand `.kerr_stage_*` directories. Foreign Glacier jobs wrap origin credentials under `D`'s local `0400` key in `/var/db/kerr/jobs/{job_id}.lease`, wiping with zeros and unlinking automatically on completion, cancellation (`C`), or stale expiry.
 
 ---
@@ -535,7 +535,7 @@ ns | grep gefs                                                   # Plan 9 / 9fro
 Kerr coordinates concurrent local runs natively via `/var/run/kerr.lock` (`/cfg/kerr/kerr.lock` on Plan 9), requiring **zero external `flock(1)` wrappers**:
 - **Scheduled Dumps (`-m <mount> -d <0..9>`):** Wait up to **2 hours** by default (`"lock_wait_seconds": 7200` in `config.json`) for an active `kerr -J` poll or prior sequential mount dump to complete, failing non-zero to `stderr` only if the lock remains stuck past the wait window.
 - **Periodic Maintenance (`kerr -J`):** Treats an already-held lock as a **clean, silent no-op** (`exit 0`, zero `stderr` output), preventing cron alert spam during multi-hour Level 0 dumps or restores.
-- **Interactive TUI & Explicit CLI Commands (`kerr`, `-u`, `-r`, `-P`, `-D`):** Fail fast immediately (`kerr: already running (pid X)`) when another local job holds `kerr.lock` (while still permitting TUI launch to monitor or cancel a detached `--run-job` restore worker in View 3).
+- **Interactive TUI & Explicit CLI Commands (`kerr`, `-u`, `-r`, `-P`, `-D`):** Fail fast immediately (`kerr: already running (pid X)`) when another local job holds `kerr.lock` (while still permitting TUI launch to monitor or cancel a detached `--run-job` restore worker in View 2).
 
 Add tiered backup schedules and staggered periodic restore/escrow maintenance to `root`'s crontab (`doas crontab -e` or `sudo crontab -e`, or `/cron/$user/cron` via `auth/cron` on 9front using `/amd64/bin/kerr`):
 
@@ -565,34 +565,32 @@ Add tiered backup schedules and staggered periodic restore/escrow maintenance to
 
 ### Interactive Terminal UI (`kerr` or `kerr -u`)
 
-- **Global Keys**: `Left` / `Right` arrows (or `Tab`) switch across the **5 views**; `?` opens **About Kerr**; `q` or `Ctrl+C` exits cleanly (wiping any unsealed foreign peer keys from RAM).
-- **View 1 — Dump Timeline (`1/5`)**:
-  - `h`: Open the **Snapshot Origin (`O`) Picker** (`self`, online SSH peers, or offline escrowed peers; auto-selects the highest-ranked `READY` target for the chosen Origin).
-  - `g`: Pin and cycle active timeline between **Target Slot 1** and **Target Slot 2**.
-  - `1`–`9` / `0`: Quick-filter by mountpoint (`0` shows `ALL`).
-  - `/`: Regex or substring filter across snapshots.
-  - `t` / `T`: Toggle default Glacier tier (`Bulk` / `Standard`) or submit a thaw request (`T`).
-  - `D`: Delete highlighted snapshot bundle (`y` to confirm).
-  - `Enter`: Load the snapshot's catalog into the Snapshot Browser.
-- **View 2 — Snapshot Browser & Time-Travel (`2/5`)**:
-  - `[` and `]`: Step **older** (`[`) or **newer** (`]`) across dump dates while anchoring on the current path.
-  - `h` / `d`: Switch **Origin (`O`)** (`h`) or open the **Restore Destination (`D`) Picker** (`d`) with compatibility badges and package-install hints (`r` re-probes a peer after package install).
-  - `p`: Preload and verify all catalogs for the active mountpoint.
-  - `g`: Cycle restore source preference between **`AUTO`** (highest-ranked `READY` target, `config.json` order breaks ties), **`T1`**, and **`T2`**.
-  - `Space` / `u`: Mark/unmark files or directory subtrees (`u` clears all marks).
+- **Global Keys**: `Left` / `Right` arrows (or `Tab`) switch across the **4 views**; `?` opens **About Kerr**; `q` or `Ctrl+C` exits cleanly (wiping any unsealed foreign peer keys from RAM).
+- **View 1 — Snapshot Browser & Point-in-Time Time-Travel (`1/4`, Default Startup View)**:
+  - `[` and `]` (or `<` / `>`): Step **older** (`[`) or **newer** (`]`) across capture dates while preserving expanded directories, marks, and path anchor across merged `L0..Ln` trees.
+  - `v`: Open the **Inode Capture History & Date Picker** modal (defaults to **`CAPTURES ONLY`** listing only archives that actually backed up or deleted the selected path; press **`a`** inside the modal to toggle all mountpoint dates, or `Enter` to jump the browser to that date).
+  - `.`: Toggle historical **`[DEL]`** entries diffed from prior `L0` baselines (marking a live directory deliberately leaves `[DEL]` children unmarked unless marked explicitly).
+  - `M` / `1`–`9`: Cycle (`M`) or jump directly (`1`–`9`) across backed-up mountpoints for the active Origin.
+  - `h` / `d`: Switch **Origin (`O`)** (`h`, auto-selecting the highest-ranked `READY` target) or open the **Restore Destination (`D`) Picker** (`d`) with compatibility badges and package-install hints (`r` re-probes a peer after package install).
+  - `Space` / `Enter` / `u`: Expand/collapse directories (`Enter`), mark/unmark files or directory subtrees (`Space`, or `Enter` on a file), and clear all marks (`u`).
+  - `/`: Regex or substring stream-filter across the merged `L0..Ln` catalog chain (`Enter` expands and jumps to the selected match in the directory tree; `Esc` clears).
   - `m` / `o`: Switch **OVERWRITE** / **NEW_PATH** mode (automatically locked to `NEW_PATH` when `D != O` or `D` uses `sandbox` mode; `o` sets destination path/suffix).
-  - `x` / `X`: Dispatch detached, HMAC-verified restore for the active snapshot (`x`) or full `L0 -> Ln` chain (`X`).
-- **View 3 — Jobs & Glacier Monitor (`3/5`)**:
+  - `g`: Cycle restore source preference between **`AUTO`** (highest-ranked `READY` target, `config.json` order breaks ties), **`T1`**, and **`T2`**.
+  - `t` / `T`: Toggle default Glacier tier (`Bulk` / `Standard`) or submit thaw requests for any frozen archive in the active `L0..Ln` chain (`T`).
+  - `p` / `r`: Pre-index and verify all catalogs for the active mountpoint (`p`) or refresh the Origin snapshot inventory (`r`).
+  - `x` / `X`: Dispatch detached, HMAC-verified **smart restore** (`x` — extracts untouched baseline files directly from `L0`, deleted `[DEL]` files from their last surviving archive, or directories across only the `L0..Lk` chain archives containing matching paths via dependent ordered jobs) or **raw single-archive override** (`X` — extracts strictly from the currently displayed date's single archive without baseline synthesis).
+  - `i`: Toggle the **Archive Inventory (`SNAPSHOT BROWSER :: ARCHIVES`)** sub-view (`i` or `Esc` returns to the file tree; inside `i`: `g` cycles Target Slot 1 / Slot 2 inventory, `1`–`9`/`0` filters mounts, `T` thaws a single archive, `D` deletes a snapshot bundle with `y` confirmation, and `Enter` opens that date in the browser).
+- **View 2 — Jobs & Glacier Monitor (`2/4`)**:
   - `h`: Switch monitored job queue between `self` and any remote Destination peer.
   - `r` / `R` / `C` / `d`: Poll jobs now (`r`), retry failed (`R`), **cancel an active restore worker** (`C`), or remove a finished record (`d`).
-- **View 4 — Targets & System Config (`4/5`)**:
+- **View 3 — Targets & System Config (`3/4`)**:
   - `1` / `2`: Select **Target Slot 1** or **Target Slot 2**; `Enter`/`Space` edits fields; `t` runs self-tests; `s` saves `0600` `config.json`.
-- **View 5 — Peer Pool & Escrow (`5/5`)**:
+- **View 4 — Peer Pool & Escrow (`4/4`)**:
   - `1`–`4` / `w`: Toggle `peer_trust_mode` (`1`), `escrow_target_secrets` (`2`), `peer_access` (`3`), edit `peer_restore_root` (`4`), and save config (`w`).
   - `a` / `e` / `D`: Enroll new peer with SSH host-key fingerprint pinning (`a`), edit peer SSH endpoint (`e`), or remove peer (`D`).
   - `t` / `s` / `S`: Probe `--peer-stdio` + `--peer-priv` latency/policy (`t`), sync all peers (`s`), or sync highlighted peer (`S`).
   - `u` / `U`: Unseal highlighted peer's `.escrow` in RAM (`u`) or wipe all unsealed foreign keys from RAM (`U`).
-  - `p` / `k` / `h`: Set/rotate Pool Escrow Passphrase (`p`), generate peer SSH key & view `_kerr` setup guide (`k`), or jump to highlighted peer's timeline (`h`).
+  - `p` / `k` / `h`: Set/rotate Pool Escrow Passphrase (`p`), generate peer SSH key & view `_kerr` setup guide (`k`), or jump directly to browsing highlighted peer's snapshots in View 1 (`h`).
 
 ### Headless CLI Commands
 

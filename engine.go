@@ -15,7 +15,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -89,470 +88,6 @@ func FormatBytes(b int64) string {
 	return fmt.Sprintf("%.2f %ciB", float64(b)/float64(div), "KMGTPE"[exp])
 }
 
-// CatalogEntry represents a single filesystem entry recorded inside a snapshot catalog.
-type CatalogEntry struct {
-	Inode      uint64 `json:"ino"`
-	Type       string `json:"type"` // "d", "-", "l", "c", "b", "p", "s"
-	Mode       uint32 `json:"mode"`
-	UID        uint32 `json:"uid"`
-	GID        uint32 `json:"gid"`
-	Size       int64  `json:"size"`
-	Mtime      int64  `json:"mtime"`
-	LinkTarget string `json:"link,omitempty"`
-	Path       string `json:"path"` // Relative to mount root without leading "./" or "/"
-}
-
-// ModeString renders a 10-character Unix permission string (e.g. drwxr-xr-x).
-func (e CatalogEntry) ModeString() string {
-	var buf [10]byte
-	switch e.Type {
-	case "d":
-		buf[0] = 'd'
-	case "l":
-		buf[0] = 'l'
-	case "c":
-		buf[0] = 'c'
-	case "b":
-		buf[0] = 'b'
-	case "p":
-		buf[0] = 'p'
-	case "s":
-		buf[0] = 's'
-	default:
-		buf[0] = '-'
-	}
-	const rwx = "rwxrwxrwx"
-	for i := 0; i < 9; i++ {
-		if e.Mode&(1<<uint(8-i)) != 0 {
-			buf[i+1] = rwx[i]
-		} else {
-			buf[i+1] = '-'
-		}
-	}
-	if e.Mode&04000 != 0 {
-		if buf[3] == 'x' {
-			buf[3] = 's'
-		} else {
-			buf[3] = 'S'
-		}
-	}
-	if e.Mode&02000 != 0 {
-		if buf[6] == 'x' {
-			buf[6] = 's'
-		} else {
-			buf[6] = 'S'
-		}
-	}
-	if e.Mode&01000 != 0 {
-		if buf[9] == 'x' {
-			buf[9] = 't'
-		} else {
-			buf[9] = 'T'
-		}
-	}
-	return string(buf[:])
-}
-
-// CatalogNode is an expandable directory or file node inside a snapshot's interactive browse tree.
-type CatalogNode struct {
-	Name         string
-	RelPath      string
-	Entry        CatalogEntry
-	IsDir        bool
-	Expanded     bool
-	Marked       bool
-	PartialMark  bool
-	Level        int
-	Parent       *CatalogNode
-	Children     []*CatalogNode
-	childIndex   map[string]*CatalogNode
-	SubtreeSize  int64
-	SubtreeCount int
-}
-
-// CatalogTree indexes a snapshot's catalog entries into an interactive hierarchy.
-type CatalogTree struct {
-	MountPoint string
-	Root       *CatalogNode
-	ByPath     map[string]*CatalogNode
-	TotalFiles int
-	TotalBytes int64
-}
-
-// BuildCatalogTree constructs a sorted directory tree from flat CatalogEntry records.
-func BuildCatalogTree(mountPoint string, entries []CatalogEntry) *CatalogTree {
-	cleanMount := filepath.Clean(mountPoint)
-	if cleanMount == "" || cleanMount == "." {
-		cleanMount = "/"
-	}
-	root := &CatalogNode{
-		Name:       cleanMount,
-		RelPath:    "",
-		IsDir:      true,
-		Expanded:   true,
-		Level:      0,
-		Entry:      CatalogEntry{Type: "d", Mode: 0755},
-		childIndex: make(map[string]*CatalogNode),
-	}
-	tree := &CatalogTree{
-		MountPoint: cleanMount,
-		Root:       root,
-		ByPath:     map[string]*CatalogNode{"": root},
-	}
-
-	for _, ent := range entries {
-		rel := strings.Trim(strings.TrimPrefix(ent.Path, "./"), "/")
-		if rel == "" || rel == "." {
-			continue
-		}
-		parts := strings.Split(rel, "/")
-		cur := root
-		var built string
-		for i, part := range parts {
-			if part == "" {
-				continue
-			}
-			if built == "" {
-				built = part
-			} else {
-				built = built + "/" + part
-			}
-			isLast := (i == len(parts)-1)
-			child, exists := cur.childIndex[part]
-			if !exists {
-				isDir := !isLast || ent.Type == "d"
-				child = &CatalogNode{
-					Name:       part,
-					RelPath:    built,
-					IsDir:      isDir,
-					Expanded:   cur.Level < 1,
-					Level:      cur.Level + 1,
-					Parent:     cur,
-					childIndex: make(map[string]*CatalogNode),
-					Entry: CatalogEntry{
-						Type: "d",
-						Mode: 0755,
-						Path: built,
-					},
-				}
-				cur.childIndex[part] = child
-				cur.Children = append(cur.Children, child)
-				tree.ByPath[built] = child
-			}
-			if isLast {
-				child.Entry = ent
-				if ent.Type == "d" {
-					child.IsDir = true
-				}
-			} else {
-				child.IsDir = true
-			}
-			cur = child
-		}
-	}
-
-	var finalize func(n *CatalogNode) (int64, int)
-	finalize = func(n *CatalogNode) (int64, int) {
-		n.childIndex = nil
-		if len(n.Children) > 0 {
-			n.IsDir = true
-			sort.Slice(n.Children, func(i, j int) bool {
-				if n.Children[i].IsDir != n.Children[j].IsDir {
-					return n.Children[i].IsDir
-				}
-				return strings.ToLower(n.Children[i].Name) < strings.ToLower(n.Children[j].Name)
-			})
-		}
-		var sumBytes int64
-		var count int
-		if !n.IsDir {
-			sumBytes = n.Entry.Size
-			count = 1
-		}
-		for _, ch := range n.Children {
-			cb, cc := finalize(ch)
-			sumBytes += cb
-			count += cc
-		}
-		n.SubtreeSize = sumBytes
-		n.SubtreeCount = count
-		return sumBytes, count
-	}
-
-	totalBytes, totalFiles := finalize(root)
-	tree.TotalBytes = totalBytes
-	tree.TotalFiles = totalFiles
-	return tree
-}
-
-// ToggleMark flips the mark state of node (and its subtree if a directory).
-func (t *CatalogTree) ToggleMark(node *CatalogNode) {
-	if node == nil {
-		return
-	}
-	t.SetMark(node, !node.Marked)
-}
-
-// SetMark marks or unmarks node (recursively across descendants) and updates ancestor partial indicators.
-func (t *CatalogTree) SetMark(node *CatalogNode, mark bool) {
-	if node == nil {
-		return
-	}
-	var applyDown func(n *CatalogNode)
-	applyDown = func(n *CatalogNode) {
-		n.Marked = mark
-		n.PartialMark = false
-		for _, ch := range n.Children {
-			applyDown(ch)
-		}
-	}
-	applyDown(node)
-
-	for p := node.Parent; p != nil; p = p.Parent {
-		allMarked := len(p.Children) > 0
-		anyMarked := false
-		for _, ch := range p.Children {
-			if ch.Marked {
-				anyMarked = true
-			} else {
-				allMarked = false
-				if ch.PartialMark {
-					anyMarked = true
-				}
-			}
-		}
-		p.Marked = allMarked
-		p.PartialMark = !allMarked && anyMarked
-	}
-}
-
-// ClearMarks clears every mark in the catalog tree.
-func (t *CatalogTree) ClearMarks() {
-	if t == nil || t.Root == nil {
-		return
-	}
-	t.SetMark(t.Root, false)
-}
-
-// MarkedSummary returns the count and aggregate byte size of marked leaf items (or empty directories).
-func (t *CatalogTree) MarkedSummary() (int, int64) {
-	if t == nil || t.Root == nil {
-		return 0, 0
-	}
-	var count int
-	var bytesSum int64
-	var walk func(n *CatalogNode)
-	walk = func(n *CatalogNode) {
-		if n != t.Root && n.Marked && len(n.Children) == 0 {
-			count++
-			if !n.IsDir {
-				bytesSum += n.Entry.Size
-			}
-			return
-		}
-		for _, ch := range n.Children {
-			walk(ch)
-		}
-	}
-	walk(t.Root)
-	return count, bytesSum
-}
-
-// EffectiveRestorePaths collapses fully-marked subtrees into minimal relative paths for selective extraction.
-// Returns an empty slice paired with fullRestore=true if the root node itself is fully marked.
-func (t *CatalogTree) EffectiveRestorePaths() (paths []string, fullRestore bool) {
-	if t == nil || t.Root == nil {
-		return nil, false
-	}
-	if t.Root.Marked {
-		return nil, true
-	}
-	var collect func(n *CatalogNode)
-	collect = func(n *CatalogNode) {
-		if n != t.Root && n.Marked {
-			paths = append(paths, n.RelPath)
-			return
-		}
-		for _, ch := range n.Children {
-			if ch.Marked || ch.PartialMark {
-				collect(ch)
-			}
-		}
-	}
-	collect(t.Root)
-	return paths, false
-}
-
-// ExpandAncestors expands every parent directory above node so node is visible in the flattened view.
-func (t *CatalogTree) ExpandAncestors(node *CatalogNode) {
-	if node == nil {
-		return
-	}
-	for p := node.Parent; p != nil; p = p.Parent {
-		p.Expanded = true
-	}
-}
-
-func matchCatalogFilter(relPath, name, filter string) bool {
-	if filter == "" {
-		return true
-	}
-	if rx, err := regexp.Compile("(?i)" + filter); err == nil {
-		return rx.MatchString(relPath) || rx.MatchString(name)
-	}
-	up := strings.ToUpper(filter)
-	return strings.Contains(strings.ToUpper(relPath), up) || strings.Contains(strings.ToUpper(name), up)
-}
-
-// Flatten produces the visible linear slice of CatalogNodes honoring directory expansion or active filter.
-func (t *CatalogTree) Flatten(filter string) []*CatalogNode {
-	if t == nil || t.Root == nil {
-		return nil
-	}
-	var out []*CatalogNode
-	if strings.TrimSpace(filter) == "" {
-		var walk func(n *CatalogNode)
-		walk = func(n *CatalogNode) {
-			out = append(out, n)
-			if n.Expanded {
-				for _, ch := range n.Children {
-					walk(ch)
-				}
-			}
-		}
-		walk(t.Root)
-		return out
-	}
-
-	var walkFiltered func(n *CatalogNode)
-	walkFiltered = func(n *CatalogNode) {
-		if n != t.Root && matchCatalogFilter(n.RelPath, n.Name, filter) {
-			out = append(out, n)
-		}
-		for _, ch := range n.Children {
-			walkFiltered(ch)
-		}
-	}
-	walkFiltered(t.Root)
-	return out
-}
-
-// NormalizeRestorePaths validates, canonicalizes, deduplicates, and collapses redundant child paths
-// for CLI selective restores (-p / --path), failing fast on mount-root or parent-traversal inputs.
-func NormalizeRestorePaths(raw []string) ([]string, error) {
-	if len(raw) == 0 {
-		return nil, nil
-	}
-	cleaned := make([]string, 0, len(raw))
-	for _, item := range raw {
-		if strings.ContainsAny(item, "\x00\r\n") {
-			return nil, fmt.Errorf("invalid control character in selective restore path %q", item)
-		}
-		s := strings.TrimSpace(item)
-		for strings.HasPrefix(s, "./") {
-			s = strings.TrimPrefix(s, "./")
-		}
-		s = strings.Trim(s, "/")
-		if s == "" || s == "." {
-			return nil, fmt.Errorf("selective restore path %q cannot refer to mount root (omit -p for full restore)", item)
-		}
-		parts := strings.Split(s, "/")
-		cleanParts := make([]string, 0, len(parts))
-		for _, part := range parts {
-			if part == "" || part == "." {
-				continue
-			}
-			if part == ".." {
-				return nil, fmt.Errorf("disallowed parent traversal in selective restore path %q", item)
-			}
-			cleanParts = append(cleanParts, part)
-		}
-		if len(cleanParts) == 0 {
-			return nil, fmt.Errorf("selective restore path %q is empty", item)
-		}
-		cleaned = append(cleaned, strings.Join(cleanParts, "/"))
-	}
-
-	var out []string
-	for _, rel := range cleaned {
-		covered := false
-		for _, existing := range out {
-			if existing == rel || strings.HasPrefix(rel, existing+"/") {
-				covered = true
-				break
-			}
-		}
-		if covered {
-			continue
-		}
-
-		replaced := false
-		next := make([]string, 0, len(out)+1)
-		for _, existing := range out {
-			if strings.HasPrefix(existing, rel+"/") {
-				if !replaced {
-					next = append(next, rel)
-					replaced = true
-				}
-				continue
-			}
-			next = append(next, existing)
-		}
-		if !replaced {
-			next = append(next, rel)
-		}
-		out = next
-	}
-	return out, nil
-}
-
-// SnapshotChainForTarget computes the chronological dump level chain (L0 -> ... -> target) for a snapshot.
-func SnapshotChainForTarget(allMountSnapshots []SnapshotRecord, target SnapshotRecord) []SnapshotRecord {
-	var candidates []SnapshotRecord
-	for _, s := range allMountSnapshots {
-		if s.Meta.MountSlug == target.Meta.MountSlug && !s.Meta.Timestamp.After(target.Meta.Timestamp) {
-			candidates = append(candidates, s)
-		}
-	}
-	sort.Slice(candidates, func(i, j int) bool {
-		return candidates[i].Meta.Timestamp.Before(candidates[j].Meta.Timestamp)
-	})
-
-	var revChain []SnapshotRecord
-	needMaxLevel := target.Meta.Level + 1
-	for i := len(candidates) - 1; i >= 0; i-- {
-		c := candidates[i]
-		if c.Meta.BaseName == target.Meta.BaseName {
-			revChain = append(revChain, c)
-			needMaxLevel = c.Meta.Level
-			if needMaxLevel == 0 {
-				break
-			}
-			continue
-		}
-		if c.Meta.Level < needMaxLevel {
-			revChain = append(revChain, c)
-			needMaxLevel = c.Meta.Level
-			if needMaxLevel == 0 {
-				break
-			}
-		}
-	}
-
-	for l, r := 0, len(revChain)-1; l < r; l, r = l+1, r-1 {
-		revChain[l], revChain[r] = revChain[r], revChain[l]
-	}
-	return revChain
-}
-
-// FileVersionInfo summarizes whether a specific relative path appears in a snapshot's catalog.
-type FileVersionInfo struct {
-	Snapshot      SnapshotRecord
-	Entry         CatalogEntry
-	Present       bool
-	CatalogLoaded bool
-}
-
 // DumpProgress reports live throughput and byte counts during a filesystem dump.
 type DumpProgress struct {
 	Phase        string
@@ -566,6 +101,7 @@ type DumpProgress struct {
 // RestoreJob tracks persistent and live progress for local, SSH, FTPS/FTP, S3 Glacier, and cross-peer restore operations.
 type RestoreJob struct {
 	ID              string      `json:"id"`
+	DependsOnJobID  string      `json:"depends_on_job_id,omitempty"`
 	CreatedAt       time.Time   `json:"created_at"`
 	UpdatedAt       time.Time   `json:"updated_at"`
 	Client          string      `json:"client"`
@@ -598,20 +134,21 @@ type RestoreJob struct {
 
 // PeerRestoreJobSpec defines parameters for queuing a local, sandboxed, or cross-peer restore job.
 type PeerRestoreJobSpec struct {
-	OriginClient    string
-	Controller      string
-	TargetSlot      int
-	Archive         ArchiveMeta
-	MountPoint      string
-	Tier            string
-	Mode            string
-	TargetDest      string
-	TargetDestExact bool
-	MarkedPaths     []string
-	FullSnapshot    bool
-	SandboxConfined bool
-	ForeignKeyHex   string
-	ForeignTargets  []TargetConfig
+	DependsOnJobID  string         `json:"depends_on_job_id,omitempty"`
+	OriginClient    string         `json:"origin_client,omitempty"`
+	Controller      string         `json:"controller,omitempty"`
+	TargetSlot      int            `json:"target_slot,omitempty"`
+	Archive         ArchiveMeta    `json:"archive"`
+	MountPoint      string         `json:"mount_point,omitempty"`
+	Tier            string         `json:"tier,omitempty"`
+	Mode            string         `json:"mode,omitempty"`
+	TargetDest      string         `json:"target_dest,omitempty"`
+	TargetDestExact bool           `json:"target_dest_exact,omitempty"`
+	MarkedPaths     []string       `json:"marked_paths,omitempty"`
+	FullSnapshot    bool           `json:"full_snapshot,omitempty"`
+	SandboxConfined bool           `json:"sandbox_confined,omitempty"`
+	ForeignKeyHex   string         `json:"foreign_key_hex,omitempty"`
+	ForeignTargets  []TargetConfig `json:"foreign_targets,omitempty"`
 }
 
 func (j *RestoreJob) Clone() RestoreJob {
@@ -636,9 +173,8 @@ type Engine struct {
 	unsealedPeers map[string]*UnsealedPeerSession
 	rpcClients    map[string]io.Closer
 
-	catMu        sync.RWMutex
-	catalogCache map[string]map[string]CatalogEntry // baseName -> relPath -> entry
-	catalogOrder map[string][]CatalogEntry          // baseName -> ordered slice
+	catMu      sync.RWMutex
+	catalogIdx map[string]*CatalogIndex // baseName -> low-RAM sparse on-disk KERRIDX1 handle
 
 	jobMu      sync.Mutex
 	jobs       map[string]*RestoreJob
@@ -666,17 +202,18 @@ func NewEngine(cfg *Config, configPath string) *Engine {
 		configPath:    configPath,
 		unsealedPeers: make(map[string]*UnsealedPeerSession),
 		rpcClients:    make(map[string]io.Closer),
-		catalogCache:  make(map[string]map[string]CatalogEntry),
-		catalogOrder:  make(map[string][]CatalogEntry),
+		catalogIdx:    make(map[string]*CatalogIndex),
 		jobs:          make(map[string]*RestoreJob),
 		runningIDs:    make(map[string]bool),
 		cancelFns:     make(map[string]context.CancelFunc),
 	}
 }
 
-// Close releases any cached SSH peer RPC pipes, active local lock handles, and wipes unsealed foreign keys from RAM.
+// Close releases cached SSH peer RPC pipes, temporary catalog indexes, active local lock handles, and wipes unsealed foreign keys from RAM.
 func (e *Engine) Close() {
 	e.ClearUnsealedPeers("")
+	e.CloseCatalogIndexes()
+
 	e.peerMu.Lock()
 	for k, c := range e.rpcClients {
 		if c != nil {
@@ -1118,10 +655,7 @@ func (e *Engine) NewStores(ctx context.Context) ([]TargetStore, error) {
 }
 
 // ResolveTargetSlotsForOrigin resolves usable OriginTargetSlots for originClient while preserving
-// each target's original 1-based enabled slot number from config.json / peers.json / .escrow:
-//  1. Explicit job lease / RAM-unsealed session / unlocked pool.key escrow targets (skipping non-shared `local`).
-//  2. Sanitized `peers.json` targets enriched with matching local S3 credentials when `SecretAccessKey` is empty.
-//  3. Local `cfg.ActiveTargets()` fallback for unmanaged prefixes sharing this host's own target.
+// each target's original 1-based enabled slot number from config.json / peers.json / .escrow.
 func (e *Engine) ResolveTargetSlotsForOrigin(originClient string, leaseTargets []TargetConfig) ([]OriginTargetSlot, error) {
 	cfg := e.ConfigSnapshot()
 	cleanOrigin := strings.TrimSpace(originClient)
@@ -1353,359 +887,6 @@ func formatRestoreCmdDiag(stderrStr, stdoutStr string) string {
 		return se
 	}
 	return se + " | " + soSummary
-}
-
-// parseRestoreTVLine parses BSD `/sbin/restore -t -v` (`"dir     673920\t./account"`)
-// and Linux e2fsprogs `restore -t -v` (`"dir \t    673920\t./account"`) lines without clobbering
-// spaces or tabs embedded inside filenames.
-func parseRestoreTVLine(clean string) (recType string, ino uint64, rawPath string) {
-	var rest string
-	switch {
-	case strings.HasPrefix(clean, "dir") && len(clean) > 3 && (clean[3] == ' ' || clean[3] == '\t'):
-		recType = "dir"
-		rest = clean[3:]
-	case strings.HasPrefix(clean, "leaf") && len(clean) > 4 && (clean[4] == ' ' || clean[4] == '\t'):
-		recType = "leaf"
-		rest = clean[4:]
-	case strings.HasPrefix(clean, "./"):
-		return "leaf", 0, clean
-	default:
-		return "", 0, ""
-	}
-
-	rest = strings.TrimLeft(rest, " \t")
-	digits := 0
-	for digits < len(rest) && rest[digits] >= '0' && rest[digits] <= '9' {
-		digits++
-	}
-	if digits == 0 {
-		return "", 0, ""
-	}
-	parsedIno, err := strconv.ParseUint(rest[:digits], 10, 64)
-	if err != nil {
-		return "", 0, ""
-	}
-	afterIno := rest[digits:]
-	if strings.HasPrefix(afterIno, "\t") {
-		rawPath = afterIno[1:]
-	} else if len(afterIno) > 0 && afterIno[0] == ' ' {
-		rawPath = strings.TrimLeft(afterIno, " ")
-	} else {
-		return "", 0, ""
-	}
-	return recType, parsedIno, rawPath
-}
-
-func parseRestoreTVOutput(r io.Reader, mountPoint string, countAtomic *atomic.Int64) ([]CatalogEntry, error) {
-	var entries []CatalogEntry
-	seen := make(map[string]struct{})
-	br := bufio.NewReaderSize(r, 128*1024)
-
-	for {
-		line, err := br.ReadString('\n')
-		if len(line) > 0 {
-			clean := strings.TrimRight(line, "\r\n")
-			recType, ino, rawPath := parseRestoreTVLine(clean)
-
-			if rawPath != "" && rawPath != "." {
-				rel := strings.TrimPrefix(rawPath, "./")
-				rel = strings.TrimLeft(rel, "/")
-				rel = strings.TrimRight(rel, "/")
-				if rel != "" && rel != "." &&
-					rel != ".zfs" &&
-					!strings.HasPrefix(rel, ".zfs/") &&
-					rel != ".snap" &&
-					!strings.HasPrefix(rel, ".snap/") &&
-					rel != ".kerr_snaps" &&
-					!strings.HasPrefix(rel, ".kerr_snaps/") &&
-					!strings.Contains(rel, "/.kerr_snaps/") &&
-					!strings.HasPrefix(rel, ".kerr_stage_") &&
-					!strings.HasPrefix(rel, ".kerr_btrfs_snap_") {
-					if _, dup := seen[rel]; !dup {
-						seen[rel] = struct{}{}
-						ent := parseStatToCatalogEntry(mountPoint, rel, recType, ino)
-						entries = append(entries, ent)
-						if countAtomic != nil {
-							countAtomic.Add(1)
-						}
-					}
-				}
-			}
-		}
-		if err == io.EOF {
-			break
-		}
-		if err != nil {
-			return entries, err
-		}
-	}
-	return entries, nil
-}
-
-func encodeCatalogZstd(entries []CatalogEntry) ([]byte, error) {
-	var rawJSONL bytes.Buffer
-	enc := json.NewEncoder(&rawJSONL)
-	enc.SetEscapeHTML(false)
-	for _, ent := range entries {
-		if err := enc.Encode(ent); err != nil {
-			return nil, fmt.Errorf("encode catalog entry %q: %w", ent.Path, err)
-		}
-	}
-	if rawJSONL.Len() == 0 {
-		rawJSONL.WriteByte('\n')
-	}
-
-	var compressed bytes.Buffer
-	zw, err := zstd.NewWriter(&compressed, zstd.WithEncoderLevel(zstd.SpeedBestCompression))
-	if err != nil {
-		return nil, fmt.Errorf("create zstd catalog encoder: %w", err)
-	}
-	if _, err := zw.Write(rawJSONL.Bytes()); err != nil {
-		_ = zw.Close()
-		return nil, fmt.Errorf("compress catalog: %w", err)
-	}
-	if err := zw.Close(); err != nil {
-		return nil, fmt.Errorf("finalize compressed catalog: %w", err)
-	}
-	return compressed.Bytes(), nil
-}
-
-func decodeCatalogZstd(compressed []byte) ([]CatalogEntry, error) {
-	if len(compressed) == 0 {
-		return nil, nil
-	}
-	zr, err := zstd.NewReader(bytes.NewReader(compressed))
-	if err != nil {
-		return nil, fmt.Errorf("open zstd catalog reader: %w", err)
-	}
-	defer zr.Close()
-
-	var entries []CatalogEntry
-	br := bufio.NewReaderSize(zr, 128*1024)
-	for {
-		line, readErr := br.ReadBytes('\n')
-		trimmed := bytes.TrimSpace(line)
-		if len(trimmed) > 0 {
-			var ent CatalogEntry
-			if err := json.Unmarshal(trimmed, &ent); err != nil {
-				return nil, fmt.Errorf("parse catalog JSONL record: %w", err)
-			}
-			entries = append(entries, ent)
-		}
-		if readErr == io.EOF {
-			break
-		}
-		if readErr != nil {
-			return nil, fmt.Errorf("read decompressed catalog: %w", readErr)
-		}
-	}
-	return entries, nil
-}
-
-func cleanMarkRelSlice(raw []string) []string {
-	out := make([]string, 0, len(raw))
-	for _, item := range raw {
-		s := strings.TrimSpace(item)
-		for strings.HasPrefix(s, "./") {
-			s = strings.TrimPrefix(s, "./")
-		}
-		s = strings.Trim(s, "/")
-		if s != "" && s != "." {
-			out = append(out, s)
-		}
-	}
-	return out
-}
-
-// matchMarkedPathsInZstdCatalog streams a zstd-compressed JSONL catalog in O(1) memory,
-// returning which cleanMarks match at least one catalog entry (`p == m` or `p` under `m/`).
-func matchMarkedPathsInZstdCatalog(compressed []byte, cleanMarks []string) ([]bool, error) {
-	matched := make([]bool, len(cleanMarks))
-	if len(compressed) == 0 || len(cleanMarks) == 0 {
-		return matched, nil
-	}
-	zr, err := zstd.NewReader(bytes.NewReader(compressed), zstd.WithDecoderConcurrency(1))
-	if err != nil {
-		return nil, fmt.Errorf("open zstd catalog reader: %w", err)
-	}
-	defer zr.Close()
-
-	remaining := len(cleanMarks)
-	br := bufio.NewReaderSize(zr, 64*1024)
-	var rec struct {
-		Path string `json:"path"`
-	}
-	for remaining > 0 {
-		line, readErr := br.ReadBytes('\n')
-		trimmed := bytes.TrimSpace(line)
-		if len(trimmed) > 0 {
-			rec.Path = ""
-			if uErr := json.Unmarshal(trimmed, &rec); uErr != nil {
-				return nil, fmt.Errorf("parse catalog JSONL record: %w", uErr)
-			}
-			p := strings.Trim(strings.TrimPrefix(rec.Path, "./"), "/")
-			if p != "" {
-				for i, m := range cleanMarks {
-					if !matched[i] && (p == m || strings.HasPrefix(p, m+"/")) {
-						matched[i] = true
-						remaining--
-					}
-				}
-			}
-		}
-		if readErr == io.EOF {
-			break
-		}
-		if readErr != nil {
-			return nil, fmt.Errorf("read decompressed catalog: %w", readErr)
-		}
-	}
-	return matched, nil
-}
-
-func matchMarkedPathsInEntries(entries []CatalogEntry, cleanMarks []string) []bool {
-	matched := make([]bool, len(cleanMarks))
-	remaining := len(cleanMarks)
-	for _, ent := range entries {
-		if remaining == 0 {
-			break
-		}
-		p := strings.Trim(strings.TrimPrefix(ent.Path, "./"), "/")
-		if p == "" {
-			continue
-		}
-		for i, m := range cleanMarks {
-			if !matched[i] && (p == m || strings.HasPrefix(p, m+"/")) {
-				matched[i] = true
-				remaining--
-			}
-		}
-	}
-	return matched
-}
-
-func effectiveArchiveCatalogKeys(originClient string, arch ArchiveMeta) (listKey, listHMAC string) {
-	listKey = strings.TrimSpace(arch.ListKey)
-	listHMAC = strings.TrimSpace(arch.ListHMAC)
-	base := strings.TrimSpace(arch.BaseName)
-	client := strings.TrimSpace(arch.Client)
-	if client == "" {
-		client = strings.TrimSpace(originClient)
-	}
-	if listKey == "" && base != "" && client != "" {
-		listKey = client + "/" + base + "_list.zst.dat"
-	}
-	if listHMAC == "" && base != "" && client != "" {
-		listHMAC = client + "/" + base + "_list.hmac"
-	}
-	return listKey, listHMAC
-}
-
-func isCatalogNotFoundErr(err error) bool {
-	if err == nil {
-		return false
-	}
-	if errors.Is(err, os.ErrNotExist) {
-		return true
-	}
-	low := strings.ToLower(err.Error())
-	for _, tok := range []string{
-		"nosuchkey",
-		"not found",
-		"no such file",
-		"does not exist",
-		"status 404",
-		"http 404",
-		"550 ",
-	} {
-		if strings.Contains(low, tok) {
-			return true
-		}
-	}
-	return false
-}
-
-// filterArchiveMarkedPaths intersects cleanMarks with arch's authenticated catalog in O(1) memory.
-// If the catalog object does not exist on store (e.g. a minimal synthetic archive without a catalog),
-// it returns (cleanMarks, false, nil). If a catalog exists and fails HMAC/decryption, it fails closed.
-func (e *Engine) filterArchiveMarkedPaths(
-	ctx context.Context,
-	store TargetStore,
-	sslRT *SSLRuntime,
-	km *KeyMaterial,
-	originClient string,
-	arch ArchiveMeta,
-	markedPaths []string,
-) (present []string, catalogVerified bool, err error) {
-	cleanMarks := cleanMarkRelSlice(markedPaths)
-	if len(cleanMarks) == 0 {
-		return nil, false, nil
-	}
-
-	collectMatched := func(mask []bool) []string {
-		out := make([]string, 0, len(cleanMarks))
-		for i, ok := range mask {
-			if ok {
-				out = append(out, cleanMarks[i])
-			}
-		}
-		return out
-	}
-
-	if entries, ok := e.CachedCatalogEntries(arch.BaseName); ok {
-		return collectMatched(matchMarkedPathsInEntries(entries, cleanMarks)), true, nil
-	}
-
-	cfg := e.ConfigSnapshot()
-	cleanOrigin := strings.TrimSpace(originClient)
-	if cleanOrigin == "" {
-		cleanOrigin = strings.TrimSpace(arch.Client)
-	}
-	if cleanOrigin == "" {
-		cleanOrigin = cfg.EffectiveClient()
-	}
-
-	var localCachePath string
-	if strings.TrimSpace(arch.BaseName) != "" && cleanOrigin != "" {
-		localCachePath = filepath.Join(cfg.CatalogCacheDir(cleanOrigin), arch.BaseName+"_list.zst")
-		if rawLocal, rErr := os.ReadFile(localCachePath); rErr == nil && len(rawLocal) > 0 {
-			if mask, mErr := matchMarkedPathsInZstdCatalog(rawLocal, cleanMarks); mErr == nil {
-				return collectMatched(mask), true, nil
-			}
-		}
-	}
-
-	listKey, listHMAC := effectiveArchiveCatalogKeys(cleanOrigin, arch)
-	if store == nil || km == nil || listKey == "" || listHMAC == "" {
-		return cleanMarks, false, nil
-	}
-
-	cipherCat, gErr := store.GetBytes(ctx, listKey, MaxCatalogBytes)
-	if gErr != nil {
-		if isCatalogNotFoundErr(gErr) {
-			return cleanMarks, false, nil
-		}
-		return nil, false, fmt.Errorf("fetch catalog (%s) from target %d: %w", listKey, store.Slot(), gErr)
-	}
-	hmacRec, hErr := store.GetBytes(ctx, listHMAC, 4096)
-	if hErr != nil {
-		return nil, false, fmt.Errorf("fetch catalog HMAC (%s) from target %d: %w", listHMAC, store.Slot(), hErr)
-	}
-	if sslRT == nil {
-		sslRT = BuiltinSSLRuntime()
-	}
-	compressedCat, vErr := VerifyAndDecryptZstdBytes(ctx, sslRT, km, listKey, cipherCat, hmacRec)
-	if vErr != nil {
-		return nil, false, vErr
-	}
-	mask, dErr := matchMarkedPathsInZstdCatalog(compressedCat, cleanMarks)
-	if dErr != nil {
-		return nil, false, dErr
-	}
-	if localCachePath != "" && hasLocalConfigAccess(cfg) {
-		_ = writeAtomic0600(localCachePath, compressedCat)
-	}
-	return collectMatched(mask), true, nil
 }
 
 func writeAtomic0600(path string, data []byte) error {
@@ -2454,169 +1635,13 @@ func (e *Engine) RunDump(ctx context.Context, mountPoint string, level int, onPr
 		}
 	}
 
-	e.cacheCatalogInMemory(meta.BaseName, catRes.entries)
+	entryCnt := len(catRes.entries)
+	catRes.entries = nil
+	_, _ = e.IndexCatalogZstdBytes(meta, compressedCat)
+
 	Logf(cfg, "dump complete (%s): archive=%s req_level=%d level=%d sync=%s targets=%s raw_bytes=%d cipher_bytes=%d entries=%d",
-		pipe.DriverName, meta.BaseName, level, effectiveLevel, base.note, targetsLabel, rawDumpBytes.Load(), encStream.CiphertextBytes(), len(catRes.entries))
+		pipe.DriverName, meta.BaseName, level, effectiveLevel, base.note, targetsLabel, rawDumpBytes.Load(), encStream.CiphertextBytes(), entryCnt)
 	return &meta, true, nil
-}
-
-func (e *Engine) cacheCatalogInMemory(baseName string, entries []CatalogEntry) {
-	byPath := make(map[string]CatalogEntry, len(entries))
-	for _, ent := range entries {
-		byPath[ent.Path] = ent
-	}
-	e.catMu.Lock()
-	e.catalogCache[baseName] = byPath
-	e.catalogOrder[baseName] = entries
-	e.catMu.Unlock()
-}
-
-// CacheCatalogEntries inserts verified catalog entries into the in-memory cache (used for live peer SSH delegation).
-func (e *Engine) CacheCatalogEntries(baseName string, entries []CatalogEntry) {
-	e.cacheCatalogInMemory(baseName, entries)
-}
-
-// CachedCatalogEntries returns an already-loaded snapshot catalog from memory without network or disk I/O.
-func (e *Engine) CachedCatalogEntries(baseName string) ([]CatalogEntry, bool) {
-	e.catMu.RLock()
-	defer e.catMu.RUnlock()
-	entries, ok := e.catalogOrder[baseName]
-	return entries, ok
-}
-
-// LoadCatalog loads a snapshot's file catalog from memory, local 0600 cache, or the preferred / highest-ranked ready target store
-// (verifying domain-bound HMAC-SHA256 and automatically handling cross-OS ChaCha20 dialect differences).
-func (e *Engine) LoadCatalog(ctx context.Context, meta ArchiveMeta, preferredSlot int) ([]CatalogEntry, error) {
-	if entries, ok := e.CachedCatalogEntries(meta.BaseName); ok {
-		return entries, nil
-	}
-
-	cfg := e.ConfigSnapshot()
-	localCachePath := filepath.Join(cfg.CatalogCacheDir(meta.Client), meta.BaseName+"_list.zst")
-	if rawLocal, err := os.ReadFile(localCachePath); err == nil && len(rawLocal) > 0 {
-		if entries, decErr := decodeCatalogZstd(rawLocal); decErr == nil {
-			e.cacheCatalogInMemory(meta.BaseName, entries)
-			return entries, nil
-		}
-	}
-
-	sslRT, err := ResolveSSLRuntime(cfg)
-	if err != nil {
-		sslRT = BuiltinSSLRuntime()
-	}
-	km, err := e.EnsureKeyForClient(meta.Client, false)
-	if err != nil {
-		return nil, fmt.Errorf("load key for client %s: %w", meta.Client, err)
-	}
-	defer km.Wipe()
-
-	stores, err := e.StoresForOrigin(ctx, meta.Client, 0, nil)
-	if err != nil {
-		return nil, err
-	}
-	if len(stores) == 0 {
-		return nil, errors.New("no target stores available to load catalog")
-	}
-
-	fetchFromStore := func(store TargetStore) ([]CatalogEntry, bool, error) {
-		cipherCat, gErr := store.GetBytes(ctx, meta.ListKey, MaxCatalogBytes)
-		if gErr != nil {
-			return nil, false, gErr
-		}
-		hmacRec, hErr := store.GetBytes(ctx, meta.ListHMAC, 4096)
-		if hErr != nil {
-			return nil, false, fmt.Errorf("fetch catalog HMAC (%s) from target %d: %w", meta.ListHMAC, store.Slot(), hErr)
-		}
-		compressedCat, vErr := VerifyAndDecryptZstdBytes(ctx, sslRT, km, meta.ListKey, cipherCat, hmacRec)
-		if vErr != nil {
-			return nil, true, vErr
-		}
-		entries, dErr := decodeCatalogZstd(compressedCat)
-		if dErr != nil {
-			return nil, true, dErr
-		}
-		_ = writeAtomic0600(localCachePath, compressedCat)
-		e.cacheCatalogInMemory(meta.BaseName, entries)
-		return entries, false, nil
-	}
-
-	if len(stores) == 1 {
-		entries, _, fErr := fetchFromStore(stores[0])
-		return entries, fErr
-	}
-
-	var lastErr error
-	remaining := stores
-	if preferredSlot > 0 {
-		var rest []TargetStore
-		var prefStore TargetStore
-		for _, st := range stores {
-			if st.Slot() == preferredSlot && prefStore == nil {
-				prefStore = st
-			} else {
-				rest = append(rest, st)
-			}
-		}
-		if prefStore != nil {
-			entries, fatal, fErr := fetchFromStore(prefStore)
-			if fErr == nil || fatal {
-				return entries, fErr
-			}
-			lastErr = fErr
-			remaining = rest
-		}
-	}
-
-	for _, r := range RankStoresByReadiness(ctx, remaining, meta.Client, 0) {
-		if r.Rank == TargetRankUnreachable {
-			if lastErr == nil && r.Err != nil {
-				lastErr = r.Err
-			}
-			continue
-		}
-		entries, fatal, fErr := fetchFromStore(r.Store)
-		if fErr == nil || fatal {
-			return entries, fErr
-		}
-		lastErr = fErr
-	}
-
-	if lastErr != nil {
-		return nil, lastErr
-	}
-	return nil, errors.New("no reachable target stores available to load catalog")
-}
-
-// FileHistory inspects cached catalogs across snapshots of the same mountpoint to show version history for relPath.
-func (e *Engine) FileHistory(mountSnapshots []SnapshotRecord, relPath string) []FileVersionInfo {
-	relPath = strings.Trim(strings.TrimPrefix(relPath, "./"), "/")
-	e.catMu.RLock()
-	defer e.catMu.RUnlock()
-
-	out := make([]FileVersionInfo, 0, len(mountSnapshots))
-	for _, snap := range mountSnapshots {
-		byPath, loaded := e.catalogCache[snap.Meta.BaseName]
-		if !loaded {
-			out = append(out, FileVersionInfo{Snapshot: snap, CatalogLoaded: false})
-			continue
-		}
-		if relPath == "" {
-			out = append(out, FileVersionInfo{
-				Snapshot:      snap,
-				Present:       true,
-				CatalogLoaded: true,
-			})
-			continue
-		}
-		ent, ok := byPath[relPath]
-		out = append(out, FileVersionInfo{
-			Snapshot:      snap,
-			Entry:         ent,
-			Present:       ok,
-			CatalogLoaded: true,
-		})
-	}
-	return out
 }
 
 func newJobID() string {
@@ -2787,7 +1812,7 @@ func (e *Engine) LoadJobs() error {
 	return nil
 }
 
-// JobsSnapshot returns all RestoreJobs sorted newest-first.
+// JobsSnapshot returns all RestoreJobs sorted newest-first (with deterministic archive timestamp/level tie-breaking).
 func (e *Engine) JobsSnapshot() []RestoreJob {
 	e.jobMu.Lock()
 	defer e.jobMu.Unlock()
@@ -2797,9 +1822,119 @@ func (e *Engine) JobsSnapshot() []RestoreJob {
 		list = append(list, j.Clone())
 	}
 	sort.Slice(list, func(i, j int) bool {
-		return list[i].CreatedAt.After(list[j].CreatedAt)
+		if !list[i].CreatedAt.Equal(list[j].CreatedAt) {
+			return list[i].CreatedAt.After(list[j].CreatedAt)
+		}
+		if !list[i].Archive.Timestamp.Equal(list[j].Archive.Timestamp) {
+			return list[i].Archive.Timestamp.After(list[j].Archive.Timestamp)
+		}
+		if list[i].Archive.Level != list[j].Archive.Level {
+			return list[i].Archive.Level > list[j].Archive.Level
+		}
+		return list[i].ID > list[j].ID
 	})
 	return list
+}
+
+// isJobBlockedByDependency reports whether job j is waiting on an uncompleted DependsOnJobID predecessor.
+func (e *Engine) isJobBlockedByDependency(j RestoreJob) bool {
+	depID := strings.TrimSpace(j.DependsOnJobID)
+	if depID == "" {
+		return false
+	}
+	e.jobMu.Lock()
+	defer e.jobMu.Unlock()
+	dep, ok := e.jobs[depID]
+	if !ok {
+		return false
+	}
+	return dep.Status != JobCompleted
+}
+
+// reconcileDependentJobs propagates predecessor failure or cancellation down DependsOnJobID chains.
+func (e *Engine) reconcileDependentJobs(_ context.Context) {
+	cfg := e.ConfigSnapshot()
+	var leasesToWipe []string
+
+	e.jobMu.Lock()
+	changed := true
+	for changed {
+		changed = false
+		for _, j := range e.jobs {
+			if j.IsTerminal() || strings.TrimSpace(j.DependsOnJobID) == "" {
+				continue
+			}
+			dep, ok := e.jobs[strings.TrimSpace(j.DependsOnJobID)]
+			if !ok {
+				continue
+			}
+			switch dep.Status {
+			case JobFailed:
+				j.Status = JobFailed
+				j.WorkerPID = 0
+				j.DetachedWorker = false
+				j.SpeedBPS = 0
+				j.UpdatedAt = time.Now()
+				j.Error = fmt.Sprintf("prerequisite job %s (%s) failed", dep.ID, dep.Archive.BaseName)
+				j.Message = fmt.Sprintf("Blocked: prerequisite L%d (%s) failed", dep.Archive.Level, dep.ID)
+				_ = e.saveJobLocked(j)
+				changed = true
+
+			case JobCancelled:
+				j.Status = JobCancelled
+				j.WorkerPID = 0
+				j.DetachedWorker = false
+				j.HasForeignLease = false
+				j.SpeedBPS = 0
+				j.Error = ""
+				j.UpdatedAt = time.Now()
+				j.Message = fmt.Sprintf("Cancelled: prerequisite L%d (%s) was cancelled", dep.Archive.Level, dep.ID)
+				_ = e.saveJobLocked(j)
+				leasesToWipe = append(leasesToWipe, j.ID)
+				changed = true
+			}
+		}
+	}
+	e.jobMu.Unlock()
+
+	for _, id := range leasesToWipe {
+		WipeJobLease(cfg, id)
+	}
+}
+
+func (e *Engine) nextDependentJobToRun(completedID string) string {
+	cleanID := strings.TrimSpace(completedID)
+	if cleanID == "" {
+		return ""
+	}
+	e.jobMu.Lock()
+	defer e.jobMu.Unlock()
+
+	dep, ok := e.jobs[cleanID]
+	if !ok || dep.Status != JobCompleted {
+		return ""
+	}
+
+	var best *RestoreJob
+	for _, j := range e.jobs {
+		if strings.TrimSpace(j.DependsOnJobID) != cleanID {
+			continue
+		}
+		if j.Status != JobQueued && j.Status != JobThawing {
+			continue
+		}
+		if e.runningIDs[j.ID] || (j.WorkerPID > 0 && isProcessAliveKerr(j.WorkerPID)) {
+			continue
+		}
+		if best == nil || j.Archive.Timestamp.Before(best.Archive.Timestamp) ||
+			(j.Archive.Timestamp.Equal(best.Archive.Timestamp) && j.Archive.Level < best.Archive.Level) {
+			best = j
+		}
+	}
+	if best == nil {
+		return ""
+	}
+	return best.ID
 }
 
 // EnqueueRestoreJob creates, persists, and returns a new RestoreJob ready for execution or Glacier thaw.
@@ -2890,9 +2025,16 @@ func (e *Engine) EnqueuePeerRestoreJob(spec PeerRestoreJobSpec) (*RestoreJob, er
 		hasLease = true
 	}
 
+	depID := strings.TrimSpace(spec.DependsOnJobID)
+	initMsg := "Queued — checking target archive availability"
+	if depID != "" {
+		initMsg = fmt.Sprintf("Queued in chain (waiting for prerequisite %s)", depID)
+	}
+
 	now := time.Now()
 	job := &RestoreJob{
 		ID:              id,
+		DependsOnJobID:  depID,
 		CreatedAt:       now,
 		UpdatedAt:       now,
 		Client:          originClient,
@@ -2911,7 +2053,7 @@ func (e *Engine) EnqueuePeerRestoreJob(spec PeerRestoreJobSpec) (*RestoreJob, er
 		MarkedPaths:     append([]string(nil), spec.MarkedPaths...),
 		FullSnapshot:    spec.FullSnapshot || len(spec.MarkedPaths) == 0,
 		Status:          JobQueued,
-		Message:         "Queued — checking target archive availability",
+		Message:         initMsg,
 	}
 
 	e.jobMu.Lock()
@@ -2953,49 +2095,64 @@ func (e *Engine) DispatchJobWorker(ctx context.Context, id string) error {
 	return nil
 }
 
-// RunJobByID executes a single RestoreJob in a detached `--run-job` worker process.
+// RunJobByID executes a RestoreJob (and any ready DependsOnJobID successors) in a detached `--run-job` worker process.
 func (e *Engine) RunJobByID(ctx context.Context, id string) error {
 	ignoreHangupSignal()
 	if err := e.LoadJobs(); err != nil {
 		return err
 	}
-	jobCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
+	e.reconcileDependentJobs(ctx)
 
-	e.jobMu.Lock()
-	job, ok := e.jobs[id]
-	if !ok {
-		e.jobMu.Unlock()
-		return fmt.Errorf("restore job %q not found", id)
-	}
-	if job.Status == JobCancelled {
-		e.jobMu.Unlock()
-		return nil
-	}
-	e.runningIDs[id] = true
-	e.cancelFns[id] = cancel
-	job.DetachedWorker = true
-	job.WorkerPID = os.Getpid()
-	_ = e.saveJobLocked(job)
-	e.jobMu.Unlock()
-
-	defer func() {
+	curID := id
+	for curID != "" {
+		jobCtx, cancel := context.WithCancel(ctx)
 		e.jobMu.Lock()
-		delete(e.runningIDs, id)
-		delete(e.cancelFns, id)
-		if j, exists := e.jobs[id]; exists && j.WorkerPID == os.Getpid() {
+		job, ok := e.jobs[curID]
+		if !ok {
+			e.jobMu.Unlock()
+			cancel()
+			if curID == id {
+				return fmt.Errorf("restore job %q not found", curID)
+			}
+			return nil
+		}
+		if job.Status == JobCancelled || job.Status == JobCompleted {
+			e.jobMu.Unlock()
+			cancel()
+			return nil
+		}
+		e.runningIDs[curID] = true
+		e.cancelFns[curID] = cancel
+		job.DetachedWorker = true
+		job.WorkerPID = os.Getpid()
+		_ = e.saveJobLocked(job)
+		e.jobMu.Unlock()
+
+		stepErr := e.stepJob(jobCtx, curID, nil)
+		cancel()
+
+		e.jobMu.Lock()
+		delete(e.runningIDs, curID)
+		delete(e.cancelFns, curID)
+		if j, exists := e.jobs[curID]; exists && j.WorkerPID == os.Getpid() {
 			j.WorkerPID = 0
 			j.DetachedWorker = false
 			_ = e.saveJobLocked(j)
 		}
 		e.jobMu.Unlock()
-	}()
 
-	return e.stepJob(jobCtx, id, nil)
+		_ = e.LoadJobs()
+		e.reconcileDependentJobs(ctx)
+		if stepErr != nil {
+			return stepErr
+		}
+		curID = e.nextDependentJobToRun(curID)
+	}
+	return nil
 }
 
 // CancelJob terminates any active restore worker process group, deletes its staging directory,
-// wipes any foreign `.lease` file, and marks the job `CANCELLED`.
+// wipes any foreign `.lease` file, marks the job `CANCELLED`, and cascades cancellation to dependent chain jobs.
 func (e *Engine) CancelJob(id string) error {
 	_ = e.LoadJobs()
 	cfg := e.ConfigSnapshot()
@@ -3035,6 +2192,7 @@ func (e *Engine) CancelJob(id string) error {
 		removeStageDirAll(stagePath)
 	}
 	WipeJobLease(cfg, id)
+	e.reconcileDependentJobs(context.Background())
 	Logf(cfg, "cancelled restore job %s (pid=%d stage=%s)", id, pid, stagePath)
 	return nil
 }
@@ -3046,9 +2204,24 @@ func (e *Engine) DeleteJob(id string) error {
 	e.jobMu.Lock()
 	defer e.jobMu.Unlock()
 
-	if job, ok := e.jobs[id]; ok {
+	job, ok := e.jobs[id]
+	if ok {
 		if e.runningIDs[id] || (job.WorkerPID > 0 && isProcessAliveKerr(job.WorkerPID)) {
 			return errors.New("cannot delete an actively running job (cancel it first)")
+		}
+		if job.Status != JobCompleted {
+			for _, other := range e.jobs {
+				if other.ID != id && strings.TrimSpace(other.DependsOnJobID) == id && !other.IsTerminal() {
+					return fmt.Errorf("cannot delete prerequisite job %s while dependent job %s is %s", id, other.ID, other.Status)
+				}
+			}
+		} else {
+			for _, other := range e.jobs {
+				if strings.TrimSpace(other.DependsOnJobID) == id {
+					other.DependsOnJobID = ""
+					_ = e.saveJobLocked(other)
+				}
+			}
 		}
 		if job.StagePath != "" {
 			removeStageDirAll(job.StagePath)
@@ -3063,7 +2236,7 @@ func (e *Engine) DeleteJob(id string) error {
 	return nil
 }
 
-// RetryJob resets a FAILED job back to QUEUED and dispatches a worker.
+// RetryJob resets a FAILED job back to QUEUED and dispatches a worker when unblocked by prerequisites.
 func (e *Engine) RetryJob(ctx context.Context, id string) error {
 	_ = e.LoadJobs()
 	e.jobMu.Lock()
@@ -3076,19 +2249,37 @@ func (e *Engine) RetryJob(ctx context.Context, id string) error {
 		e.jobMu.Unlock()
 		return errors.New("job is already running")
 	}
+	depBlocked := false
+	if depID := strings.TrimSpace(job.DependsOnJobID); depID != "" {
+		if dep, dOK := e.jobs[depID]; dOK && dep.Status != JobCompleted {
+			if dep.Status == JobFailed || dep.Status == JobCancelled {
+				e.jobMu.Unlock()
+				return fmt.Errorf("retry prerequisite job %s (L%d) first", dep.ID, dep.Archive.Level)
+			}
+			depBlocked = true
+		}
+	}
 	job.Status = JobQueued
 	job.Error = ""
 	job.DoneBytes = 0
 	job.SpeedBPS = 0
 	job.UpdatedAt = time.Now()
-	job.Message = "Queued for retry"
+	if depBlocked {
+		job.Message = fmt.Sprintf("Queued for retry (waiting for prerequisite %s)", job.DependsOnJobID)
+	} else {
+		job.Message = "Queued for retry"
+	}
 	_ = e.saveJobLocked(job)
 	e.jobMu.Unlock()
 
+	if depBlocked {
+		e.ensureJobThawRequested(ctx, id, nil)
+		return nil
+	}
 	return e.DispatchJobWorker(ctx, id)
 }
 
-// StartJobAsync launches background in-process processing for a specific RestoreJob if not already active.
+// StartJobAsync launches background in-process processing for a RestoreJob (and any ready DependsOnJobID successors).
 func (e *Engine) StartJobAsync(ctx context.Context, id string) {
 	e.jobMu.Lock()
 	if e.runningIDs[id] {
@@ -3105,13 +2296,39 @@ func (e *Engine) StartJobAsync(ctx context.Context, id string) {
 	e.jobMu.Unlock()
 
 	go func() {
-		defer func() {
+		curID := id
+		curCtx := jobCtx
+		curCancel := cancel
+		for {
+			_ = e.stepJob(curCtx, curID, nil)
+			curCancel()
+
 			e.jobMu.Lock()
-			delete(e.runningIDs, id)
-			delete(e.cancelFns, id)
+			delete(e.runningIDs, curID)
+			delete(e.cancelFns, curID)
 			e.jobMu.Unlock()
-		}()
-		_ = e.stepJob(jobCtx, id, nil)
+
+			e.reconcileDependentJobs(ctx)
+			nextID := e.nextDependentJobToRun(curID)
+			if nextID == "" {
+				return
+			}
+
+			e.jobMu.Lock()
+			if e.runningIDs[nextID] {
+				e.jobMu.Unlock()
+				return
+			}
+			if _, ok := e.jobs[nextID]; !ok {
+				e.jobMu.Unlock()
+				return
+			}
+			curCtx, curCancel = context.WithCancel(ctx)
+			e.runningIDs[nextID] = true
+			e.cancelFns[nextID] = curCancel
+			curID = nextID
+			e.jobMu.Unlock()
+		}
 	}()
 }
 
@@ -3130,11 +2347,14 @@ func (e *Engine) RunPeriodicJobs(ctx context.Context) error {
 }
 
 // PollAndRunPendingJobs checks all QUEUED and THAWING jobs synchronously (`kerr -J`),
-// sweeps stale multipart/temp orphans, and performs periodic peer registry/escrow sync.
+// honoring chronological DependsOnJobID prerequisites, sweeping stale multipart/temp orphans,
+// and performing periodic peer registry/escrow sync.
 func (e *Engine) PollAndRunPendingJobs(ctx context.Context) error {
 	if err := e.LoadJobs(); err != nil {
 		return err
 	}
+	e.reconcileDependentJobs(ctx)
+
 	jobs := e.JobsSnapshot()
 	var firstErr error
 	for i := len(jobs) - 1; i >= 0; i-- {
@@ -3142,8 +2362,29 @@ func (e *Engine) PollAndRunPendingJobs(ctx context.Context) error {
 		if j.Status != JobQueued && j.Status != JobThawing {
 			continue
 		}
+		e.reconcileDependentJobs(ctx)
+
+		// Refresh live status in case an earlier dependency failed or completed during this pass.
 		e.jobMu.Lock()
-		if e.runningIDs[j.ID] || (j.WorkerPID > 0 && isProcessAliveKerr(j.WorkerPID)) {
+		livePtr, exists := e.jobs[j.ID]
+		if !exists || (livePtr.Status != JobQueued && livePtr.Status != JobThawing) {
+			e.jobMu.Unlock()
+			continue
+		}
+		if e.runningIDs[j.ID] || (livePtr.WorkerPID > 0 && isProcessAliveKerr(livePtr.WorkerPID)) {
+			e.jobMu.Unlock()
+			continue
+		}
+		liveSnap := livePtr.Clone()
+		e.jobMu.Unlock()
+
+		if e.isJobBlockedByDependency(liveSnap) {
+			e.ensureJobThawRequested(ctx, liveSnap.ID, nil)
+			continue
+		}
+
+		e.jobMu.Lock()
+		if e.runningIDs[j.ID] {
 			e.jobMu.Unlock()
 			continue
 		}
@@ -3165,6 +2406,7 @@ func (e *Engine) PollAndRunPendingJobs(ctx context.Context) error {
 		}
 	}
 
+	e.reconcileDependentJobs(ctx)
 	if ctx.Err() == nil {
 		e.maybeSweepStaleOrphans(ctx)
 		if peerCronSyncFn != nil {
@@ -3458,12 +2700,12 @@ func (e *Engine) selectJobSSLRuntime(cfg *Config, originClient string) *SSLRunti
 	return rt
 }
 
-// ensureJobThawRequested pre-submits Glacier RestoreObject requests for subsequent levels in a CLI -X chain
+// ensureJobThawRequested pre-submits Glacier RestoreObject requests for subsequent levels in a chain
 // without extracting or committing out of chronological order if a later level is already READY.
 func (e *Engine) ensureJobThawRequested(ctx context.Context, id string, onProgress func(RestoreJob)) {
 	e.jobMu.Lock()
 	jobPtr, ok := e.jobs[id]
-	if !ok || jobPtr.Status != JobQueued {
+	if !ok || (jobPtr.Status != JobQueued && jobPtr.Status != JobThawing) {
 		e.jobMu.Unlock()
 		return
 	}
@@ -3525,7 +2767,11 @@ func (e *Engine) ensureJobThawRequested(ctx context.Context, id string, onProgre
 		j.Status = JobThawing
 		j.SourceURI = srcURI
 		j.TotalBytes = headSt.Size
-		j.Message = fmt.Sprintf("Glacier %s thaw in progress (%s tier)", headSt.StorageClass, j.Tier)
+		if strings.TrimSpace(j.DependsOnJobID) != "" {
+			j.Message = fmt.Sprintf("Glacier %s thaw in progress (%s tier; queued after %s)", headSt.StorageClass, j.Tier, j.DependsOnJobID)
+		} else {
+			j.Message = fmt.Sprintf("Glacier %s thaw in progress (%s tier)", headSt.StorageClass, j.Tier)
+		}
 	})
 	if onProgress != nil {
 		onProgress(snap)
@@ -3539,16 +2785,59 @@ func (e *Engine) stepJob(ctx context.Context, id string, onProgress func(Restore
 		e.jobMu.Unlock()
 		return errors.New("job not found")
 	}
-	if jobPtr.Status == JobCancelled {
+	if jobPtr.Status == JobCancelled || jobPtr.Status == JobCompleted {
 		e.jobMu.Unlock()
 		return nil
 	}
 	jobSnap := jobPtr.Clone()
+	var depCopy *RestoreJob
+	if depID := strings.TrimSpace(jobSnap.DependsOnJobID); depID != "" {
+		if dep, ok := e.jobs[depID]; ok {
+			cp := dep.Clone()
+			depCopy = &cp
+		}
+	}
 	e.jobMu.Unlock()
 
 	notify := func(j RestoreJob) {
 		if onProgress != nil {
 			onProgress(j)
+		}
+	}
+
+	// Enforce strict chronological chain ordering when DependsOnJobID is set.
+	if depCopy != nil && depCopy.Status != JobCompleted {
+		switch depCopy.Status {
+		case JobFailed:
+			fErr := fmt.Errorf("prerequisite job %s (%s) failed", depCopy.ID, depCopy.Archive.BaseName)
+			snap := e.updateJob(id, true, func(j *RestoreJob) {
+				j.Status = JobFailed
+				j.Error = fErr.Error()
+				j.Message = fmt.Sprintf("Blocked: prerequisite L%d (%s) failed", depCopy.Archive.Level, depCopy.ID)
+			})
+			notify(snap)
+			return fErr
+
+		case JobCancelled:
+			WipeJobLease(e.ConfigSnapshot(), id)
+			snap := e.updateJob(id, true, func(j *RestoreJob) {
+				j.Status = JobCancelled
+				j.HasForeignLease = false
+				j.Error = ""
+				j.Message = fmt.Sprintf("Cancelled: prerequisite L%d (%s) was cancelled", depCopy.Archive.Level, depCopy.ID)
+			})
+			notify(snap)
+			return nil
+
+		default:
+			e.ensureJobThawRequested(ctx, id, onProgress)
+			snap := e.updateJob(id, true, func(j *RestoreJob) {
+				if j.Status == JobQueued {
+					j.Message = fmt.Sprintf("Waiting for prerequisite L%d (%s) before extraction", depCopy.Archive.Level, depCopy.ID)
+				}
+			})
+			notify(snap)
+			return nil
 		}
 	}
 
@@ -3863,7 +3152,7 @@ func (e *Engine) stepJob(ctx context.Context, id string, onProgress func(Restore
 	}
 	defer closeZstd()
 
-	snap := e.updateJob(id, func() bool { return true }(), func(j *RestoreJob) {
+	snap := e.updateJob(id, true, func(j *RestoreJob) {
 		j.Status = JobDownloading
 		j.SourceURI = srcURI
 		j.TotalBytes = contentLen
@@ -4311,8 +3600,10 @@ func (e *Engine) RunCLIRestore(
 	}
 
 	jobIDs := make([]string, 0, len(archives))
+	var prevJobID string
 	for _, arch := range archives {
 		job, qErr := e.EnqueuePeerRestoreJob(PeerRestoreJobSpec{
+			DependsOnJobID:  prevJobID,
 			OriginClient:    meta.Client,
 			TargetSlot:      targetSlot,
 			Archive:         arch,
@@ -4327,6 +3618,7 @@ func (e *Engine) RunCLIRestore(
 		if qErr != nil {
 			return qErr
 		}
+		prevJobID = job.ID
 		jobIDs = append(jobIDs, job.ID)
 	}
 
