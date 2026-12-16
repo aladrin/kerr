@@ -40,14 +40,57 @@ var (
 	platformSubtreeUnchangedSince func(fsType, dirPath string, since time.Time) bool
 )
 
-// FileLock wraps an exclusive non-blocking flock(2) handle.
+// FileLock wraps an exclusive kernel flock(2) handle.
 type FileLock struct {
-	file *os.File
-	path string
+	file   *os.File
+	path   string
+	waited time.Duration
+}
+
+// Waited returns the wall-clock time spent waiting on lock contention before acquisition.
+func (l *FileLock) Waited() time.Duration {
+	if l == nil {
+		return 0
+	}
+	return l.waited
+}
+
+func readLockHolderPID(f *os.File) string {
+	if f == nil {
+		return ""
+	}
+	_, _ = f.Seek(0, io.SeekStart)
+	var buf [64]byte
+	n, _ := f.Read(buf[:])
+	holder := strings.TrimSpace(string(buf[:n]))
+	if idx := strings.IndexAny(holder, " \t\r\n"); idx > 0 {
+		holder = holder[:idx]
+	}
+	return holder
+}
+
+func lockFileMatchesDisk(lockPath string, fd int) bool {
+	var stPath, stFD unix.Stat_t
+	if err := unix.Stat(lockPath, &stPath); err != nil {
+		return false
+	}
+	if err := unix.Fstat(fd, &stFD); err != nil {
+		return false
+	}
+	return stPath.Dev == stFD.Dev && stPath.Ino == stFD.Ino
 }
 
 // AcquireLock acquires a non-blocking exclusive kernel flock(2) on lockPath.
 func AcquireLock(lockPath string) (*FileLock, error) {
+	return AcquireLockWait(context.Background(), lockPath, 0, nil)
+}
+
+// AcquireLockWait acquires an exclusive kernel flock(2) on lockPath, failing immediately when maxWait <= 0
+// or polling up to maxWait (honoring ctx cancellation) when maxWait > 0.
+func AcquireLockWait(ctx context.Context, lockPath string, maxWait time.Duration, onWait func(holderPID string)) (*FileLock, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if strings.TrimSpace(lockPath) == "" {
 		lockPath = DefaultLockFile
 	}
@@ -58,24 +101,101 @@ func AcquireLock(lockPath string) (*FileLock, error) {
 	if err != nil {
 		return nil, fmt.Errorf("open lockfile %s: %w", lockPath, err)
 	}
-	if err := unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
-		buf := make([]byte, 64)
-		n, _ := f.Read(buf)
-		_ = f.Close()
-		holder := strings.TrimSpace(string(buf[:n]))
-		if errors.Is(err, unix.EWOULDBLOCK) || errors.Is(err, unix.EAGAIN) {
-			if holder != "" {
-				return nil, fmt.Errorf("kerr: already running (pid %s)", holder)
-			}
-			return nil, errors.New("kerr: already running")
-		}
-		return nil, fmt.Errorf("flock %s: %w", lockPath, err)
+
+	start := time.Now()
+	var deadline time.Time
+	if maxWait > 0 {
+		deadline = start.Add(maxWait)
 	}
-	_ = f.Truncate(0)
-	_, _ = f.Seek(0, 0)
-	_, _ = fmt.Fprintf(f, "%d\n", os.Getpid())
-	_ = f.Sync()
-	return &FileLock{file: f, path: lockPath}, nil
+	notifiedWait := false
+	pollDelay := 200 * time.Millisecond
+
+	for {
+		err = unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB)
+		if err == nil {
+			if !lockFileMatchesDisk(lockPath, int(f.Fd())) {
+				_ = unix.Flock(int(f.Fd()), unix.LOCK_UN)
+				_ = f.Close()
+				f, err = os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0600)
+				if err != nil {
+					return nil, fmt.Errorf("reopen lockfile %s: %w", lockPath, err)
+				}
+				continue
+			}
+			_ = f.Truncate(0)
+			_, _ = f.Seek(0, io.SeekStart)
+			_, _ = fmt.Fprintf(f, "%d\n", os.Getpid())
+			_ = f.Sync()
+			var waited time.Duration
+			if notifiedWait {
+				waited = time.Since(start)
+			}
+			return &FileLock{file: f, path: lockPath, waited: waited}, nil
+		}
+
+		if errors.Is(err, unix.EINTR) {
+			continue
+		}
+		if !errors.Is(err, unix.EWOULDBLOCK) && !errors.Is(err, unix.EAGAIN) {
+			_ = f.Close()
+			return nil, fmt.Errorf("flock %s: %w", lockPath, err)
+		}
+
+		holder := readLockHolderPID(f)
+		if maxWait <= 0 {
+			_ = f.Close()
+			return nil, &AlreadyRunningError{
+				LockPath:  lockPath,
+				HolderPID: holder,
+			}
+		}
+
+		now := time.Now()
+		if !now.Before(deadline) {
+			_ = f.Close()
+			waited := now.Sub(start)
+			if waited < maxWait {
+				waited = maxWait
+			}
+			return nil, &AlreadyRunningError{
+				LockPath:  lockPath,
+				HolderPID: holder,
+				Waited:    waited,
+			}
+		}
+
+		if cErr := ctx.Err(); cErr != nil {
+			_ = f.Close()
+			return nil, cErr
+		}
+
+		if !notifiedWait {
+			notifiedWait = true
+			if onWait != nil {
+				onWait(holder)
+			}
+		}
+
+		sleepDur := pollDelay
+		if rem := time.Until(deadline); rem < sleepDur {
+			sleepDur = rem
+		}
+		if sleepDur <= 0 {
+			continue
+		}
+
+		timer := time.NewTimer(sleepDur)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			_ = f.Close()
+			return nil, ctx.Err()
+		case <-timer.C:
+		}
+		if pollDelay < time.Second {
+			pollDelay = min(time.Second, pollDelay*2)
+		}
+	}
 }
 
 // Release unlocks and closes the underlying lockfile descriptor.

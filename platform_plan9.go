@@ -201,13 +201,39 @@ func applyPlan9DirMeta(path string, src *syscall.Dir) {
 
 // FileLock wraps a Plan 9 DMEXCL exclusive-open lockfile handle.
 type FileLock struct {
-	file *os.File
-	path string
+	file   *os.File
+	path   string
+	waited time.Duration
+}
+
+// Waited returns the wall-clock time spent waiting on lock contention before acquisition.
+func (l *FileLock) Waited() time.Duration {
+	if l == nil {
+		return 0
+	}
+	return l.waited
+}
+
+func isPlan9LockBusyErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	low := strings.ToLower(err.Error())
+	return strings.Contains(low, "lock") || strings.Contains(low, "exclusive") || strings.Contains(low, "in use")
 }
 
 // AcquireLock acquires a non-blocking Plan 9 DMEXCL exclusive lock on lockPath.
 // When the holding process exits or crashes, the kernel clunks the fid and releases the lock automatically.
 func AcquireLock(lockPath string) (*FileLock, error) {
+	return AcquireLockWait(context.Background(), lockPath, 0, nil)
+}
+
+// AcquireLockWait acquires a Plan 9 DMEXCL exclusive lock on lockPath, failing immediately when maxWait <= 0
+// or polling up to maxWait (honoring ctx cancellation) when maxWait > 0.
+func AcquireLockWait(ctx context.Context, lockPath string, maxWait time.Duration, onWait func(holderPID string)) (*FileLock, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if strings.TrimSpace(lockPath) == "" {
 		lockPath = DefaultLockFile
 	}
@@ -215,28 +241,88 @@ func AcquireLock(lockPath string) (*FileLock, error) {
 		return nil, fmt.Errorf("mkdir lock dir: %w", err)
 	}
 
-	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_EXCL|os.O_RDWR, os.ModeExclusive|0600)
-	if err != nil {
-		if d, sErr := statPlan9Dir(lockPath); sErr == nil {
-			if (d.Mode & syscall.DMEXCL) == 0 {
-				_ = chmodPlan9(lockPath, (d.Mode&0777)|syscall.DMEXCL|0600)
-			}
-		}
-		f, err = os.OpenFile(lockPath, os.O_RDWR|os.O_TRUNC, os.ModeExclusive|0600)
+	start := time.Now()
+	var deadline time.Time
+	if maxWait > 0 {
+		deadline = start.Add(maxWait)
+	}
+	notifiedWait := false
+	pollDelay := 200 * time.Millisecond
+
+	for {
+		f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_EXCL|os.O_RDWR, os.ModeExclusive|0600)
 		if err != nil {
-			low := strings.ToLower(err.Error())
-			if strings.Contains(low, "lock") || strings.Contains(low, "exclusive") || strings.Contains(low, "in use") {
-				return nil, errors.New("kerr: already running")
+			if d, sErr := statPlan9Dir(lockPath); sErr == nil {
+				if (d.Mode & syscall.DMEXCL) == 0 {
+					_ = chmodPlan9(lockPath, (d.Mode&0777)|syscall.DMEXCL|0600)
+				}
 			}
+			f, err = os.OpenFile(lockPath, os.O_RDWR, os.ModeExclusive|0600)
+		}
+		if err == nil {
+			_ = f.Truncate(0)
+			_, _ = f.Seek(0, io.SeekStart)
+			_, _ = fmt.Fprintf(f, "%d\n", os.Getpid())
+			_ = f.Sync()
+			var waited time.Duration
+			if notifiedWait {
+				waited = time.Since(start)
+			}
+			return &FileLock{file: f, path: lockPath, waited: waited}, nil
+		}
+
+		if !isPlan9LockBusyErr(err) {
 			return nil, fmt.Errorf("open DMEXCL lockfile %s: %w", lockPath, err)
 		}
-	}
 
-	_ = f.Truncate(0)
-	_, _ = f.Seek(0, 0)
-	_, _ = fmt.Fprintf(f, "%d\n", os.Getpid())
-	_ = f.Sync()
-	return &FileLock{file: f, path: lockPath}, nil
+		if maxWait <= 0 {
+			return nil, &AlreadyRunningError{
+				LockPath: lockPath,
+			}
+		}
+
+		now := time.Now()
+		if !now.Before(deadline) {
+			waited := now.Sub(start)
+			if waited < maxWait {
+				waited = maxWait
+			}
+			return nil, &AlreadyRunningError{
+				LockPath: lockPath,
+				Waited:   waited,
+			}
+		}
+
+		if cErr := ctx.Err(); cErr != nil {
+			return nil, cErr
+		}
+
+		if !notifiedWait {
+			notifiedWait = true
+			if onWait != nil {
+				onWait("")
+			}
+		}
+
+		sleepDur := pollDelay
+		if rem := time.Until(deadline); rem < sleepDur {
+			sleepDur = rem
+		}
+		if sleepDur <= 0 {
+			continue
+		}
+
+		timer := time.NewTimer(sleepDur)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, ctx.Err()
+		case <-timer.C:
+		}
+		if pollDelay < time.Second {
+			pollDelay = min(time.Second, pollDelay*2)
+		}
+	}
 }
 
 // Release closes the DMEXCL lockfile handle so the 9P server immediately releases exclusive ownership.

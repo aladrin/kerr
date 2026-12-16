@@ -718,6 +718,12 @@ func runPrune(ctx context.Context, eng *Engine, targetSlot int) error {
 }
 
 func runDelete(ctx context.Context, eng *Engine, targetSlot int, target string) error {
+	unlock, err := eng.AcquireImmediateLock(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = unlock() }()
+
 	cfg := eng.ConfigSnapshot()
 	stores, err := eng.SelectStores(ctx, targetSlot)
 	if err != nil {
@@ -1182,6 +1188,10 @@ func main() {
 			printUsage(os.Stderr, prog)
 			os.Exit(1)
 		}
+		if err := eng.ProbeInteractiveLock(ctx); err != nil {
+			fmt.Fprintf(os.Stderr, "%s: %v\n", prog, err)
+			os.Exit(1)
+		}
 		if err := RunTUI(ctx, eng, opts.TargetSlot); err != nil {
 			fmt.Fprintf(os.Stderr, "%s: UI error: %v\n", prog, err)
 			os.Exit(1)
@@ -1350,7 +1360,11 @@ func main() {
 			cliClearStatusLine(os.Stderr)
 		}
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "%s: restore failed: %v\n", prog, err)
+			if IsAlreadyRunningErr(err) {
+				fmt.Fprintf(os.Stderr, "%s: %v\n", prog, err)
+			} else {
+				fmt.Fprintf(os.Stderr, "%s: restore failed: %v\n", prog, err)
+			}
 			os.Exit(1)
 		}
 		if ttyOut {
@@ -1367,14 +1381,18 @@ func main() {
 		}
 
 	case opts.RunJobs:
-		if err := eng.PollAndRunPendingJobs(ctx); err != nil {
+		if err := eng.RunPeriodicJobs(ctx); err != nil {
 			fmt.Fprintf(os.Stderr, "%s: job poll error: %v\n", prog, err)
 			os.Exit(1)
 		}
 
 	case opts.PruneOrphans:
 		if err := runPrune(ctx, eng, targetSlot(opts)); err != nil {
-			fmt.Fprintf(os.Stderr, "%s: prune error: %v\n", prog, err)
+			if IsAlreadyRunningErr(err) {
+				fmt.Fprintf(os.Stderr, "%s: %v\n", prog, err)
+			} else {
+				fmt.Fprintf(os.Stderr, "%s: prune error: %v\n", prog, err)
+			}
 			os.Exit(1)
 		}
 

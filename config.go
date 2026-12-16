@@ -19,6 +19,9 @@ const (
 	ArchiveTimeLayout      = "2006-01-02_15:04:05"
 	TargetStorageNamespace = "kerr"
 
+	DefaultDumpLockWait        = 2 * time.Hour
+	DefaultDumpLockWaitSeconds = 7200
+
 	PeerTrustSealed   = "sealed"
 	PeerTrustUnlocked = "unlocked"
 
@@ -31,6 +34,56 @@ const (
 func BoolPtr(b bool) *bool {
 	v := b
 	return &v
+}
+
+// IntPtr returns a pointer to v for optional JSON integer fields.
+func IntPtr(v int) *int {
+	n := v
+	return &n
+}
+
+// ErrAlreadyRunning indicates that another local kerr process currently holds kerr.lock.
+var ErrAlreadyRunning = errors.New("already running")
+
+// AlreadyRunningError reports active local kerr.lock contention, including the holder PID
+// (when readable) and optional bounded-wait timeout duration.
+type AlreadyRunningError struct {
+	LockPath  string
+	HolderPID string
+	Waited    time.Duration
+}
+
+func (e *AlreadyRunningError) Error() string {
+	if e == nil {
+		return "already running"
+	}
+	holder := strings.TrimSpace(e.HolderPID)
+	if e.Waited > 0 {
+		w := e.Waited.Round(time.Second)
+		if w <= 0 {
+			w = e.Waited.Round(time.Millisecond)
+		}
+		if holder != "" {
+			return fmt.Sprintf("timed out after %s waiting for lock held by pid %s", w, holder)
+		}
+		if strings.TrimSpace(e.LockPath) != "" {
+			return fmt.Sprintf("timed out after %s waiting for active lock (%s)", w, e.LockPath)
+		}
+		return fmt.Sprintf("timed out after %s waiting for active lock", w)
+	}
+	if holder != "" {
+		return fmt.Sprintf("already running (pid %s)", holder)
+	}
+	return "already running"
+}
+
+func (e *AlreadyRunningError) Unwrap() error {
+	return ErrAlreadyRunning
+}
+
+// IsAlreadyRunningErr reports whether err represents local kerr.lock contention.
+func IsAlreadyRunningErr(err error) bool {
+	return errors.Is(err, ErrAlreadyRunning)
 }
 
 // NormalizePeerTrustMode canonicalizes peer key/credential export trust modes ("sealed" or "unlocked").
@@ -345,6 +398,7 @@ type Config struct {
 	ConfigDir           string         `json:"config_dir"`
 	DBDir               string         `json:"db_dir"`
 	LockFile            string         `json:"lock_file"`
+	LockWaitSeconds     *int           `json:"lock_wait_seconds,omitempty"`
 	LogFile             string         `json:"log_file"`
 }
 
@@ -442,6 +496,9 @@ func (c *Config) Clone() *Config {
 	if c.EscrowTargetSecrets != nil {
 		cp.EscrowTargetSecrets = BoolPtr(*c.EscrowTargetSecrets)
 	}
+	if c.LockWaitSeconds != nil {
+		cp.LockWaitSeconds = IntPtr(*c.LockWaitSeconds)
+	}
 	if len(c.Targets) > 0 {
 		cp.Targets = make([]TargetConfig, len(c.Targets))
 		for i := range c.Targets {
@@ -509,6 +566,9 @@ func (c *Config) Normalize() {
 	}
 	if strings.TrimSpace(c.LockFile) == "" {
 		c.LockFile = DefaultLockFile
+	}
+	if c.LockWaitSeconds != nil && *c.LockWaitSeconds < 0 {
+		c.LockWaitSeconds = IntPtr(0)
 	}
 	if strings.TrimSpace(c.LogFile) == "" {
 		c.LogFile = DefaultLogFile
@@ -652,6 +712,16 @@ func (c *Config) EffectiveLockFile() string {
 		return DefaultLockFile
 	}
 	return c.LockFile
+}
+
+func (c *Config) EffectiveDumpLockWait() time.Duration {
+	if c == nil || c.LockWaitSeconds == nil {
+		return DefaultDumpLockWait
+	}
+	if *c.LockWaitSeconds <= 0 {
+		return 0
+	}
+	return time.Duration(*c.LockWaitSeconds) * time.Second
 }
 
 func (c *Config) EffectiveLogFile() string {

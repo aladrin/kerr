@@ -582,6 +582,7 @@ type RestoreJob struct {
 	TargetDestExact bool        `json:"target_dest_exact,omitempty"` // Pre-resolved single-item chain destination
 	SandboxConfined bool        `json:"sandbox_confined,omitempty"`
 	HasForeignLease bool        `json:"has_foreign_lease,omitempty"`
+	DetachedWorker  bool        `json:"detached_worker,omitempty"`
 	WorkerPID       int         `json:"worker_pid,omitempty"`
 	StagePath       string      `json:"stage_path,omitempty"`
 	MarkedPaths     []string    `json:"marked_paths"`
@@ -644,6 +645,11 @@ type Engine struct {
 	runningIDs map[string]bool
 	cancelFns  map[string]context.CancelFunc
 	execMu     sync.Mutex // Serializes local staging/extraction executions
+
+	lockMu       sync.Mutex
+	heldLock     *FileLock
+	heldLockPath string
+	heldLockRefs int
 }
 
 // NewEngine initializes the core Kerr engine.
@@ -668,7 +674,7 @@ func NewEngine(cfg *Config, configPath string) *Engine {
 	}
 }
 
-// Close releases any cached SSH peer RPC pipes and wipes unsealed foreign keys from RAM.
+// Close releases any cached SSH peer RPC pipes, active local lock handles, and wipes unsealed foreign keys from RAM.
 func (e *Engine) Close() {
 	e.ClearUnsealedPeers("")
 	e.peerMu.Lock()
@@ -679,6 +685,150 @@ func (e *Engine) Close() {
 		delete(e.rpcClients, k)
 	}
 	e.peerMu.Unlock()
+
+	e.lockMu.Lock()
+	fl := e.heldLock
+	e.heldLock = nil
+	e.heldLockPath = ""
+	e.heldLockRefs = 0
+	e.lockMu.Unlock()
+	if fl != nil {
+		_ = fl.Release()
+	}
+}
+
+// AcquireImmediateLock acquires the configured local kerr lock without waiting (maxWait = 0),
+// supporting safe in-process re-entrancy when the same Engine already holds the lock.
+func (e *Engine) AcquireImmediateLock(ctx context.Context) (func() error, error) {
+	rel, _, err := e.acquireProcessLock(ctx, 0, nil)
+	return rel, err
+}
+
+func (e *Engine) acquireProcessLock(
+	ctx context.Context,
+	maxWait time.Duration,
+	onWait func(holderPID string),
+) (func() error, time.Duration, error) {
+	lockPath := filepath.Clean(e.ConfigSnapshot().EffectiveLockFile())
+
+	e.lockMu.Lock()
+	if e.heldLock != nil && e.heldLockRefs > 0 && e.heldLockPath == lockPath {
+		e.heldLockRefs++
+		e.lockMu.Unlock()
+		var once sync.Once
+		return func() error {
+			var relErr error
+			once.Do(func() {
+				relErr = e.releaseProcessLock()
+			})
+			return relErr
+		}, 0, nil
+	}
+	e.lockMu.Unlock()
+
+	fl, err := AcquireLockWait(ctx, lockPath, maxWait, onWait)
+	if err != nil {
+		return nil, 0, err
+	}
+
+	e.lockMu.Lock()
+	if e.heldLock != nil && e.heldLockRefs > 0 && e.heldLockPath == lockPath {
+		e.heldLockRefs++
+		e.lockMu.Unlock()
+		_ = fl.Release()
+		var once sync.Once
+		return func() error {
+			var relErr error
+			once.Do(func() {
+				relErr = e.releaseProcessLock()
+			})
+			return relErr
+		}, fl.Waited(), nil
+	}
+	e.heldLock = fl
+	e.heldLockPath = lockPath
+	e.heldLockRefs = 1
+	e.lockMu.Unlock()
+
+	var once sync.Once
+	return func() error {
+		var relErr error
+		once.Do(func() {
+			relErr = e.releaseProcessLock()
+		})
+		return relErr
+	}, fl.Waited(), nil
+}
+
+func (e *Engine) releaseProcessLock() error {
+	e.lockMu.Lock()
+	if e.heldLockRefs <= 0 {
+		e.lockMu.Unlock()
+		return nil
+	}
+	e.heldLockRefs--
+	if e.heldLockRefs > 0 {
+		e.lockMu.Unlock()
+		return nil
+	}
+	fl := e.heldLock
+	e.heldLock = nil
+	e.heldLockPath = ""
+	e.lockMu.Unlock()
+	if fl != nil {
+		return fl.Release()
+	}
+	return nil
+}
+
+func (e *Engine) isActiveDetachedWorkerPID(pidStr string) bool {
+	pidStr = strings.TrimSpace(pidStr)
+	if pidStr == "" {
+		return false
+	}
+	pid, err := strconv.Atoi(pidStr)
+	if err != nil || pid <= 0 || !isProcessAliveKerr(pid) {
+		return false
+	}
+	cfg := e.ConfigSnapshot()
+	entries, err := os.ReadDir(cfg.JobsDir())
+	if err != nil {
+		return false
+	}
+	for _, de := range entries {
+		name := de.Name()
+		if de.IsDir() || strings.HasPrefix(name, ".") || !strings.HasSuffix(name, ".json") {
+			continue
+		}
+		raw, rErr := os.ReadFile(filepath.Join(cfg.JobsDir(), name))
+		if rErr != nil {
+			continue
+		}
+		var job RestoreJob
+		if json.Unmarshal(raw, &job) != nil {
+			continue
+		}
+		if job.DetachedWorker && !job.IsTerminal() && job.WorkerPID == pid {
+			return true
+		}
+	}
+	return false
+}
+
+// ProbeInteractiveLock performs an immediate non-blocking lock check before launching the TUI,
+// failing fast if another local kerr command (-m, -J, -r, -P, -D) holds kerr.lock while permitting
+// TUI launch when the lock holder is a detached background --run-job restore worker.
+func (e *Engine) ProbeInteractiveLock(ctx context.Context) error {
+	rel, err := e.AcquireImmediateLock(ctx)
+	if err == nil {
+		_ = rel()
+		return nil
+	}
+	var busyErr *AlreadyRunningError
+	if errors.As(err, &busyErr) && e.isActiveDetachedWorkerPID(busyErr.HolderPID) {
+		return nil
+	}
+	return err
 }
 
 // ConfigSnapshot returns a safe copy of the active Config.
@@ -1824,11 +1974,33 @@ func (e *Engine) RunDump(ctx context.Context, mountPoint string, level int, onPr
 		return nil, false, err
 	}
 
-	lock, err := AcquireLock(cfg.EffectiveLockFile())
+	maxWait := cfg.EffectiveDumpLockWait()
+	unlock, waited, err := e.acquireProcessLock(ctx, maxWait, func(holder string) {
+		holderDesc := holder
+		if holderDesc == "" {
+			holderDesc = "unknown"
+		}
+		Logf(cfg, "notice: dump waiting up to %s for active kerr lock (%s, holder_pid=%s): mount=%s req_level=%d",
+			maxWait, cfg.EffectiveLockFile(), holderDesc, mountPoint, level)
+		if onProgress != nil {
+			if holder != "" {
+				onProgress(DumpProgress{Phase: fmt.Sprintf("Waiting for active kerr lock (pid %s)", holder)})
+			} else {
+				onProgress(DumpProgress{Phase: "Waiting for active kerr lock"})
+			}
+		}
+	})
 	if err != nil {
+		if IsAlreadyRunningErr(err) {
+			Logf(cfg, "error: dump lock contention timeout (%v): mount=%s req_level=%d", err, mountPoint, level)
+		}
 		return nil, false, err
 	}
-	defer lock.Release()
+	defer func() { _ = unlock() }()
+	if waited > 0 {
+		Logf(cfg, "notice: dump acquired kerr lock after waiting %s: mount=%s req_level=%d",
+			waited.Round(time.Millisecond), mountPoint, level)
+	}
 
 	mnt, err := ResolveMount(mountPoint)
 	if err != nil {
@@ -2575,6 +2747,7 @@ func (e *Engine) LoadJobs() error {
 				job.StagePath = ""
 			}
 			job.WorkerPID = 0
+			job.DetachedWorker = false
 			job.SpeedBPS = 0
 			job.Status = JobFailed
 			job.Error = "interrupted: restore worker exited unexpectedly"
@@ -2774,6 +2947,7 @@ func (e *Engine) DispatchJobWorker(ctx context.Context, id string) error {
 		return nil
 	}
 	e.updateJob(id, true, func(j *RestoreJob) {
+		j.DetachedWorker = true
 		j.WorkerPID = pid
 	})
 	return nil
@@ -2800,6 +2974,7 @@ func (e *Engine) RunJobByID(ctx context.Context, id string) error {
 	}
 	e.runningIDs[id] = true
 	e.cancelFns[id] = cancel
+	job.DetachedWorker = true
 	job.WorkerPID = os.Getpid()
 	_ = e.saveJobLocked(job)
 	e.jobMu.Unlock()
@@ -2810,6 +2985,7 @@ func (e *Engine) RunJobByID(ctx context.Context, id string) error {
 		delete(e.cancelFns, id)
 		if j, exists := e.jobs[id]; exists && j.WorkerPID == os.Getpid() {
 			j.WorkerPID = 0
+			j.DetachedWorker = false
 			_ = e.saveJobLocked(j)
 		}
 		e.jobMu.Unlock()
@@ -2839,6 +3015,7 @@ func (e *Engine) CancelJob(id string) error {
 	cancelFn := e.cancelFns[id]
 	job.Status = JobCancelled
 	job.WorkerPID = 0
+	job.DetachedWorker = false
 	job.StagePath = ""
 	job.HasForeignLease = false
 	job.SpeedBPS = 0
@@ -2938,6 +3115,20 @@ func (e *Engine) StartJobAsync(ctx context.Context, id string) {
 	}()
 }
 
+// RunPeriodicJobs executes a single non-blocking `kerr -J` maintenance pass while holding kerr.lock.
+// If another local kerr process already holds kerr.lock, it returns nil silently so cron never spams alerts.
+func (e *Engine) RunPeriodicJobs(ctx context.Context) error {
+	unlock, err := e.AcquireImmediateLock(ctx)
+	if err != nil {
+		if IsAlreadyRunningErr(err) {
+			return nil
+		}
+		return err
+	}
+	defer func() { _ = unlock() }()
+	return e.PollAndRunPendingJobs(ctx)
+}
+
 // PollAndRunPendingJobs checks all QUEUED and THAWING jobs synchronously (`kerr -J`),
 // sweeps stale multipart/temp orphans, and performs periodic peer registry/escrow sync.
 func (e *Engine) PollAndRunPendingJobs(ctx context.Context) error {
@@ -3004,11 +3195,11 @@ func (e *Engine) maybeSweepStaleOrphans(ctx context.Context) {
 	}
 	defer e.execMu.Unlock()
 
-	lock, err := AcquireLock(cfg.EffectiveLockFile())
+	unlock, err := e.AcquireImmediateLock(ctx)
 	if err != nil {
 		return
 	}
-	defer lock.Release()
+	defer func() { _ = unlock() }()
 
 	anyChecked := false
 	s3Failed := false
@@ -3078,11 +3269,11 @@ func (e *Engine) PruneTargetOrphans(ctx context.Context, targetSlot int, scopeCl
 	e.execMu.Lock()
 	defer e.execMu.Unlock()
 
-	lock, err := AcquireLock(cfg.EffectiveLockFile())
+	unlock, err := e.AcquireImmediateLock(ctx)
 	if err != nil {
 		return nil, err
 	}
-	defer lock.Release()
+	defer func() { _ = unlock() }()
 
 	stores, err := e.SelectStores(ctx, targetSlot)
 	if err != nil {
@@ -3444,6 +3635,7 @@ func (e *Engine) stepJob(ctx context.Context, id string, onProgress func(Restore
 				j.HasForeignLease = false
 				j.StagePath = ""
 				j.WorkerPID = 0
+				j.DetachedWorker = false
 				j.SpeedBPS = 0
 				j.RestoredCount = 0
 				j.Message = fmt.Sprintf("Verified %s catalog — 0 marked paths modified in L%d archive",
@@ -3485,7 +3677,7 @@ func (e *Engine) stepJob(ctx context.Context, id string, onProgress func(Restore
 	e.execMu.Lock()
 	defer e.execMu.Unlock()
 
-	lock, err := AcquireLock(cfg.EffectiveLockFile())
+	unlock, err := e.AcquireImmediateLock(ctx)
 	if err != nil {
 		snap := e.updateJob(id, true, func(j *RestoreJob) {
 			j.SourceURI = srcURI
@@ -3494,7 +3686,7 @@ func (e *Engine) stepJob(ctx context.Context, id string, onProgress func(Restore
 		notify(snap)
 		return err
 	}
-	defer lock.Release()
+	defer func() { _ = unlock() }()
 
 	if e.isJobCancelled(id) || ctx.Err() != nil {
 		return ctx.Err()
@@ -3608,6 +3800,7 @@ func (e *Engine) stepJob(ctx context.Context, id string, onProgress func(Restore
 			j.StagePath = ""
 			if j.WorkerPID == os.Getpid() {
 				j.WorkerPID = 0
+				j.DetachedWorker = false
 			}
 			_ = e.saveJobLocked(j)
 		}
@@ -3914,6 +4107,7 @@ func (e *Engine) stepJob(ctx context.Context, id string, onProgress func(Restore
 		j.HasForeignLease = false
 		j.StagePath = ""
 		j.WorkerPID = 0
+		j.DetachedWorker = false
 		j.DoneBytes = j.TotalBytes
 		j.SpeedBPS = 0
 		j.RestoredCount = restoredCount
@@ -4080,6 +4274,12 @@ func (e *Engine) RunCLIRestore(
 			return fmt.Errorf("restoring foreign origin %q onto %q requires -o <dest_path> (NEW_PATH)", meta.Client, cfg.EffectiveClient())
 		}
 	}
+
+	probeUnlock, err := e.AcquireImmediateLock(ctx)
+	if err != nil {
+		return err
+	}
+	_ = probeUnlock()
 
 	archives := []ArchiveMeta{meta}
 	if includeChain {

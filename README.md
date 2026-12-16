@@ -34,7 +34,7 @@ See [ROADMAP.md](ROADMAP.md) for more details (including explicit non-goals such
 - **3-Role Cross-Peer Recovery (`Controller -> Origin -> Destination`):** Browse any online or offline Origin (`O`) from any Controller (`C`) and dispatch restores back to `O`, locally to `self`, or onto any compatible standby peer (`D`), with automatic cross-OS extractor grouping, distro-specific missing-package hints, detached `--run-job` workers (surviving dropped SSH sessions), and self-wiping `0600` `{job_id}.lease` wrappers for multi-hour cron (`kerr -J`) Glacier thaws.
 - **Simultaneous Dual-Target Fan-Out (Max 2 Targets):** Compresses and encrypts the dump stream **once**, fanning ciphertext out concurrently across up to **2 configured targets** (`s3`, `local` / NFS / CIFS / 9P, `ssh`, `ftps`/`ftp`) under a dedicated `kerr/<client>/` target namespace with strict atomic rollback so partial uploads never commit.
 - **Self-Healing Multi-Target Baseline Sync:** Before any incremental dump runs, Kerr audits snapshot chains across all configured targets and silently aligns on the newest shared incremental, falls back to the newest shared `L0` full, or promotes the run to a fresh `L0` full—so adding a second target mid-month converges automatically with zero manual intervention.
-- **Automatic Stale Multipart, Stage, & Lease Sweeping:** `kerr -J` automatically runs a lock-guarded sweep that aborts stranded S3 multipart uploads, removes orphaned `.tmp.kerr.*` target files, cleans crashed `.kerr_stage_*` trees, wipes completed/expired `.lease` files, and gossips peer `.escrow` updates.
+- **Automatic Stale Multipart, Stage, & Lease Sweeping:** `kerr -J` automatically runs a lock-guarded sweep that aborts stranded S3 multipart uploads, removes orphaned `.tmp.kerr.*` target files, cleans crashed `.kerr_stage_*` trees, wipes completed/expired `.lease` files, and gossips peer `.escrow` updates—exiting `0` silently whenever an active backup or restore already holds `kerr.lock`.
 - **Runtime Readiness-Ranked Target Selection + Deep Cloud Archival:** Pair an on-site/LAN target (`local`, NFS/CIFS/9P, `ssh`, `ftps`, or hot `STANDARD` S3/MinIO/Ceph) with off-site S3 Glacier `DEEP_ARCHIVE` in any `config.json` slot order. TUI startup, peer switching (`h`), and automatic restores dynamically probe target reachability and stream immediacy (with a bounded 3s timeout, using `config.json` array order to break ties)—automatically selecting the mounted/reachable `READY` target and failing over cleanly to browsable `DEEP_ARCHIVE` catalogs whenever a removable drive or remote host is offline, while preserving deterministic 1-based `config.json` numbering for `-g 1|2`, `-q`, and `-S`.
 - **Native OS Snapshot & Dump Integration:** Uses native kernel snapshots and battle-tested OS dump/archive streams (`dump`/`restore`, `xfsdump`/`xfsrestore`, `zfs snapshot`, `hammer2 snapshot`, `btrfs subvolume snapshot`, `mkcp -s` NILFS2 checkpoints, CephFS VFS `.snap` + `ceph.dir.rctime` pruning, `gefs` `adm/ctl` snapshots, and `pax` via `bsdtar`, GNU `tar`, or Go's built-in `archive/tar`) rather than reinventing filesystem metadata traversal.
 - **Zero Dependencies:** Compiles as a completely static binary (`CGO_ENABLED=0`), requiring zero CGO or external C libraries and cross-compiling cleanly across all 7 supported operating systems from a single checkout.
@@ -265,7 +265,7 @@ chmod 700 /cfg/kerr /cfg/kerr/db /cfg/kerr/db/jobs /cfg/kerr/db/peers
 | `/var/db/kerr/.kerr_snaps/` | `0700` | Ephemeral read-only snapshot/clone mountpoints (NetBSD ZFS, DragonFly HAMMER2, & Linux NILFS2) |
 | `/var/db/kerr/.gc_last` | `0600` | Timestamp stampfile throttling automatic `-J` orphan sweeps to once per 24h |
 | `/var/db/kerr/.peer_sync_last` | `0600` | Timestamp stampfile throttling automatic `-J` peer gossip to once per 6h |
-| `/var/run/kerr.lock` | `0600` | Kernel `flock(2)` lockfile preventing concurrent local dump/restore/prune runs |
+| `/var/run/kerr.lock` | `0600` | Mode-aware kernel `flock(2)` lockfile (`-m` bounded 2h wait, `-J` silent skip, TUI/CLI fail-fast) |
 | `/var/log/kerr` | `0600` | Operational and cryptographic verification audit log |
 | `/etc/dumpdates` | `0664` | OpenBSD, FreeBSD, NetBSD, DragonFly BSD, & illumos incremental level timestamps |
 | `/var/lib/dumpdates` | `0664` | Linux `dump(8)`, `xfsdump(8)`, `btrfs`, `zfs`, `vfat`, `nilfs2`, & `cephfs` incremental level timestamps |
@@ -284,7 +284,7 @@ chmod 700 /cfg/kerr /cfg/kerr/db /cfg/kerr/db/jobs /cfg/kerr/db/peers
 | `/cfg/kerr/db/restores/` | `0700` | Default confined destination root for cross-peer restores |
 | `/cfg/kerr/db/jobs/` | `0700` | Persistent JSON state & self-wiping `{job_id}.lease` wrappers |
 | `/cfg/kerr/db/.gc_last` | `0600` | Timestamp stampfile throttling automatic `-J` orphan sweeps to once per 24h |
-| `/cfg/kerr/kerr.lock` | `DMEXCL` | Plan 9 exclusive-open lockfile preventing concurrent local runs |
+| `/cfg/kerr/kerr.lock` | `DMEXCL` | Mode-aware Plan 9 exclusive-open lockfile (`-m` bounded 2h wait, `-J` silent skip, TUI/CLI fail-fast) |
 | `/cfg/kerr/dumpdates` | `0664` | Plan 9 `gefs` incremental level timestamps (`#s/gefs...:/mount`) |
 | `/sys/log/kerr` | `0600` | Operational and cryptographic verification audit log |
 
@@ -532,7 +532,12 @@ findmnt -t ext2,ext3,ext4,xfs,btrfs,zfs,vfat,nilfs2,ceph,fuse.ceph-fuse  # Linux
 ns | grep gefs                                                   # Plan 9 / 9front
 ```
 
-Add tiered backup schedules and periodic restore/escrow maintenance to `root`'s crontab (`doas crontab -e` or `sudo crontab -e`, or `/cron/$user/cron` via `auth/cron` on 9front using `/amd64/bin/kerr`):
+Kerr coordinates concurrent local runs natively via `/var/run/kerr.lock` (`/cfg/kerr/kerr.lock` on Plan 9), requiring **zero external `flock(1)` wrappers**:
+- **Scheduled Dumps (`-m <mount> -d <0..9>`):** Wait up to **2 hours** by default (`"lock_wait_seconds": 7200` in `config.json`) for an active `kerr -J` poll or prior sequential mount dump to complete, failing non-zero to `stderr` only if the lock remains stuck past the wait window.
+- **Periodic Maintenance (`kerr -J`):** Treats an already-held lock as a **clean, silent no-op** (`exit 0`, zero `stderr` output), preventing cron alert spam during multi-hour Level 0 dumps or restores.
+- **Interactive TUI & Explicit CLI Commands (`kerr`, `-u`, `-r`, `-P`, `-D`):** Fail fast immediately (`kerr: already running (pid X)`) when another local job holds `kerr.lock` (while still permitting TUI launch to monitor or cancel a detached `--run-job` restore worker in View 3).
+
+Add tiered backup schedules and staggered periodic restore/escrow maintenance to `root`'s crontab (`doas crontab -e` or `sudo crontab -e`, or `/cron/$user/cron` via `auth/cron` on 9front using `/amd64/bin/kerr`):
 
 ```sh
 # Monthly Level 0 full dumps on the 1st of the month (streams to all configured targets)
@@ -551,7 +556,7 @@ Add tiered backup schedules and periodic restore/escrow maintenance to `root`'s 
 20 4  *  * 1-6  /usr/local/sbin/kerr -m /srv/data -d 2
 
 # Poll queued/thawing restore jobs every 30m (+ daily orphan sweep & 6h peer escrow sync)
-*/30 * * * *    /usr/local/sbin/kerr -J
+25,55 * * * *   /usr/local/sbin/kerr -J
 ```
 
 ---
