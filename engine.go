@@ -116,6 +116,7 @@ type RestoreJob struct {
 	Mode            string      `json:"mode"`                        // OVERWRITE | NEW_PATH
 	TargetDest      string      `json:"target_dest"`                 // Destination file/dir/suffix when Mode == NEW_PATH
 	TargetDestExact bool        `json:"target_dest_exact,omitempty"` // Pre-resolved single-item chain destination
+	PreserveRelPath bool        `json:"preserve_rel_path,omitempty"` // Preserve relative directory tree under TargetDest even for 1 path
 	SandboxConfined bool        `json:"sandbox_confined,omitempty"`
 	HasForeignLease bool        `json:"has_foreign_lease,omitempty"`
 	DetachedWorker  bool        `json:"detached_worker,omitempty"`
@@ -144,6 +145,7 @@ type PeerRestoreJobSpec struct {
 	Mode            string         `json:"mode,omitempty"`
 	TargetDest      string         `json:"target_dest,omitempty"`
 	TargetDestExact bool           `json:"target_dest_exact,omitempty"`
+	PreserveRelPath bool           `json:"preserve_rel_path,omitempty"`
 	MarkedPaths     []string       `json:"marked_paths,omitempty"`
 	FullSnapshot    bool           `json:"full_snapshot,omitempty"`
 	SandboxConfined bool           `json:"sandbox_confined,omitempty"`
@@ -2048,6 +2050,7 @@ func (e *Engine) EnqueuePeerRestoreJob(spec PeerRestoreJobSpec) (*RestoreJob, er
 		Mode:            mode,
 		TargetDest:      targetDest,
 		TargetDestExact: targetDestExact,
+		PreserveRelPath: spec.PreserveRelPath,
 		SandboxConfined: spec.SandboxConfined,
 		HasForeignLease: hasLease,
 		MarkedPaths:     append([]string(nil), spec.MarkedPaths...),
@@ -3354,7 +3357,7 @@ func (e *Engine) stepJob(ctx context.Context, id string, onProgress func(Restore
 			return err
 		}
 	} else {
-		multiItem := len(jobSnap.MarkedPaths) > 1
+		multiItem := len(jobSnap.MarkedPaths) > 1 || jobSnap.PreserveRelPath
 		baseMount := jobSnap.MountPoint
 		if sandboxSafe {
 			multiItem = true

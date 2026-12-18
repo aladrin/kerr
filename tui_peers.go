@@ -260,6 +260,118 @@ func (p *tuiPeerState) enforceDestModeGuardrails(s *tuiState, cfg *Config) {
 	}
 }
 
+// enrichOriginSnapshotMounts resolves exact multi-level mountpoints (such as /boot/efi or /srv/data)
+// from PeerRecord.Mounts (and local mounts when browsing self) so VFS grafting uses canonical mount paths.
+func enrichOriginSnapshotMounts(cfg *Config, reg *PeerRegistry, localMounts []MountInfo, origin string, snaps []SnapshotRecord) {
+	if len(snaps) == 0 {
+		return
+	}
+	slugToMount := make(map[string]string)
+	registerMount := func(mp, slug string) {
+		cleanMP := canonicalMountPoint(mp)
+		if slug != "" {
+			slugToMount[slug] = cleanMP
+		}
+		derivedSlug := strings.ReplaceAll(cleanMP, "/", "_")
+		if derivedSlug != "" {
+			slugToMount[derivedSlug] = cleanMP
+		}
+	}
+
+	if cfg != nil && origin == cfg.EffectiveClient() {
+		for _, lm := range localMounts {
+			if strings.TrimSpace(lm.MountPoint) != "" {
+				registerMount(lm.MountPoint, "")
+			}
+		}
+	}
+	if reg != nil {
+		if rec, ok := reg.Peers[origin]; ok {
+			for _, pm := range rec.Mounts {
+				if strings.TrimSpace(pm.MountPoint) != "" {
+					registerMount(pm.MountPoint, pm.MountSlug)
+				}
+			}
+		}
+	}
+
+	for i := range snaps {
+		if mp, ok := slugToMount[snaps[i].Meta.MountSlug]; ok {
+			snaps[i].Meta.MountGuess = mp
+			continue
+		}
+		snaps[i].Meta.MountGuess = canonicalMountPoint(snaps[i].Meta.MountGuess)
+	}
+}
+
+func sortedOriginMounts(snaps []SnapshotRecord) []string {
+	seen := make(map[string]bool)
+	var ms []string
+	for _, sn := range snaps {
+		mp := snapshotMountKey(sn)
+		if mp != "" && !seen[mp] {
+			seen[mp] = true
+			ms = append(ms, mp)
+		}
+	}
+	sort.Slice(ms, func(i, j int) bool {
+		di, dj := vfsMountDepth(ms[i]), vfsMountDepth(ms[j])
+		if di != dj {
+			return di < dj
+		}
+		return ms[i] < ms[j]
+	})
+	if len(ms) > 9 {
+		ms = ms[:9]
+	}
+	return ms
+}
+
+func findUnifiedCaptureIndexForSnapshot(pts []UnifiedCapturePoint, baseName string) int {
+	if len(pts) == 0 || baseName == "" {
+		return 0
+	}
+	for i, pt := range pts {
+		for _, bs := range pt.BatchSnaps {
+			if bs.Meta.BaseName == baseName {
+				return i
+			}
+		}
+	}
+	for i, pt := range pts {
+		for _, at := range pt.ActiveTargets {
+			if at.Meta.BaseName == baseName {
+				return i
+			}
+		}
+	}
+	return 0
+}
+
+func updateSnapshotSetGlacierState(set *PointInTimeSnapshotSet, baseName, newState string) {
+	if set == nil || baseName == "" {
+		return
+	}
+	if set.Target.Meta.BaseName == baseName {
+		set.Target.GlacierState = newState
+	}
+	for i := range set.LiveChain {
+		if set.LiveChain[i].Meta.BaseName == baseName {
+			set.LiveChain[i].GlacierState = newState
+		}
+	}
+	for m := range set.Mounts {
+		if set.Mounts[m].Target.Meta.BaseName == baseName {
+			set.Mounts[m].Target.GlacierState = newState
+		}
+		for i := range set.Mounts[m].LiveChain {
+			if set.Mounts[m].LiveChain[i].Meta.BaseName == baseName {
+				set.Mounts[m].LiveChain[i].GlacierState = newState
+			}
+		}
+	}
+}
+
 // --- ASYNC DELEGATED / ESCROW & UNIFIED CATALOG OPERATIONS ---
 
 func (p *tuiPeerState) triggerRefreshOriginSnapshots(s *tuiState, probeRestore bool, autoOpenBrowser bool) {
@@ -294,6 +406,8 @@ func (p *tuiPeerState) triggerRefreshOriginSnapshots(s *tuiState, probeRestore b
 			if err != nil {
 				st.snapshots = nil
 				st.mountSnaps = nil
+				st.unifiedCaptures = nil
+				st.unifiedCaptureIdx = 0
 				st.clearBrowserState()
 				st.setStatus(fmt.Sprintf("Origin %s: %v", origin, err), true)
 				return
@@ -301,20 +415,13 @@ func (p *tuiPeerState) triggerRefreshOriginSnapshots(s *tuiState, probeRestore b
 			if len(clients) > 0 {
 				st.knownClients = clients
 			}
+			enrichOriginSnapshotMounts(cfg, p.reg, st.localMounts, origin, snaps)
 			st.snapshots = snaps
-			seen := make(map[string]bool)
-			var ms []string
-			for _, sn := range snaps {
-				if sn.Meta.MountGuess != "" && !seen[sn.Meta.MountGuess] {
-					seen[sn.Meta.MountGuess] = true
-					ms = append(ms, sn.Meta.MountGuess)
-				}
+			st.mountSnaps = sortedOriginMounts(snaps)
+			st.unifiedCaptures = BuildUnifiedCapturePoints(snaps, DefaultUnifiedCaptureWindow)
+			if st.unifiedCaptureIdx >= len(st.unifiedCaptures) {
+				st.unifiedCaptureIdx = 0
 			}
-			sort.Strings(ms)
-			if len(ms) > 9 {
-				ms = ms[:9]
-			}
-			st.mountSnaps = ms
 			p.refreshActiveKeyFP(st)
 
 			if modeBadge == "ONLINE" && origin != cfg.EffectiveClient() {
@@ -323,9 +430,23 @@ func (p *tuiPeerState) triggerRefreshOriginSnapshots(s *tuiState, probeRestore b
 				p.destClient = cfg.EffectiveClient()
 			}
 			p.enforceDestModeGuardrails(st, cfg)
-			st.setStatus(fmt.Sprintf("Loaded %d snapshots for %s [%s, T%d]", len(snaps), origin, modeBadge, st.activeTargetSlot), false)
+			st.setStatus(fmt.Sprintf("Loaded %d snapshots across %d mount(s) for %s [%s, T%d]",
+				len(snaps), max(1, len(st.mountSnaps)), origin, modeBadge, st.activeTargetSlot), false)
 
 			if (autoOpenBrowser || (st.view == viewBrowser && !st.timelineSubView)) && len(snaps) > 0 {
+				anchor := ""
+				if st.activeSnap != nil && st.activeSnap.Meta.Client == origin {
+					anchor = st.currentBrowserAnchorPath()
+				}
+				if st.mountFilter == "" && len(st.unifiedCaptures) > 0 {
+					capIdx := 0
+					if st.activeSnap != nil && st.activeSnap.Meta.Client == origin && st.browserUnifiedVFS {
+						capIdx = findUnifiedCaptureIndexForSnapshot(st.unifiedCaptures, st.activeSnap.Meta.BaseName)
+					}
+					p.openUnifiedCaptureInBrowserPeerAware(st, capIdx, anchor)
+					return
+				}
+
 				targetSnap := preferredDefaultSnapshot(snaps)
 				if st.mountFilter != "" {
 					for _, cand := range snaps {
@@ -335,18 +456,17 @@ func (p *tuiPeerState) triggerRefreshOriginSnapshots(s *tuiState, probeRestore b
 						}
 					}
 				}
-				anchor := ""
 				if st.activeSnap != nil && st.activeSnap.Meta.Client == origin {
-					anchor = st.currentBrowserAnchorPath()
 					matchedExact := false
 					for _, cand := range snaps {
-						if cand.Meta.BaseName == st.activeSnap.Meta.BaseName {
+						if cand.Meta.BaseName == st.activeSnap.Meta.BaseName &&
+							(st.mountFilter == "" || strings.EqualFold(cand.Meta.MountGuess, st.mountFilter)) {
 							targetSnap = cand
 							matchedExact = true
 							break
 						}
 					}
-					if !matchedExact {
+					if !matchedExact && st.mountFilter == "" {
 						for _, cand := range snaps {
 							if cand.Meta.MountSlug == st.activeSnap.Meta.MountSlug {
 								targetSnap = cand
@@ -416,6 +536,39 @@ func formatUnifiedChainStatus(snap SnapshotRecord, liveChain []SnapshotRecord, l
 	return msg
 }
 
+func formatUnifiedVFSStatus(pt UnifiedCapturePoint, mounts []PointInTimeMountSet, showDel bool, priorEpochs int, missingAncestors int) string {
+	if len(mounts) == 1 && !strings.EqualFold(mounts[0].MountPoint, "/") {
+		// Still grafted under / VFS, summarize mount & chain cleanly.
+	}
+	totalChains := 0
+	loadedChains := 0
+	mountNames := make([]string, 0, len(mounts))
+	for _, m := range mounts {
+		mountNames = append(mountNames, m.MountPoint)
+		totalChains += len(m.LiveChain)
+		for _, idx := range m.LiveIndexes {
+			if idx != nil {
+				loadedChains++
+			}
+		}
+	}
+	var span string
+	if !pt.EarliestBatch.IsZero() && !pt.EarliestBatch.Equal(pt.Cutoff) {
+		span = fmt.Sprintf("%s..%s", pt.EarliestBatch.Format("15:04"), pt.Cutoff.Format("2006-01-02 15:04"))
+	} else {
+		span = pt.Cutoff.Format("2006-01-02 15:04:05")
+	}
+	msg := fmt.Sprintf("Unified VFS / (%d mount(s): %s | %d/%d chain catalogs @ %s)",
+		len(mounts), strings.Join(mountNames, " "), loadedChains, max(1, totalChains), span)
+	if showDel && priorEpochs > 0 {
+		msg += fmt.Sprintf(" [+%d prior epoch(s)]", priorEpochs)
+	}
+	if missingAncestors > 0 {
+		msg += fmt.Sprintf(" [warn: %d catalog(s) missing]", missingAncestors)
+	}
+	return msg
+}
+
 func describeCatalogLoadStep(eng *Engine, rec SnapshotRecord, stepIdx, totalSteps int) string {
 	verb := "Fetching & indexing catalog"
 	if eng.HasLocalCatalogZstd(rec.Meta.Client, rec.Meta.BaseName) {
@@ -425,6 +578,356 @@ func describeCatalogLoadStep(eng *Engine, rec SnapshotRecord, stepIdx, totalStep
 		return fmt.Sprintf("%s: %s (L%d) ...", verb, rec.Meta.BaseName, rec.Meta.Level)
 	}
 	return fmt.Sprintf("%s [%d/%d]: %s (L%d) ...", verb, stepIdx, totalSteps, rec.Meta.BaseName, rec.Meta.Level)
+}
+
+// openUnifiedCaptureInBrowserPeerAware synthesizes a host-wide `/` VFS across all active mounts at captureIdx.
+func (p *tuiPeerState) openUnifiedCaptureInBrowserPeerAware(s *tuiState, captureIdx int, anchorPath string) {
+	if len(s.unifiedCaptures) == 0 {
+		if len(s.snapshots) == 0 {
+			return
+		}
+		s.unifiedCaptures = BuildUnifiedCapturePoints(s.snapshots, DefaultUnifiedCaptureWindow)
+		if len(s.unifiedCaptures) == 0 {
+			return
+		}
+	}
+	if captureIdx < 0 {
+		captureIdx = 0
+	}
+	if captureIdx >= len(s.unifiedCaptures) {
+		captureIdx = len(s.unifiedCaptures) - 1
+	}
+	pt := s.unifiedCaptures[captureIdx]
+	if len(pt.ActiveTargets) == 0 {
+		return
+	}
+
+	origin := pt.Primary.Meta.Client
+	if s.browserUnifiedVFS && s.activeSnap != nil && s.activeSnap.Meta.Client == origin && s.browserTree != nil {
+		s.captureTreeState()
+	} else {
+		s.savedExpanded = nil
+		s.savedMarks = nil
+		s.savedFullMarked = false
+	}
+
+	wasInBrowser := (s.view == viewBrowser && !s.timelineSubView && !s.lastTimelineSub)
+	s.browserLoadSeq++
+	loadSeq := s.browserLoadSeq
+	s.browserUnifiedVFS = true
+	s.unifiedCaptureIdx = captureIdx
+	s.browserMountSnaps = append([]SnapshotRecord(nil), pt.ActiveTargets...)
+	s.browserSnapIdx = 0
+	cp := pt.Primary
+	s.activeSnap = &cp
+	s.view = viewBrowser
+	s.timelineSubView = false
+	if !wasInBrowser && s.promptMode != promptFilter {
+		s.filterText = ""
+	}
+	p.enforceDestModeGuardrails(s, s.eng.ConfigSnapshot())
+
+	type mountPlan struct {
+		mountPoint     string
+		vfsPrefix      string
+		target         SnapshotRecord
+		liveChain      []SnapshotRecord
+		priorChains    [][]SnapshotRecord
+		priorDeletedBy []SnapshotRecord
+	}
+
+	showDel := s.browserShowDel
+	plans := make([]mountPlan, 0, len(pt.ActiveTargets))
+	for _, target := range pt.ActiveTargets {
+		mp := snapshotMountKey(target)
+		var sameMount []SnapshotRecord
+		for _, cand := range s.snapshots {
+			if snapshotMountKey(cand) == mp || cand.Meta.MountSlug == target.Meta.MountSlug {
+				sameMount = append(sameMount, cand)
+			}
+		}
+		if len(sameMount) == 0 {
+			sameMount = []SnapshotRecord{target}
+		}
+		liveChain := SnapshotChainForTarget(sameMount, target)
+		if len(liveChain) == 0 {
+			liveChain = []SnapshotRecord{target}
+		}
+		var pChains [][]SnapshotRecord
+		var pDelBy []SnapshotRecord
+		if showDel {
+			pChains, pDelBy = PriorEpochChainsForTarget(sameMount, liveChain)
+		}
+		plans = append(plans, mountPlan{
+			mountPoint:     mp,
+			vfsPrefix:      mountPointToVFSPrefix(mp),
+			target:         target,
+			liveChain:      liveChain,
+			priorChains:    pChains,
+			priorDeletedBy: pDelBy,
+		})
+	}
+
+	// Non-blocking fast path when every active mount's KERRIDX1 (.idx) headers are already open/cached on disk.
+	allLocalReady := true
+	fastMounts := make([]PointInTimeMountSet, 0, len(plans))
+	totalPriorEpochs := 0
+	for _, pl := range plans {
+		liveIdxs := make([]*CatalogIndex, len(pl.liveChain))
+		hasAny := false
+		for i, cs := range pl.liveChain {
+			if cIdx, ok := s.eng.tryOpenLocalCatalogIndex(cs.Meta); ok {
+				liveIdxs[i] = cIdx
+				hasAny = true
+				continue
+			}
+			if cs.HasAuthenticatedCatalog() || cs.Meta.BaseName == pl.target.Meta.BaseName {
+				allLocalReady = false
+				break
+			}
+		}
+		if !allLocalReady || !hasAny {
+			allLocalReady = false
+			break
+		}
+		var priorIdxs [][]*CatalogIndex
+		if len(pl.priorChains) > 0 {
+			priorIdxs = make([][]*CatalogIndex, len(pl.priorChains))
+			for eIdx, pChain := range pl.priorChains {
+				priorIdxs[eIdx] = make([]*CatalogIndex, len(pChain))
+				epochAny := false
+				for sIdx, ps := range pChain {
+					if cIdx, ok := s.eng.tryOpenLocalCatalogIndex(ps.Meta); ok {
+						priorIdxs[eIdx][sIdx] = cIdx
+						epochAny = true
+						continue
+					}
+					if ps.HasAuthenticatedCatalog() {
+						allLocalReady = false
+						break
+					}
+				}
+				if epochAny {
+					totalPriorEpochs++
+				}
+				if !allLocalReady {
+					break
+				}
+			}
+		}
+		if !allLocalReady {
+			break
+		}
+		fastMounts = append(fastMounts, PointInTimeMountSet{
+			MountPoint:     pl.mountPoint,
+			VFSPrefix:      pl.vfsPrefix,
+			Target:         pl.target,
+			LiveChain:      pl.liveChain,
+			LiveIndexes:    liveIdxs,
+			PriorChains:    pl.priorChains,
+			PriorIndexes:   priorIdxs,
+			PriorDeletedBy: pl.priorDeletedBy,
+		})
+	}
+
+	if allLocalReady && len(fastMounts) > 0 {
+		set := &PointInTimeSnapshotSet{
+			MountPoint: "/",
+			UnifiedVFS: true,
+			Target:     pt.Primary,
+			Mounts:     fastMounts,
+		}
+		s.applyUnifiedSnapshotSet(set, anchorPath)
+		s.setStatus(formatUnifiedVFSStatus(pt, fastMounts, showDel, totalPriorEpochs, 0), false)
+		p.prefetchOriginAdjacentCatalogs(s)
+		return
+	}
+
+	needSet := make(map[string]bool)
+	var firstPending *SnapshotRecord
+	notePending := func(rec SnapshotRecord, force bool) {
+		if (!rec.HasAuthenticatedCatalog() && !force) || needSet[rec.Meta.BaseName] {
+			return
+		}
+		if s.eng.HasIndexedCatalog(rec.Meta) {
+			return
+		}
+		needSet[rec.Meta.BaseName] = true
+		if firstPending == nil {
+			cpRec := rec
+			firstPending = &cpRec
+		}
+	}
+	for _, pl := range plans {
+		for _, cs := range pl.liveChain {
+			notePending(cs, cs.Meta.BaseName == pl.target.Meta.BaseName)
+		}
+		for _, pc := range pl.priorChains {
+			for _, ps := range pc {
+				notePending(ps, false)
+			}
+		}
+	}
+
+	totalPending := max(1, len(needSet))
+	s.browserTree = nil
+	s.visibleNodes = nil
+	fallbackSlot := s.activeTargetSlot
+	if firstPending != nil {
+		s.busyLabel = describeCatalogLoadStep(s.eng, *firstPending, 1, totalPending)
+	} else {
+		s.busyLabel = describeCatalogLoadStep(s.eng, pt.Primary, 1, 1)
+	}
+
+	go func() {
+		loadedByBase := make(map[string]*CatalogIndex, len(needSet)+len(plans)*2)
+		stepCounter := 0
+
+		loadOne := func(rec SnapshotRecord) (*CatalogIndex, error) {
+			if existing, ok := loadedByBase[rec.Meta.BaseName]; ok {
+				return existing, nil
+			}
+			if cIdx, ok := s.eng.tryOpenLocalCatalogIndex(rec.Meta); ok {
+				loadedByBase[rec.Meta.BaseName] = cIdx
+				return cIdx, nil
+			}
+			stepCounter++
+			curStep := min(stepCounter, totalPending)
+			msg := describeCatalogLoadStep(s.eng, rec, curStep, totalPending)
+			s.post(func(st *tuiState) {
+				if st.browserLoadSeq == loadSeq {
+					st.busyLabel = msg
+				}
+			})
+
+			slot := rec.TargetSlot
+			if slot <= 0 {
+				slot = fallbackSlot
+			}
+			opCtx, cancel := context.WithTimeout(s.ctx, 60*time.Second)
+			defer cancel()
+			cIdx, err := s.eng.EnsureOriginCatalogIndex(opCtx, rec.Meta, slot)
+			if err == nil && cIdx != nil {
+				loadedByBase[rec.Meta.BaseName] = cIdx
+			}
+			return cIdx, err
+		}
+
+		var builtMounts []PointInTimeMountSet
+		missingAncestors := 0
+		loadedPriorEpochs := 0
+		var fatalErr error
+
+		for _, pl := range plans {
+			resolvedLive := make([]*CatalogIndex, len(pl.liveChain))
+			mountHasLive := false
+			for i, cs := range pl.liveChain {
+				isTarget := (cs.Meta.BaseName == pl.target.Meta.BaseName)
+				if !cs.HasAuthenticatedCatalog() && !isTarget {
+					missingAncestors++
+					continue
+				}
+				cIdx, err := loadOne(cs)
+				if err != nil {
+					if isCatalogNotFoundErr(err) {
+						missingAncestors++
+						continue
+					}
+					fatalErr = err
+					break
+				}
+				resolvedLive[i] = cIdx
+				mountHasLive = true
+			}
+			if fatalErr != nil {
+				break
+			}
+			if !mountHasLive {
+				continue
+			}
+
+			var resolvedPrior [][]*CatalogIndex
+			if len(pl.priorChains) > 0 {
+				resolvedPrior = make([][]*CatalogIndex, len(pl.priorChains))
+				for eIdx, pChain := range pl.priorChains {
+					resolvedPrior[eIdx] = make([]*CatalogIndex, len(pChain))
+					epochAny := false
+					for sIdx, ps := range pChain {
+						if !ps.HasAuthenticatedCatalog() {
+							continue
+						}
+						cIdx, err := loadOne(ps)
+						if err != nil {
+							if isCatalogNotFoundErr(err) {
+								continue
+							}
+							fatalErr = err
+							break
+						}
+						resolvedPrior[eIdx][sIdx] = cIdx
+						epochAny = true
+					}
+					if epochAny {
+						loadedPriorEpochs++
+					}
+					if fatalErr != nil {
+						break
+					}
+				}
+			}
+			if fatalErr != nil {
+				break
+			}
+
+			builtMounts = append(builtMounts, PointInTimeMountSet{
+				MountPoint:     pl.mountPoint,
+				VFSPrefix:      pl.vfsPrefix,
+				Target:         pl.target,
+				LiveChain:      pl.liveChain,
+				LiveIndexes:    resolvedLive,
+				PriorChains:    pl.priorChains,
+				PriorIndexes:   resolvedPrior,
+				PriorDeletedBy: pl.priorDeletedBy,
+			})
+		}
+
+		if fatalErr == nil && len(builtMounts) == 0 {
+			fatalErr = fmt.Errorf("no authenticated catalogs available at %s", pt.Primary.Meta.BaseName)
+		}
+
+		s.post(func(st *tuiState) {
+			if st.browserLoadSeq != loadSeq {
+				return
+			}
+			st.busyLabel = ""
+			if fatalErr != nil {
+				st.browserTree = nil
+				st.visibleNodes = nil
+				cfg := st.eng.ConfigSnapshot()
+				if origin != cfg.EffectiveClient() && !st.eng.HasUnsealedPeer(origin) {
+					if env, eErr := LoadEscrowEnvelope(cfg, origin); eErr == nil && NormalizePeerTrustMode(env.TrustMode) == PeerTrustSealed {
+						p.pendingPeerID = origin
+						p.reopenBrowser = true
+						p.openPeerPrompt(peerPromptUnsealOrigin, fmt.Sprintf("Peer %s is offline/sealed — enter Pool Escrow Passphrase to unseal", origin), "", true)
+						st.setStatus("Catalog requires unsealing "+origin+" escrow.", false)
+						return
+					}
+				}
+				st.setStatus("Catalog load error: "+fatalErr.Error(), true)
+				return
+			}
+
+			set := &PointInTimeSnapshotSet{
+				MountPoint: "/",
+				UnifiedVFS: true,
+				Target:     pt.Primary,
+				Mounts:     builtMounts,
+			}
+			st.applyUnifiedSnapshotSet(set, anchorPath)
+			st.setStatus(formatUnifiedVFSStatus(pt, builtMounts, showDel, loadedPriorEpochs, missingAncestors), missingAncestors > 0)
+			p.prefetchOriginAdjacentCatalogs(st)
+		})
+	}()
 }
 
 func (p *tuiPeerState) openSnapshotInBrowserPeerAware(s *tuiState, snap SnapshotRecord, anchorPath string) {
@@ -445,12 +948,14 @@ func (p *tuiPeerState) openSnapshotInBrowserPeerAware(s *tuiState, snap Snapshot
 		}
 	}
 
-	if s.activeSnap != nil &&
+	if !s.browserUnifiedVFS &&
+		s.activeSnap != nil &&
 		s.activeSnap.Meta.Client == snap.Meta.Client &&
 		s.activeSnap.Meta.MountSlug == snap.Meta.MountSlug &&
 		s.browserTree != nil {
 		s.captureTreeState()
-	} else if s.activeSnap == nil ||
+	} else if s.browserUnifiedVFS ||
+		s.activeSnap == nil ||
 		s.activeSnap.Meta.Client != snap.Meta.Client ||
 		s.activeSnap.Meta.MountSlug != snap.Meta.MountSlug {
 		s.savedExpanded = nil
@@ -461,6 +966,7 @@ func (p *tuiPeerState) openSnapshotInBrowserPeerAware(s *tuiState, snap Snapshot
 	wasInBrowser := (s.view == viewBrowser && !s.timelineSubView && !s.lastTimelineSub)
 	s.browserLoadSeq++
 	loadSeq := s.browserLoadSeq
+	s.browserUnifiedVFS = false
 	s.browserMountSnaps = sameMount
 	s.browserSnapIdx = idx
 	cp := snap
@@ -717,12 +1223,25 @@ func (p *tuiPeerState) prefetchOriginAdjacentCatalogs(s *tuiState) {
 		}
 	}
 
-	for _, off := range []int{-1, 1, -2, 2} {
-		idx := s.browserSnapIdx + off
-		if idx >= 0 && idx < len(s.browserMountSnaps) {
-			neighbor := s.browserMountSnaps[idx]
-			for _, cs := range SnapshotChainForTarget(s.browserMountSnaps, neighbor) {
-				addSnap(cs)
+	if s.browserUnifiedVFS && len(s.unifiedCaptures) > 0 {
+		for _, off := range []int{-1, 1, -2, 2} {
+			idx := s.unifiedCaptureIdx + off
+			if idx >= 0 && idx < len(s.unifiedCaptures) {
+				for _, target := range s.unifiedCaptures[idx].ActiveTargets {
+					for _, cs := range SnapshotChainForTarget(s.snapshots, target) {
+						addSnap(cs)
+					}
+				}
+			}
+		}
+	} else {
+		for _, off := range []int{-1, 1, -2, 2} {
+			idx := s.browserSnapIdx + off
+			if idx >= 0 && idx < len(s.browserMountSnaps) {
+				neighbor := s.browserMountSnaps[idx]
+				for _, cs := range SnapshotChainForTarget(s.browserMountSnaps, neighbor) {
+					addSnap(cs)
+				}
 			}
 		}
 	}
@@ -749,12 +1268,22 @@ func (p *tuiPeerState) prefetchOriginAdjacentCatalogs(s *tuiState) {
 }
 
 func (p *tuiPeerState) preloadAllOriginMountCatalogs(s *tuiState) {
-	if len(s.browserMountSnaps) == 0 {
+	var snaps []SnapshotRecord
+	scopeLabel := ""
+	if s.browserUnifiedVFS || s.mountFilter == "" {
+		snaps = append([]SnapshotRecord(nil), s.snapshots...)
+		scopeLabel = fmt.Sprintf("ALL (%d mount(s))", max(1, len(s.mountSnaps)))
+	} else {
+		snaps = append([]SnapshotRecord(nil), s.browserMountSnaps...)
+		if len(snaps) > 0 {
+			scopeLabel = snaps[0].Meta.MountGuess
+		}
+	}
+	if len(snaps) == 0 {
 		return
 	}
-	snaps := append([]SnapshotRecord(nil), s.browserMountSnaps...)
 	fallbackSlot := s.activeTargetSlot
-	s.busyLabel = fmt.Sprintf("Indexing 0/%d snapshot catalogs for %s ...", len(snaps), snaps[0].Meta.MountGuess)
+	s.busyLabel = fmt.Sprintf("Indexing 0/%d snapshot catalogs for %s ...", len(snaps), scopeLabel)
 	go func() {
 		loaded := 0
 		for i, sn := range snaps {
@@ -779,23 +1308,31 @@ func (p *tuiPeerState) preloadAllOriginMountCatalogs(s *tuiState) {
 		}
 		s.post(func(st *tuiState) {
 			st.busyLabel = ""
-			st.setStatus(fmt.Sprintf("Indexed & HMAC-verified %d/%d catalogs for %s", loaded, len(snaps), snaps[0].Meta.MountGuess), false)
+			st.setStatus(fmt.Sprintf("Indexed & HMAC-verified %d/%d catalogs for %s", loaded, len(snaps), scopeLabel), false)
 			if st.versionModalOpen {
 				st.refreshVersionModalHistory()
 			}
 			if st.browserShowDel && st.activeSnap != nil {
-				st.openSnapshotInBrowser(*st.activeSnap, st.currentBrowserAnchorPath())
+				if st.browserUnifiedVFS {
+					p.openUnifiedCaptureInBrowserPeerAware(st, st.unifiedCaptureIdx, st.currentBrowserAnchorPath())
+				} else {
+					st.openSnapshotInBrowser(*st.activeSnap, st.currentBrowserAnchorPath())
+				}
 			}
 		})
 	}()
 }
 
 func (p *tuiPeerState) preloadVersionTimelineCatalogs(s *tuiState) {
-	if len(s.browserMountSnaps) == 0 || s.versionModalLoading {
+	sourceSnaps := s.versionModalMountSnaps
+	if len(sourceSnaps) == 0 {
+		sourceSnaps = s.browserMountSnaps
+	}
+	if len(sourceSnaps) == 0 || s.versionModalLoading {
 		return
 	}
 	var pending []SnapshotRecord
-	for _, sn := range s.browserMountSnaps {
+	for _, sn := range sourceSnaps {
 		if sn.HasAuthenticatedCatalog() && !s.eng.HasIndexedCatalog(sn.Meta) {
 			pending = append(pending, sn)
 		}
@@ -865,15 +1402,31 @@ func (p *tuiPeerState) triggerThawOriginSnapshot(s *tuiState, snap SnapshotRecor
 					st.browserMountSnaps[i].GlacierState = state
 				}
 			}
+			for i := range st.versionModalMountSnaps {
+				if st.versionModalMountSnaps[i].Meta.BaseName == snap.Meta.BaseName {
+					st.versionModalMountSnaps[i].GlacierState = state
+				}
+			}
+			for pIdx := range st.unifiedCaptures {
+				if st.unifiedCaptures[pIdx].Primary.Meta.BaseName == snap.Meta.BaseName {
+					st.unifiedCaptures[pIdx].Primary.GlacierState = state
+				}
+				for bIdx := range st.unifiedCaptures[pIdx].BatchSnaps {
+					if st.unifiedCaptures[pIdx].BatchSnaps[bIdx].Meta.BaseName == snap.Meta.BaseName {
+						st.unifiedCaptures[pIdx].BatchSnaps[bIdx].GlacierState = state
+					}
+				}
+				for aIdx := range st.unifiedCaptures[pIdx].ActiveTargets {
+					if st.unifiedCaptures[pIdx].ActiveTargets[aIdx].Meta.BaseName == snap.Meta.BaseName {
+						st.unifiedCaptures[pIdx].ActiveTargets[aIdx].GlacierState = state
+					}
+				}
+			}
 			if st.activeSnap != nil && st.activeSnap.Meta.BaseName == snap.Meta.BaseName {
 				st.activeSnap.GlacierState = state
 			}
 			if st.browserTree != nil && st.browserTree.Set != nil {
-				for i := range st.browserTree.Set.LiveChain {
-					if st.browserTree.Set.LiveChain[i].Meta.BaseName == snap.Meta.BaseName {
-						st.browserTree.Set.LiveChain[i].GlacierState = state
-					}
-				}
+				updateSnapshotSetGlacierState(st.browserTree.Set, snap.Meta.BaseName, state)
 			}
 			if st.versionModalOpen {
 				st.refreshVersionModalHistory()
@@ -881,6 +1434,218 @@ func (p *tuiPeerState) triggerThawOriginSnapshot(s *tuiState, snap SnapshotRecor
 			st.setStatus(fmt.Sprintf("Archive %s state: %s (%s tier)", snap.Meta.BaseName, state, tier), false)
 		})
 	}()
+}
+
+func isRestoreSuffixDest(raw string) bool {
+	d := strings.TrimSpace(raw)
+	return d != "" && !strings.Contains(d, "/") && (strings.HasPrefix(d, ".") || strings.HasPrefix(d, "~"))
+}
+
+func countDistinctStepMounts(steps []PlannedRestoreStep) int {
+	seen := make(map[string]bool, len(steps))
+	for _, st := range steps {
+		mp := canonicalMountPoint(st.MountPoint)
+		if strings.TrimSpace(st.MountPoint) == "" {
+			mp = snapshotMountKey(st.Snapshot)
+		}
+		seen[mp] = true
+	}
+	return len(seen)
+}
+
+func dedupeTargetSnapshotsByMount(snaps []SnapshotRecord) []SnapshotRecord {
+	seen := make(map[string]bool, len(snaps))
+	out := make([]SnapshotRecord, 0, len(snaps))
+	for _, sn := range snaps {
+		mp := snapshotMountKey(sn)
+		if seen[mp] {
+			continue
+		}
+		seen[mp] = true
+		out = append(out, sn)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		mi, mj := snapshotMountKey(out[i]), snapshotMountKey(out[j])
+		di, dj := vfsMountDepth(mi), vfsMountDepth(mj)
+		if di != dj {
+			return di < dj
+		}
+		return mi < mj
+	})
+	return out
+}
+
+// evaluateMultiMountRestoreDestinations aggregates per-mount RestoreDestCandidate evaluations
+// across 1..N target snapshots, merging missing package install hints across heterogeneous filesystems.
+func evaluateMultiMountRestoreDestinations(cfg *Config, reg *PeerRegistry, snaps []SnapshotRecord) []RestoreDestCandidate {
+	unique := dedupeTargetSnapshotsByMount(snaps)
+	if len(unique) == 0 {
+		return nil
+	}
+	if len(unique) == 1 {
+		return EvaluateRestoreDestinations(cfg, reg, unique[0])
+	}
+
+	perMount := make([]map[string]RestoreDestCandidate, len(unique))
+	var clientOrder []string
+	seenClient := make(map[string]bool)
+	for i, sn := range unique {
+		cands := EvaluateRestoreDestinations(cfg, reg, sn)
+		m := make(map[string]RestoreDestCandidate, len(cands))
+		for _, c := range cands {
+			m[c.Client] = c
+			if !seenClient[c.Client] {
+				seenClient[c.Client] = true
+				clientOrder = append(clientOrder, c.Client)
+			}
+		}
+		perMount[i] = m
+	}
+
+	merged := make([]RestoreDestCandidate, 0, len(clientOrder))
+	for _, client := range clientOrder {
+		base, ok := perMount[0][client]
+		if !ok {
+			continue
+		}
+		var okMounts []string
+		var pkgMounts []string
+		var badMounts []string
+		var pkgHints []string
+		seenHint := make(map[string]bool)
+		worstOKGroup := base.Group
+		firstBadReason := ""
+
+		for i, sn := range unique {
+			mp := snapshotMountKey(sn)
+			c, exists := perMount[i][client]
+			if !exists {
+				continue
+			}
+			if c.ForceNewPath {
+				base.ForceNewPath = true
+			}
+			if c.Selectable {
+				okMounts = append(okMounts, mp)
+				if len(okMounts) == 1 || c.Group > worstOKGroup {
+					worstOKGroup = c.Group
+				}
+				continue
+			}
+			if c.PackageHint != "" {
+				pkgMounts = append(pkgMounts, mp)
+				if !seenHint[c.PackageHint] {
+					seenHint[c.PackageHint] = true
+					pkgHints = append(pkgHints, c.PackageHint)
+				}
+			} else {
+				badMounts = append(badMounts, mp)
+				if firstBadReason == "" {
+					firstBadReason = c.Note
+				}
+			}
+		}
+
+		combinedHint := strings.Join(pkgHints, " && ")
+		switch {
+		case len(okMounts) == len(unique):
+			base.Selectable = true
+			if !base.IsOrigin {
+				base.Group = worstOKGroup
+				if worstOKGroup == CompatGroupReadyCrossPAX && !strings.Contains(base.Badge, "PAX") {
+					if !base.IsSelf && base.PeerAccess == PeerAccessSandbox {
+						base.Badge = "PAX [SANDBOX]"
+					} else {
+						base.Badge = "READY (PAX)"
+					}
+				}
+			}
+			base.Note = fmt.Sprintf("All %d mounts ready (%s)", len(unique), strings.Join(okMounts, " "))
+
+		case len(okMounts) > 0:
+			// At least one mount (e.g. a PAX ZFS/Btrfs/vfat mount) can restore onto this peer;
+			// dispatchPoolRestoreFromBrowser strictly checks the actual mounts touched by marked paths.
+			base.Selectable = true
+			if !base.IsOrigin {
+				base.Group = worstOKGroup
+			}
+			base.Badge = fmt.Sprintf("PARTIAL (%d/%d)", len(okMounts), len(unique))
+			base.PackageHint = combinedHint
+			if len(pkgMounts) > 0 && combinedHint != "" {
+				base.Note = fmt.Sprintf("Ready: %s | Needs pkg on %s: %s",
+					strings.Join(okMounts, " "), strings.Join(pkgMounts, " "), combinedHint)
+			} else {
+				base.Note = fmt.Sprintf("Ready: %s | Unsupported: %s (%s)",
+					strings.Join(okMounts, " "), strings.Join(badMounts, " "), firstBadReason)
+			}
+
+		case len(pkgHints) > 0 && base.Online && (base.IsSelf || base.PeerAccess != PeerAccessEscrowOnly):
+			base.Selectable = false
+			if !base.IsOrigin {
+				base.Group = CompatGroupNeedsPackage
+			}
+			base.Badge = "NEEDS PACKAGE"
+			base.PackageHint = combinedHint
+			base.Note = fmt.Sprintf("Install on %s (%s): %s", client, strings.Join(pkgMounts, " "), combinedHint)
+
+		default:
+			base.Selectable = false
+			if !base.IsOrigin {
+				base.Group = CompatGroupUnsupported
+			}
+			if firstBadReason != "" {
+				base.Note = firstBadReason
+			}
+		}
+		merged = append(merged, base)
+	}
+
+	sort.Slice(merged, func(i, j int) bool {
+		if merged[i].Group != merged[j].Group {
+			return merged[i].Group < merged[j].Group
+		}
+		if merged[i].Selectable != merged[j].Selectable {
+			return merged[i].Selectable
+		}
+		if merged[i].IsSelf != merged[j].IsSelf {
+			return merged[i].IsSelf
+		}
+		return merged[i].Client < merged[j].Client
+	})
+	return merged
+}
+
+func (p *tuiPeerState) activeBrowserTargetSnapshots(s *tuiState, preferMarked bool) []SnapshotRecord {
+	if s.browserTree != nil && s.browserTree.Set != nil {
+		if preferMarked {
+			markedNodes, full := s.browserTree.EffectiveMarkedNodes()
+			if full || len(markedNodes) > 0 {
+				if steps, _, _, err := ResolveUnifiedRestorePlan(s.browserTree, nil, false); err == nil && len(steps) > 0 {
+					snaps := make([]SnapshotRecord, 0, len(steps))
+					for _, st := range steps {
+						snaps = append(snaps, st.Snapshot)
+					}
+					return dedupeTargetSnapshotsByMount(snaps)
+				}
+			}
+		}
+		mSets := s.browserTree.Set.MountSets()
+		if len(mSets) > 0 {
+			snaps := make([]SnapshotRecord, 0, len(mSets))
+			for _, ms := range mSets {
+				if ms.Target.Meta.BaseName != "" {
+					snaps = append(snaps, ms.Target)
+				}
+			}
+			if len(snaps) > 0 {
+				return dedupeTargetSnapshotsByMount(snaps)
+			}
+		}
+	}
+	if s.activeSnap != nil {
+		return []SnapshotRecord{*s.activeSnap}
+	}
+	return nil
 }
 
 func (p *tuiPeerState) dispatchPoolRestoreFromBrowser(s *tuiState, rawSingleArchive bool) {
@@ -898,15 +1663,37 @@ func (p *tuiPeerState) dispatchPoolRestoreFromBrowser(s *tuiState, rawSingleArch
 		orig = s.activeClient
 	}
 
-	cands := EvaluateRestoreDestinations(cfg, p.reg, *s.activeSnap)
-	for _, c := range cands {
-		if c.Client == dest && !c.Selectable {
-			msg := fmt.Sprintf("Destination %s cannot restore %s: %s", dest, orig, c.Note)
-			if c.PackageHint != "" {
-				msg += " (" + c.PackageHint + ") — press 'd' to pick a compatible peer"
+	var fallbackNode *BrowserNode
+	if s.browserSelected >= 0 && s.browserSelected < len(s.visibleNodes) {
+		fallbackNode = s.visibleNodes[s.browserSelected]
+	}
+	steps, allPaths, fullSnap, planErr := ResolveUnifiedRestorePlan(s.browserTree, fallbackNode, rawSingleArchive)
+	if planErr != nil {
+		s.setStatus(planErr.Error(), true)
+		return
+	}
+
+	// Validate destination extractor compatibility against every distinct mount in the resolved restore plan.
+	checkedMount := make(map[string]bool, len(steps))
+	for _, st := range steps {
+		mp := canonicalMountPoint(st.MountPoint)
+		if strings.TrimSpace(st.MountPoint) == "" {
+			mp = snapshotMountKey(st.Snapshot)
+		}
+		if checkedMount[mp] {
+			continue
+		}
+		checkedMount[mp] = true
+		cands := EvaluateRestoreDestinations(cfg, p.reg, st.Snapshot)
+		for _, c := range cands {
+			if c.Client == dest && !c.Selectable {
+				msg := fmt.Sprintf("Destination %s cannot restore %s mount %s: %s", dest, orig, mp, c.Note)
+				if c.PackageHint != "" {
+					msg += " (" + c.PackageHint + ") — press 'd' to pick a compatible peer"
+				}
+				s.setStatus(msg, true)
+				return
 			}
-			s.setStatus(msg, true)
-			return
 		}
 	}
 
@@ -919,21 +1706,32 @@ func (p *tuiPeerState) dispatchPoolRestoreFromBrowser(s *tuiState, rawSingleArch
 		}
 	}
 
-	var fallbackNode *BrowserNode
-	if s.browserSelected >= 0 && s.browserSelected < len(s.visibleNodes) {
-		fallbackNode = s.visibleNodes[s.browserSelected]
-	}
-	steps, allPaths, fullSnap, planErr := ResolveUnifiedRestorePlan(s.browserTree, fallbackNode, rawSingleArchive)
-	if planErr != nil {
-		s.setStatus(planErr.Error(), true)
-		return
+	isUnifiedVFS := s.browserTree.Set != nil && s.browserTree.Set.IsMultiMount()
+	distinctMounts := countDistinctStepMounts(steps)
+
+	destIsSandbox := false
+	destSandboxRoot := cfg.EffectivePeerRestoreRoot()
+	if dest != cfg.EffectiveClient() && p.reg != nil {
+		if rec, ok := p.reg.Peers[dest]; ok {
+			if NormalizePeerAccess(rec.PeerAccess) == PeerAccessSandbox {
+				destIsSandbox = true
+			}
+			if strings.TrimSpace(rec.PeerRestoreRoot) != "" {
+				destSandboxRoot = rec.PeerRestoreRoot
+			}
+		}
 	}
 
 	if s.restoreMode == RestoreModeNewPath && strings.TrimSpace(s.restoreDest) == "" {
-		defDest := filepath.Join(s.activeSnap.Meta.MountGuess, "restore_"+s.activeSnap.Meta.Timestamp.Format("20060102_150405"))
-		if dest != orig {
-			defDest = filepath.Join(cfg.EffectivePeerRestoreRoot(), orig, "restore_"+s.activeSnap.Meta.Timestamp.Format("20060102_150405"))
-		} else if len(allPaths) == 1 && !fullSnap {
+		tsTag := s.activeSnap.Meta.Timestamp.Format("20060102_150405")
+		baseMnt := s.activeSnap.Meta.MountGuess
+		if isUnifiedVFS || strings.TrimSpace(baseMnt) == "" {
+			baseMnt = "/"
+		}
+		defDest := filepath.Join(baseMnt, "restore_"+tsTag)
+		if dest != orig || destIsSandbox {
+			defDest = filepath.Join(destSandboxRoot, orig, "restore_"+tsTag)
+		} else if len(allPaths) == 1 && !fullSnap && distinctMounts == 1 {
 			defDest = filepath.Base(allPaths[0]) + ".restored"
 		}
 		s.promptMode = promptDestPath
@@ -944,21 +1742,45 @@ func (p *tuiPeerState) dispatchPoolRestoreFromBrowser(s *tuiState, rawSingleArch
 	}
 
 	mode := s.restoreMode
-	targetDest := s.restoreDest
+	baseTargetDest := strings.TrimSpace(s.restoreDest)
+	isSuffix := isRestoreSuffixDest(baseTargetDest)
+
+	// Normalize empty/suffix destinations into a single shared directory root for cross-peer or sandboxed runs.
+	if mode == RestoreModeNewPath && (dest != orig || destIsSandbox) && (baseTargetDest == "" || isSuffix) {
+		baseTargetDest = filepath.Join(destSandboxRoot, orig, "restore_"+time.Now().Format("20060102_150405"))
+		isSuffix = false
+	}
+
+	singleMountSingleItem := mode == RestoreModeNewPath &&
+		!fullSnap &&
+		len(allPaths) == 1 &&
+		distinctMounts == 1 &&
+		dest == orig &&
+		!destIsSandbox
+
 	destExact := false
-	if mode == RestoreModeNewPath && !fullSnap && len(allPaths) == 1 && len(steps) > 1 &&
-		dest == orig && dest == cfg.EffectiveClient() {
-		cleanMnt := filepath.Clean(s.activeSnap.Meta.MountGuess)
-		if cleanMnt == "" || cleanMnt == "." {
-			cleanMnt = "/"
+	if singleMountSingleItem && len(steps) > 1 && dest == cfg.EffectiveClient() && len(steps[0].MarkedPaths) == 1 {
+		cleanMnt := canonicalMountPoint(steps[0].MountPoint)
+		if strings.TrimSpace(steps[0].MountPoint) == "" {
+			cleanMnt = snapshotMountKey(steps[0].Snapshot)
 		}
-		targetDest = resolveNewPathTarget(cleanMnt, allPaths[0], targetDest, false)
+		baseTargetDest = resolveNewPathTarget(cleanMnt, steps[0].MarkedPaths[0], baseTargetDest, false)
 		destExact = true
+	}
+
+	preserveVFSTreeInNewPath := mode == RestoreModeNewPath &&
+		isUnifiedVFS &&
+		!isSuffix &&
+		!singleMountSingleItem
+
+	if preserveVFSTreeInNewPath && dest == orig && !destIsSandbox && !filepath.IsAbs(baseTargetDest) {
+		baseTargetDest = filepath.Join("/", baseTargetDest)
 	}
 
 	tier := s.restoreTier
 	slotPin := s.restoreSlotPin
-	s.busyLabel = fmt.Sprintf("Dispatching %d ordered restore job(s) onto %s ...", len(steps), dest)
+	s.busyLabel = fmt.Sprintf("Dispatching %d ordered restore job(s) across %d mount(s) onto %s ...",
+		len(steps), max(1, distinctMounts), dest)
 
 	go func() {
 		var dispatched int
@@ -967,17 +1789,34 @@ func (p *tuiPeerState) dispatchPoolRestoreFromBrowser(s *tuiState, rawSingleArch
 		var firstErr error
 
 		for i, step := range steps {
+			stepMount := strings.TrimSpace(step.MountPoint)
+			if stepMount == "" {
+				stepMount = step.Snapshot.Meta.MountGuess
+			}
+			stepMount = canonicalMountPoint(stepMount)
+
+			stepTargetDest := baseTargetDest
+			stepPreserveRel := false
+			if preserveVFSTreeInNewPath {
+				stepPreserveRel = true
+				vfsPfx := cleanCatalogRelPath(step.VFSPrefix)
+				if vfsPfx != "" {
+					stepTargetDest = filepath.Join(baseTargetDest, filepath.FromSlash(vfsPfx))
+				}
+			}
+
 			opCtx, cancel := context.WithTimeout(s.ctx, 30*time.Second)
 			spec := PeerRestoreJobSpec{
 				DependsOnJobID:  prevJobID,
 				OriginClient:    orig,
 				TargetSlot:      slotPin,
 				Archive:         step.Snapshot.Meta,
-				MountPoint:      step.Snapshot.Meta.MountGuess,
+				MountPoint:      stepMount,
 				Tier:            tier,
 				Mode:            mode,
-				TargetDest:      targetDest,
+				TargetDest:      stepTargetDest,
 				TargetDestExact: destExact,
+				PreserveRelPath: stepPreserveRel,
 				MarkedPaths:     step.MarkedPaths,
 				FullSnapshot:    step.FullSnapshot,
 			}
@@ -1022,6 +1861,8 @@ func (p *tuiPeerState) dispatchPoolRestoreFromBrowser(s *tuiState, rawSingleArch
 				kind = "single archive"
 			} else if dispatched == 1 && !fullSnap {
 				kind = fmt.Sprintf("direct L%d", steps[0].Snapshot.Meta.Level)
+			} else if distinctMounts > 1 {
+				kind = fmt.Sprintf("%d-mount VFS chain", distinctMounts)
 			}
 			st.setStatus(fmt.Sprintf("Dispatched %d restore job(s) [%s, Origin:%s -> Dest:%s, %s]",
 				dispatched, kind, orig, dest, mode), false)
@@ -1157,7 +1998,8 @@ func (p *tuiPeerState) openDestPicker(s *tuiState) {
 	}
 	cfg := s.eng.ConfigSnapshot()
 	p.reloadRegistry(s)
-	cands := EvaluateRestoreDestinations(cfg, p.reg, *s.activeSnap)
+	targetSnaps := p.activeBrowserTargetSnapshots(s, true)
+	cands := evaluateMultiMountRestoreDestinations(cfg, p.reg, targetSnaps)
 	selIdx := 0
 	curDest := p.effectiveDestClient(s)
 	for i, c := range cands {
@@ -1728,7 +2570,11 @@ func (p *tuiPeerState) triggerProbePeer(s *tuiState, client string, refreshDestM
 			st.busyLabel = ""
 			p.reloadRegistry(st)
 			if refreshDestModal && st.activeSnap != nil {
-				p.destItems = EvaluateRestoreDestinations(st.eng.ConfigSnapshot(), p.reg, *st.activeSnap)
+				p.destItems = evaluateMultiMountRestoreDestinations(
+					st.eng.ConfigSnapshot(),
+					p.reg,
+					p.activeBrowserTargetSnapshots(st, true),
+				)
 			}
 			if err != nil {
 				st.setStatus(fmt.Sprintf("Probe %s failed: %v", client, err), true)
@@ -2145,8 +2991,13 @@ func (p *tuiPeerState) applyModalOverlay(s *tuiState, lines []string, maxCols in
 		if s.activeSnap != nil {
 			orig = s.activeSnap.Meta.Client
 		}
+		targetSnaps := p.activeBrowserTargetSnapshots(s, true)
+		title := fmt.Sprintf(" SELECT RESTORE DESTINATION (D) FOR %s ", strings.ToUpper(orig))
+		if len(targetSnaps) > 1 {
+			title = fmt.Sprintf(" SELECT RESTORE DESTINATION (D) FOR %s [%d MOUNTS] ", strings.ToUpper(orig), len(targetSnaps))
+		}
 		box := []string{
-			topFn(fmt.Sprintf(" SELECT RESTORE DESTINATION (D) FOR %s ", strings.ToUpper(orig))),
+			topFn(title),
 		}
 		maxVis := max(5, s.rows-12)
 		p.modalSelected, p.modalScroll = clampViewport(p.modalSelected, p.modalScroll, len(p.destItems), maxVis)

@@ -19,6 +19,7 @@ import (
 	"strconv"
 	"strings"
 	"sync/atomic"
+	"time"
 
 	"github.com/klauspost/compress/zstd"
 )
@@ -2455,10 +2456,14 @@ func (e *Engine) FileHistory(mountSnapshots []SnapshotRecord, relPath string) []
 	return out
 }
 
+const DefaultUnifiedCaptureWindow = 2 * time.Hour
+
 // BrowserNode represents a single lazily-materialized row inside the Unified Point-in-Time Snapshot Browser.
 type BrowserNode struct {
 	Name           string
 	RelPath        string
+	MountPoint     string
+	IsMountRoot    bool
 	Entry          CatalogEntry
 	IsDir          bool
 	Expanded       bool
@@ -2476,7 +2481,7 @@ type BrowserNode struct {
 	SubtreeCount   uint32
 }
 
-// SourceBadge returns a compact provenance label ("L0", "+L1", "DEL") for View 2 rows.
+// SourceBadge returns a compact provenance label ("L0", "+L1", "DEL") for View 1 rows.
 func (n *BrowserNode) SourceBadge() string {
 	if n == nil {
 		return ""
@@ -2493,10 +2498,90 @@ func (n *BrowserNode) SourceBadge() string {
 	return fmt.Sprintf("+L%d", n.SourceSnap.Meta.Level)
 }
 
-// PointInTimeSnapshotSet bundles the open CatalogIndex handles for a mountpoint's L0..Lk chain
-// at target date T alongside optional prior L0 epoch chains for deleted-inode discovery.
-type PointInTimeSnapshotSet struct {
+func canonicalMountPoint(mp string) string {
+	s := strings.TrimSpace(mp)
+	if s == "" || s == "." {
+		return "/"
+	}
+	clean := filepath.ToSlash(filepath.Clean(s))
+	if !strings.HasPrefix(clean, "/") {
+		clean = "/" + clean
+	}
+	if clean != "/" {
+		clean = strings.TrimRight(clean, "/")
+	}
+	if clean == "" {
+		return "/"
+	}
+	return clean
+}
+
+func mountPointToVFSPrefix(mp string) string {
+	clean := canonicalMountPoint(mp)
+	if clean == "/" {
+		return ""
+	}
+	return strings.TrimPrefix(clean, "/")
+}
+
+func vfsMountDepth(mp string) int {
+	pfx := mountPointToVFSPrefix(mp)
+	if pfx == "" {
+		return 0
+	}
+	return 1 + strings.Count(pfx, "/")
+}
+
+func vfsPathHasPrefix(vfsPath, prefix string) bool {
+	if prefix == "" {
+		return true
+	}
+	return vfsPath == prefix || strings.HasPrefix(vfsPath, prefix+"/")
+}
+
+func trimVFSPrefix(vfsPath, prefix string) (string, bool) {
+	clean := cleanCatalogRelPath(vfsPath)
+	if prefix == "" {
+		return clean, true
+	}
+	if clean == prefix {
+		return "", true
+	}
+	if strings.HasPrefix(clean, prefix+"/") {
+		return clean[len(prefix)+1:], true
+	}
+	return "", false
+}
+
+func joinVFSPrefix(prefix, mountRel string) string {
+	cleanRel := cleanCatalogRelPath(mountRel)
+	if prefix == "" {
+		return cleanRel
+	}
+	if cleanRel == "" {
+		return prefix
+	}
+	return prefix + "/" + cleanRel
+}
+
+func snapshotMountKey(sn SnapshotRecord) string {
+	if strings.TrimSpace(sn.Meta.MountGuess) != "" {
+		return canonicalMountPoint(sn.Meta.MountGuess)
+	}
+	if strings.TrimSpace(sn.Meta.MountSlug) != "" {
+		if sn.Meta.MountSlug == "_" {
+			return "/"
+		}
+		return canonicalMountPoint(strings.ReplaceAll(sn.Meta.MountSlug, "_", "/"))
+	}
+	return "/"
+}
+
+// PointInTimeMountSet holds the open CatalogIndex handles for one mounted filesystem's L0..Lk chain
+// (plus optional prior L0 epoch chains) grafted at VFSPrefix inside a Unified Host VFS.
+type PointInTimeMountSet struct {
 	MountPoint     string
+	VFSPrefix      string
 	Target         SnapshotRecord
 	LiveChain      []SnapshotRecord
 	LiveIndexes    []*CatalogIndex
@@ -2505,14 +2590,526 @@ type PointInTimeSnapshotSet struct {
 	PriorDeletedBy []SnapshotRecord
 }
 
-// UnifiedBrowserTree lazily synthesizes directories on demand from a PointInTimeSnapshotSet.
+// UnifiedCapturePoint represents a coalesced host-wide capture cutoff across staggered mount dumps.
+type UnifiedCapturePoint struct {
+	Cutoff        time.Time
+	EarliestBatch time.Time
+	Primary       SnapshotRecord
+	BatchSnaps    []SnapshotRecord
+	ActiveTargets []SnapshotRecord
+}
+
+// BuildUnifiedCapturePoints coalesces staggered non-repeating mount dumps within window (default 2h)
+// into unified host capture dates (newest-first), while keeping repeated dumps of the same mount separate
+// and carrying unchanged mounts forward at their latest <= Cutoff snapshot in ActiveTargets.
+func BuildUnifiedCapturePoints(allSnapshots []SnapshotRecord, window time.Duration) []UnifiedCapturePoint {
+	if len(allSnapshots) == 0 {
+		return nil
+	}
+	if window <= 0 {
+		window = DefaultUnifiedCaptureWindow
+	}
+
+	sorted := append([]SnapshotRecord(nil), allSnapshots...)
+	sort.Slice(sorted, func(i, j int) bool {
+		ti, tj := sorted[i].Meta.Timestamp, sorted[j].Meta.Timestamp
+		if !ti.Equal(tj) {
+			return ti.After(tj)
+		}
+		mi, mj := snapshotMountKey(sorted[i]), snapshotMountKey(sorted[j])
+		di, dj := vfsMountDepth(mi), vfsMountDepth(mj)
+		if di != dj {
+			return di < dj
+		}
+		if mi != mj {
+			return mi < mj
+		}
+		if sorted[i].Meta.Level != sorted[j].Meta.Level {
+			return sorted[i].Meta.Level > sorted[j].Meta.Level
+		}
+		return sorted[i].Meta.BaseName > sorted[j].Meta.BaseName
+	})
+
+	var points []UnifiedCapturePoint
+	for i := 0; i < len(sorted); {
+		lead := sorted[i]
+		cutoff := lead.Meta.Timestamp
+		earliest := cutoff
+		batch := []SnapshotRecord{lead}
+		seenMounts := map[string]bool{snapshotMountKey(lead): true}
+
+		j := i + 1
+		for j < len(sorted) {
+			cand := sorted[j]
+			mKey := snapshotMountKey(cand)
+			if seenMounts[mKey] {
+				break
+			}
+			if cutoff.Sub(cand.Meta.Timestamp) > window {
+				break
+			}
+			seenMounts[mKey] = true
+			batch = append(batch, cand)
+			if cand.Meta.Timestamp.Before(earliest) {
+				earliest = cand.Meta.Timestamp
+			}
+			j++
+		}
+		i = j
+
+		// Resolve every mount active at <= cutoff (picking each mount's newest snapshot <= cutoff).
+		activeByMount := make(map[string]SnapshotRecord)
+		for _, cand := range sorted {
+			if cand.Meta.Timestamp.After(cutoff) {
+				continue
+			}
+			mKey := snapshotMountKey(cand)
+			if existing, ok := activeByMount[mKey]; !ok {
+				activeByMount[mKey] = cand
+			} else if !existing.HasAuthenticatedCatalog() && cand.HasAuthenticatedCatalog() &&
+				existing.Meta.Timestamp.Equal(cand.Meta.Timestamp) {
+				activeByMount[mKey] = cand
+			}
+		}
+
+		active := make([]SnapshotRecord, 0, len(activeByMount))
+		for _, rec := range activeByMount {
+			active = append(active, rec)
+		}
+		sort.Slice(active, func(a, b int) bool {
+			ma, mb := snapshotMountKey(active[a]), snapshotMountKey(active[b])
+			da, db := vfsMountDepth(ma), vfsMountDepth(mb)
+			if da != db {
+				return da < db
+			}
+			return ma < mb
+		})
+
+		points = append(points, UnifiedCapturePoint{
+			Cutoff:        cutoff,
+			EarliestBatch: earliest,
+			Primary:       lead,
+			BatchSnaps:    batch,
+			ActiveTargets: active,
+		})
+	}
+	return points
+}
+
+// PointInTimeSnapshotSet bundles the open CatalogIndex handles for either a single mountpoint's L0..Lk chain
+// or a multi-mount Unified Host VFS grafting all active mounts into "/".
+type PointInTimeSnapshotSet struct {
+	MountPoint     string
+	UnifiedVFS     bool
+	Target         SnapshotRecord
+	LiveChain      []SnapshotRecord
+	LiveIndexes    []*CatalogIndex
+	PriorChains    [][]SnapshotRecord
+	PriorIndexes   [][]*CatalogIndex
+	PriorDeletedBy []SnapshotRecord
+	Mounts         []PointInTimeMountSet
+}
+
+func (s *PointInTimeSnapshotSet) effectiveMounts() []PointInTimeMountSet {
+	if s == nil {
+		return nil
+	}
+	if len(s.Mounts) == 0 {
+		mp := canonicalMountPoint(s.MountPoint)
+		if strings.TrimSpace(s.MountPoint) == "" && strings.TrimSpace(s.Target.Meta.MountGuess) != "" {
+			mp = canonicalMountPoint(s.Target.Meta.MountGuess)
+		}
+		pfx := ""
+		if s.UnifiedVFS {
+			pfx = mountPointToVFSPrefix(mp)
+		}
+		liveChain := s.LiveChain
+		if len(liveChain) == 0 && s.Target.Meta.BaseName != "" {
+			liveChain = []SnapshotRecord{s.Target}
+		}
+		return []PointInTimeMountSet{{
+			MountPoint:     mp,
+			VFSPrefix:      pfx,
+			Target:         s.Target,
+			LiveChain:      liveChain,
+			LiveIndexes:    s.LiveIndexes,
+			PriorChains:    s.PriorChains,
+			PriorIndexes:   s.PriorIndexes,
+			PriorDeletedBy: s.PriorDeletedBy,
+		}}
+	}
+
+	multi := s.UnifiedVFS || len(s.Mounts) > 1
+	out := make([]PointInTimeMountSet, len(s.Mounts))
+	for i, m := range s.Mounts {
+		cp := m
+		mp := strings.TrimSpace(cp.MountPoint)
+		if mp == "" && strings.TrimSpace(cp.VFSPrefix) != "" {
+			mp = "/" + cleanCatalogRelPath(cp.VFSPrefix)
+		}
+		if mp == "" && strings.TrimSpace(cp.Target.Meta.MountGuess) != "" {
+			mp = cp.Target.Meta.MountGuess
+		}
+		cp.MountPoint = canonicalMountPoint(mp)
+		if multi {
+			cp.VFSPrefix = mountPointToVFSPrefix(cp.MountPoint)
+		} else {
+			cp.VFSPrefix = cleanCatalogRelPath(cp.VFSPrefix)
+		}
+		if len(cp.LiveChain) == 0 && cp.Target.Meta.BaseName != "" {
+			cp.LiveChain = []SnapshotRecord{cp.Target}
+		}
+		out[i] = cp
+	}
+	sort.Slice(out, func(i, j int) bool {
+		di, dj := vfsMountDepth(out[i].MountPoint), vfsMountDepth(out[j].MountPoint)
+		if di != dj {
+			return di < dj
+		}
+		return out[i].MountPoint < out[j].MountPoint
+	})
+	return out
+}
+
+// IsMultiMount reports whether this snapshot set operates in Unified Host VFS mode or spans >1 mount.
+func (s *PointInTimeSnapshotSet) IsMultiMount() bool {
+	return s != nil && (s.UnifiedVFS || len(s.Mounts) > 1)
+}
+
+// MountSets returns the normalized, depth-sorted mount sets active in this snapshot set.
+func (s *PointInTimeSnapshotSet) MountSets() []PointInTimeMountSet {
+	return s.effectiveMounts()
+}
+
+// ActiveMountCount returns the count of active mounts grafted into this snapshot set.
+func (s *PointInTimeSnapshotSet) ActiveMountCount() int {
+	return len(s.effectiveMounts())
+}
+
+// AllLiveSnapshots returns all deduplicated live-chain SnapshotRecords across active mounts.
+func (s *PointInTimeSnapshotSet) AllLiveSnapshots() []SnapshotRecord {
+	mounts := s.effectiveMounts()
+	seen := make(map[string]bool)
+	var out []SnapshotRecord
+	for _, m := range mounts {
+		chain := m.LiveChain
+		if len(chain) == 0 && m.Target.Meta.BaseName != "" {
+			chain = []SnapshotRecord{m.Target}
+		}
+		for _, sn := range chain {
+			if sn.Meta.BaseName == "" || seen[sn.Meta.BaseName] {
+				continue
+			}
+			seen[sn.Meta.BaseName] = true
+			out = append(out, sn)
+		}
+	}
+	return out
+}
+
+// ResolveVFSPath maps a browser VFS relative path onto its longest-prefix owning mount and mount-relative path.
+func (s *PointInTimeSnapshotSet) ResolveVFSPath(vfsRelPath string) (PointInTimeMountSet, string, bool) {
+	mounts := s.effectiveMounts()
+	if len(mounts) == 0 {
+		return PointInTimeMountSet{}, "", false
+	}
+	clean := cleanCatalogRelPath(vfsRelPath)
+	bestIdx := -1
+	bestLen := -1
+	for i, m := range mounts {
+		if vfsPathHasPrefix(clean, m.VFSPrefix) {
+			l := len(m.VFSPrefix)
+			if l > bestLen {
+				bestLen = l
+				bestIdx = i
+			}
+		}
+	}
+	if bestIdx < 0 {
+		return PointInTimeMountSet{}, "", false
+	}
+	chosen := mounts[bestIdx]
+	rel, _ := trimVFSPrefix(clean, chosen.VFSPrefix)
+	return chosen, rel, true
+}
+
+type rollupDelta struct {
+	size  int64
+	count int64
+}
+
+type mountRuntimeState struct {
+	PointInTimeMountSet
+	baseIdxPos     int
+	baseIdx        *CatalogIndex
+	baseRootSz     int64
+	baseRootCnt    int64
+	shadowRootsRel []string
+	dirDeltas      map[string]rollupDelta
+	shadowDeltas   map[string]rollupDelta
+	ownRootDelta   rollupDelta
+	ownShadowRoot  rollupDelta
+	ownTotalSz     int64
+	ownTotalCnt    int64
+}
+
+func (m *mountRuntimeState) isShadowedMountRel(mountRel string) bool {
+	clean := cleanCatalogRelPath(mountRel)
+	if clean == "" {
+		return false
+	}
+	for _, sr := range m.shadowRootsRel {
+		if clean == sr || strings.HasPrefix(clean, sr+"/") {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *mountRuntimeState) ownDirStats(mountDirRel string, baseSz int64, baseCnt int64, haveBase bool) (int64, int64) {
+	clean := cleanCatalogRelPath(mountDirRel)
+	if clean == "" {
+		return max(0, m.ownTotalSz), max(0, m.ownTotalCnt)
+	}
+	if !haveBase && m.baseIdx != nil {
+		if rec, ok, err := m.baseIdx.LookupPath(clean); err == nil && ok {
+			if rec.IsDir() {
+				baseSz = rec.SubtreeSize
+				baseCnt = int64(rec.SubtreeCount)
+			} else {
+				baseSz = rec.Entry.Size
+				baseCnt = 1
+			}
+		}
+	}
+	dd := m.dirDeltas[clean]
+	sd := m.shadowDeltas[clean]
+	sz := max(0, baseSz+dd.size-sd.size)
+	cnt := max(0, baseCnt+dd.count-sd.count)
+	return sz, cnt
+}
+
+// UnifiedBrowserTree lazily synthesizes directories on demand across single-mount or multi-mount PointInTimeSnapshotSets.
 type UnifiedBrowserTree struct {
 	Set             *PointInTimeSnapshotSet
 	ShowDeleted     bool
 	Root            *BrowserNode
+	mounts          []mountRuntimeState
 	lastFilter      string
 	lastFilterValid bool
 	filteredNodes   []*BrowserNode
+}
+
+func addAncestorDelta(dst map[string]rollupDelta, relPath string, dSz, dCnt int64) {
+	cur := cleanCatalogRelPath(relPath)
+	for {
+		slash := strings.LastIndexByte(cur, '/')
+		if slash <= 0 {
+			break
+		}
+		anc := cur[:slash]
+		prev := dst[anc]
+		prev.size += dSz
+		prev.count += dCnt
+		dst[anc] = prev
+		cur = anc
+	}
+}
+
+func addSelfAndAncestorDelta(dst map[string]rollupDelta, relPath string, dSz, dCnt int64) {
+	clean := cleanCatalogRelPath(relPath)
+	if clean == "" {
+		return
+	}
+	prev := dst[clean]
+	prev.size += dSz
+	prev.count += dCnt
+	dst[clean] = prev
+	addAncestorDelta(dst, clean, dSz, dCnt)
+}
+
+func (t *UnifiedBrowserTree) initMountRuntime() {
+	norm := t.Set.effectiveMounts()
+	t.mounts = make([]mountRuntimeState, len(norm))
+	for i, m := range norm {
+		st := mountRuntimeState{
+			PointInTimeMountSet: m,
+			baseIdxPos:          -1,
+			dirDeltas:           make(map[string]rollupDelta),
+			shadowDeltas:        make(map[string]rollupDelta),
+		}
+		for idxPos, cIdx := range m.LiveIndexes {
+			if cIdx != nil {
+				st.baseIdxPos = idxPos
+				st.baseIdx = cIdx
+				sz, cnt := cIdx.RootStats()
+				st.baseRootSz = sz
+				st.baseRootCnt = int64(cnt)
+				break
+			}
+		}
+		t.mounts[i] = st
+	}
+
+	// 1. Identify minimal shadowed child-mount roots inside each ancestor mount and compute L0 shadow subtractions.
+	for i := range t.mounts {
+		m := &t.mounts[i]
+		var rawShadow []string
+		for j := range t.mounts {
+			if i == j {
+				continue
+			}
+			cm := &t.mounts[j]
+			if cm.VFSPrefix != "" && vfsPathHasPrefix(cm.VFSPrefix, m.VFSPrefix) && cm.VFSPrefix != m.VFSPrefix {
+				if relInM, ok := trimVFSPrefix(cm.VFSPrefix, m.VFSPrefix); ok && relInM != "" {
+					rawShadow = append(rawShadow, relInM)
+				}
+			}
+		}
+		sort.Strings(rawShadow)
+		var minimal []string
+		for _, cand := range rawShadow {
+			covered := false
+			for _, ex := range minimal {
+				if cand == ex || strings.HasPrefix(cand, ex+"/") {
+					covered = true
+					break
+				}
+			}
+			if !covered {
+				minimal = append(minimal, cand)
+			}
+		}
+		m.shadowRootsRel = minimal
+
+		if m.baseIdx != nil {
+			for _, sRel := range minimal {
+				if rec, ok, err := m.baseIdx.LookupPath(sRel); err == nil && ok {
+					sSz := rec.Entry.Size
+					sCnt := int64(1)
+					if rec.IsDir() {
+						sSz = rec.SubtreeSize
+						sCnt = int64(rec.SubtreeCount)
+					}
+					m.ownShadowRoot.size += sSz
+					m.ownShadowRoot.count += sCnt
+					addSelfAndAncestorDelta(m.shadowDeltas, sRel, sSz, sCnt)
+				}
+			}
+		}
+
+		// 2. Scan only incremental layers (baseIdxPos+1 .. end) to compute exact net file/size deltas without scanning L0.
+		if m.baseIdxPos >= 0 && m.baseIdxPos+1 < len(m.LiveIndexes) {
+			incWinners := make(map[string]indexedEntry)
+			for k := m.baseIdxPos + 1; k < len(m.LiveIndexes); k++ {
+				cIdx := m.LiveIndexes[k]
+				if cIdx == nil {
+					continue
+				}
+				_ = cIdx.ScanEntries(false, func(rec indexedEntry) bool {
+					if m.isShadowedMountRel(rec.Entry.Path) {
+						return true
+					}
+					incWinners[rec.Entry.Path] = rec
+					return true
+				})
+			}
+			for relPath, winRec := range incWinners {
+				var prevSz, prevCnt int64
+				if m.baseIdx != nil {
+					if bRec, ok, err := m.baseIdx.LookupPath(relPath); err == nil && ok && !bRec.IsDir() {
+						prevSz = bRec.Entry.Size
+						prevCnt = 1
+					}
+				}
+				var newSz, newCnt int64
+				if !winRec.IsDir() {
+					newSz = winRec.Entry.Size
+					newCnt = 1
+				}
+				dSz := newSz - prevSz
+				dCnt := newCnt - prevCnt
+				if dSz != 0 || dCnt != 0 {
+					m.ownRootDelta.size += dSz
+					m.ownRootDelta.count += dCnt
+					addAncestorDelta(m.dirDeltas, relPath, dSz, dCnt)
+				}
+			}
+		}
+
+		m.ownTotalSz = max(0, m.baseRootSz+m.ownRootDelta.size-m.ownShadowRoot.size)
+		m.ownTotalCnt = max(0, m.baseRootCnt+m.ownRootDelta.count-m.ownShadowRoot.count)
+	}
+}
+
+func (t *UnifiedBrowserTree) owningMountIdx(vfsRel string) int {
+	clean := cleanCatalogRelPath(vfsRel)
+	bestIdx := -1
+	bestLen := -1
+	for i := range t.mounts {
+		pfx := t.mounts[i].VFSPrefix
+		if vfsPathHasPrefix(clean, pfx) {
+			if len(pfx) > bestLen {
+				bestLen = len(pfx)
+				bestIdx = i
+			}
+		}
+	}
+	return bestIdx
+}
+
+func (t *UnifiedBrowserTree) vfsSubtreeStats(vfsDirRel string) (int64, uint32) {
+	clean := cleanCatalogRelPath(vfsDirRel)
+	var totalSz int64
+	var totalCnt int64
+
+	ownerIdx := t.owningMountIdx(clean)
+	if ownerIdx >= 0 {
+		m := &t.mounts[ownerIdx]
+		if mntRel, ok := trimVFSPrefix(clean, m.VFSPrefix); ok {
+			sz, cnt := m.ownDirStats(mntRel, 0, 0, false)
+			totalSz += sz
+			totalCnt += cnt
+		}
+	}
+	for i := range t.mounts {
+		if i == ownerIdx {
+			continue
+		}
+		cm := &t.mounts[i]
+		if clean == "" || (cm.VFSPrefix != clean && strings.HasPrefix(cm.VFSPrefix, clean+"/")) {
+			totalSz += cm.ownTotalSz
+			totalCnt += cm.ownTotalCnt
+		}
+	}
+	if totalCnt < 0 {
+		totalCnt = 0
+	}
+	return totalSz, uint32(totalCnt)
+}
+
+func (t *UnifiedBrowserTree) liveChildDirStats(ownerIdx int, mountChildRel string, baseSz int64, baseCnt int64, haveBase bool, childVFS string) (int64, uint32) {
+	var totalSz int64
+	var totalCnt int64
+	if ownerIdx >= 0 {
+		sz, cnt := t.mounts[ownerIdx].ownDirStats(mountChildRel, baseSz, baseCnt, haveBase)
+		totalSz += sz
+		totalCnt += cnt
+	}
+	for i := range t.mounts {
+		if i == ownerIdx {
+			continue
+		}
+		cm := &t.mounts[i]
+		if cm.VFSPrefix != "" && (cm.VFSPrefix == childVFS || strings.HasPrefix(cm.VFSPrefix, childVFS+"/")) {
+			totalSz += cm.ownTotalSz
+			totalCnt += cm.ownTotalCnt
+		}
+	}
+	if totalCnt < 0 {
+		totalCnt = 0
+	}
+	return totalSz, uint32(totalCnt)
 }
 
 // NewUnifiedBrowserTree creates a unified point-in-time browser tree and loads only the top-level root listing.
@@ -2520,41 +3117,40 @@ func NewUnifiedBrowserTree(set *PointInTimeSnapshotSet, showDeleted bool) (*Unif
 	if set == nil {
 		return nil, errors.New("nil point-in-time snapshot set")
 	}
-	cleanMount := filepath.Clean(set.MountPoint)
-	if cleanMount == "" || cleanMount == "." {
+	cleanMount := canonicalMountPoint(set.MountPoint)
+	if set.IsMultiMount() {
 		cleanMount = "/"
 	}
 
-	var rootSz int64
-	var rootCnt uint32
-	for _, idx := range set.LiveIndexes {
-		if idx != nil {
-			sz, cnt := idx.RootStats()
-			if sz > rootSz {
-				rootSz = sz
-			}
-			if cnt > rootCnt {
-				rootCnt = cnt
-			}
-		}
+	t := &UnifiedBrowserTree{
+		Set:         set,
+		ShowDeleted: showDeleted,
+	}
+	t.initMountRuntime()
+
+	rootSz, rootCnt := t.vfsSubtreeStats("")
+	rootSnap := set.Target
+	if rootSnap.Meta.BaseName == "" && len(t.mounts) > 0 {
+		rootSnap = t.mounts[0].Target
+	}
+	if ownerIdx := t.owningMountIdx(""); ownerIdx >= 0 && !set.IsMultiMount() && t.mounts[ownerIdx].Target.Meta.BaseName != "" {
+		rootSnap = t.mounts[ownerIdx].Target
 	}
 
 	root := &BrowserNode{
 		Name:         cleanMount,
 		RelPath:      "",
-		Entry:        CatalogEntry{Type: "d", Mode: 0755, Size: rootSz, Mtime: set.Target.Meta.Timestamp.Unix()},
+		MountPoint:   cleanMount,
+		IsMountRoot:  true,
+		Entry:        CatalogEntry{Type: "d", Mode: 0755, Size: rootSz, Mtime: rootSnap.Meta.Timestamp.Unix()},
 		IsDir:        true,
 		Expanded:     true,
-		SourceSnap:   set.Target,
+		SourceSnap:   rootSnap,
 		Level:        0,
 		SubtreeSize:  rootSz,
 		SubtreeCount: rootCnt,
 	}
-	t := &UnifiedBrowserTree{
-		Set:         set,
-		ShowDeleted: showDeleted,
-		Root:        root,
-	}
+	t.Root = root
 	if err := t.EnsureChildrenLoaded(root); err != nil {
 		return nil, err
 	}
@@ -2564,8 +3160,13 @@ func NewUnifiedBrowserTree(set *PointInTimeSnapshotSet, showDeleted bool) (*Unif
 type mergedChildState struct {
 	rec           indexedEntry
 	sourceSnap    SnapshotRecord
+	mountPoint    string
+	isMountRoot   bool
 	deleted       bool
 	deletedBySnap *SnapshotRecord
+	haveBaseStats bool
+	baseSubSz     int64
+	baseSubCnt    int64
 }
 
 func mergeIndexedChild(cur *mergedChildState, rec indexedEntry, snap SnapshotRecord, deleted bool, delBy *SnapshotRecord) mergedChildState {
@@ -2604,66 +3205,198 @@ func mergeIndexedChild(cur *mergedChildState, rec indexedEntry, snap SnapshotRec
 	return out
 }
 
-func (t *UnifiedBrowserTree) mergeDirChildren(parentRel string, parentNode *BrowserNode) ([]*BrowserNode, error) {
+func (t *UnifiedBrowserTree) mergeDirChildren(vfsParentRel string, parentNode *BrowserNode) ([]*BrowserNode, error) {
+	cleanVFS := cleanCatalogRelPath(vfsParentRel)
 	byName := make(map[string]mergedChildState)
+	mountStubMeta := make(map[string]CatalogEntry)
 
-	if !parentNode.Deleted {
-		for i, snap := range t.Set.LiveChain {
-			if i >= len(t.Set.LiveIndexes) || t.Set.LiveIndexes[i] == nil {
-				continue
+	ownerIdx := t.owningMountIdx(cleanVFS)
+	var ownerMountRel string
+	if ownerIdx >= 0 {
+		m := &t.mounts[ownerIdx]
+		ownerMountRel, _ = trimVFSPrefix(cleanVFS, m.VFSPrefix)
+
+		if !parentNode.Deleted {
+			for i, snap := range m.LiveChain {
+				if i >= len(m.LiveIndexes) || m.LiveIndexes[i] == nil {
+					continue
+				}
+				items, err := m.LiveIndexes[i].ListDir(ownerMountRel)
+				if err != nil {
+					return nil, err
+				}
+				for _, rec := range items {
+					childVFS := joinParentAndName(cleanVFS, rec.Name)
+					if t.owningMountIdx(childVFS) != ownerIdx {
+						if rec.IsDir() && !rec.IsSynthetic() {
+							mountStubMeta[rec.Name] = rec.Entry
+						}
+						continue
+					}
+					var next mergedChildState
+					if existing, ok := byName[rec.Name]; ok {
+						next = mergeIndexedChild(&existing, rec, snap, false, nil)
+					} else {
+						next = mergeIndexedChild(nil, rec, snap, false, nil)
+					}
+					next.mountPoint = m.MountPoint
+					if i == m.baseIdxPos {
+						next.haveBaseStats = true
+						next.baseSubSz = rec.SubtreeSize
+						next.baseSubCnt = int64(rec.SubtreeCount)
+					}
+					byName[rec.Name] = next
+				}
 			}
-			items, err := t.Set.LiveIndexes[i].ListDir(parentRel)
-			if err != nil {
-				return nil, err
-			}
-			for _, rec := range items {
-				if existing, ok := byName[rec.Name]; ok {
-					byName[rec.Name] = mergeIndexedChild(&existing, rec, snap, false, nil)
-				} else {
-					byName[rec.Name] = mergeIndexedChild(nil, rec, snap, false, nil)
+		}
+
+		if t.ShowDeleted || parentNode.Deleted {
+			for eIdx, pChain := range m.PriorChains {
+				if eIdx >= len(m.PriorIndexes) {
+					continue
+				}
+				var delByPtr *SnapshotRecord
+				if eIdx < len(m.PriorDeletedBy) {
+					cp := m.PriorDeletedBy[eIdx]
+					delByPtr = &cp
+				}
+				var epochMap map[string]mergedChildState
+				for sIdx, snap := range pChain {
+					if sIdx >= len(m.PriorIndexes[eIdx]) || m.PriorIndexes[eIdx][sIdx] == nil {
+						continue
+					}
+					items, err := m.PriorIndexes[eIdx][sIdx].ListDir(ownerMountRel)
+					if err != nil {
+						return nil, err
+					}
+					if len(items) == 0 {
+						continue
+					}
+					if epochMap == nil {
+						epochMap = make(map[string]mergedChildState, len(items))
+					}
+					for _, rec := range items {
+						childVFS := joinParentAndName(cleanVFS, rec.Name)
+						if t.owningMountIdx(childVFS) != ownerIdx {
+							continue
+						}
+						var next mergedChildState
+						if existing, ok := epochMap[rec.Name]; ok {
+							next = mergeIndexedChild(&existing, rec, snap, true, delByPtr)
+						} else {
+							next = mergeIndexedChild(nil, rec, snap, true, delByPtr)
+						}
+						next.mountPoint = m.MountPoint
+						epochMap[rec.Name] = next
+					}
+				}
+				for name, st := range epochMap {
+					// Only fill paths absent from the live chain and any newer prior epoch.
+					if _, existsNewer := byName[name]; !existsNewer {
+						byName[name] = st
+					}
 				}
 			}
 		}
 	}
 
-	if t.ShowDeleted || parentNode.Deleted {
-		for eIdx, pChain := range t.Set.PriorChains {
-			if eIdx >= len(t.Set.PriorIndexes) {
+	// Graft direct child mountpoints and synthesize any missing intermediate ancestor directories leading to deeper mounts.
+	if !parentNode.Deleted {
+		for i := range t.mounts {
+			if i == ownerIdx {
 				continue
 			}
-			var delByPtr *SnapshotRecord
-			if eIdx < len(t.Set.PriorDeletedBy) {
-				cp := t.Set.PriorDeletedBy[eIdx]
-				delByPtr = &cp
+			cm := &t.mounts[i]
+			if cm.VFSPrefix == "" {
+				continue
 			}
-			var epochMap map[string]mergedChildState
-			for sIdx, snap := range pChain {
-				if sIdx >= len(t.Set.PriorIndexes[eIdx]) || t.Set.PriorIndexes[eIdx][sIdx] == nil {
-					continue
+			var rem string
+			if cleanVFS == "" {
+				rem = cm.VFSPrefix
+			} else if strings.HasPrefix(cm.VFSPrefix, cleanVFS+"/") {
+				rem = cm.VFSPrefix[len(cleanVFS)+1:]
+			} else {
+				continue
+			}
+			if rem == "" {
+				continue
+			}
+
+			firstSeg := rem
+			directMount := true
+			if slash := strings.IndexByte(rem, '/'); slash >= 0 {
+				firstSeg = rem[:slash]
+				directMount = false
+			}
+			childVFS := joinParentAndName(cleanVFS, firstSeg)
+
+			if directMount {
+				ent := CatalogEntry{
+					Type:  "d",
+					Mode:  0755,
+					Size:  cm.ownTotalSz,
+					Mtime: cm.Target.Meta.Timestamp.Unix(),
+					Path:  childVFS,
 				}
-				items, err := t.Set.PriorIndexes[eIdx][sIdx].ListDir(parentRel)
-				if err != nil {
-					return nil, err
-				}
-				if len(items) == 0 {
-					continue
-				}
-				if epochMap == nil {
-					epochMap = make(map[string]mergedChildState, len(items))
-				}
-				for _, rec := range items {
-					if existing, ok := epochMap[rec.Name]; ok {
-						epochMap[rec.Name] = mergeIndexedChild(&existing, rec, snap, true, delByPtr)
-					} else {
-						epochMap[rec.Name] = mergeIndexedChild(nil, rec, snap, true, delByPtr)
+				if stub, ok := mountStubMeta[firstSeg]; ok {
+					if stub.Mode != 0 {
+						ent.Mode = stub.Mode
+					}
+					ent.UID = stub.UID
+					ent.GID = stub.GID
+					if ent.Mtime == 0 {
+						ent.Mtime = stub.Mtime
 					}
 				}
-			}
-			for name, st := range epochMap {
-				// Only fill paths absent from the live chain and any newer prior epoch.
-				if _, existsNewer := byName[name]; !existsNewer {
-					byName[name] = st
+				subSz, subCnt := t.vfsSubtreeStats(childVFS)
+				byName[firstSeg] = mergedChildState{
+					rec: indexedEntry{
+						Parent:       cleanVFS,
+						Name:         firstSeg,
+						Entry:        ent,
+						Flags:        idxFlagHasChildren,
+						SubtreeSize:  subSz,
+						SubtreeCount: subCnt,
+					},
+					sourceSnap:  cm.Target,
+					mountPoint:  cm.MountPoint,
+					isMountRoot: true,
+					deleted:     false,
 				}
+				continue
+			}
+
+			if existing, ok := byName[firstSeg]; ok && !existing.deleted {
+				existing.rec.Flags |= idxFlagHasChildren
+				if existing.rec.Entry.Type == "" {
+					existing.rec.Entry.Type = "d"
+				}
+				byName[firstSeg] = existing
+				continue
+			}
+
+			subSz, subCnt := t.vfsSubtreeStats(childVFS)
+			mpLabel := "/"
+			if ownerIdx >= 0 {
+				mpLabel = t.mounts[ownerIdx].MountPoint
+			}
+			byName[firstSeg] = mergedChildState{
+				rec: indexedEntry{
+					Parent: cleanVFS,
+					Name:   firstSeg,
+					Entry: CatalogEntry{
+						Type:  "d",
+						Mode:  0755,
+						Mtime: cm.Target.Meta.Timestamp.Unix(),
+						Path:  childVFS,
+					},
+					Flags:        idxFlagSyntheticDir | idxFlagHasChildren,
+					SubtreeSize:  subSz,
+					SubtreeCount: subCnt,
+				},
+				sourceSnap: cm.Target,
+				mountPoint: mpLabel,
+				deleted:    false,
 			}
 		}
 	}
@@ -2671,18 +3404,34 @@ func (t *UnifiedBrowserTree) mergeDirChildren(parentRel string, parentNode *Brow
 	children := make([]*BrowserNode, 0, len(byName))
 	inheritMark := parentNode.Marked
 	for _, st := range byName {
-		isDir := st.rec.IsDir()
+		isDir := st.rec.IsDir() || st.isMountRoot
 		ent := st.rec.Entry
+		childVFS := joinParentAndName(cleanVFS, st.rec.Name)
+		ent.Path = childVFS
 		if isDir {
 			ent.Type = "d"
 		}
+
+		subSz := st.rec.SubtreeSize
+		subCnt := st.rec.SubtreeCount
+		if isDir && !st.deleted {
+			if st.isMountRoot {
+				subSz, subCnt = t.vfsSubtreeStats(childVFS)
+			} else {
+				mountChildRel := joinParentAndName(ownerMountRel, st.rec.Name)
+				subSz, subCnt = t.liveChildDirStats(ownerIdx, mountChildRel, st.baseSubSz, st.baseSubCnt, st.haveBaseStats, childVFS)
+			}
+		}
+
 		childMarked := false
 		if inheritMark && (parentNode.Deleted || !st.deleted) {
 			childMarked = true
 		}
 		children = append(children, &BrowserNode{
 			Name:          st.rec.Name,
-			RelPath:       st.rec.Entry.Path,
+			RelPath:       childVFS,
+			MountPoint:    st.mountPoint,
+			IsMountRoot:   st.isMountRoot,
 			Entry:         ent,
 			IsDir:         isDir,
 			Marked:        childMarked,
@@ -2692,8 +3441,8 @@ func (t *UnifiedBrowserTree) mergeDirChildren(parentRel string, parentNode *Brow
 			DeletedBySnap: st.deletedBySnap,
 			Level:         parentNode.Level + 1,
 			Parent:        parentNode,
-			SubtreeSize:   st.rec.SubtreeSize,
-			SubtreeCount:  st.rec.SubtreeCount,
+			SubtreeSize:   subSz,
+			SubtreeCount:  subCnt,
 		})
 	}
 
@@ -2812,6 +3561,12 @@ func (t *UnifiedBrowserTree) SetMark(node *BrowserNode, mark bool) {
 	if t == nil || node == nil {
 		return
 	}
+	if node != t.Root && node.Parent == nil && node.RelPath != "" {
+		cleanRel := cleanCatalogRelPath(node.RelPath)
+		if located, err := t.LocatePath(cleanRel); err == nil && located != nil && located.RelPath == cleanRel {
+			node = located
+		}
+	}
 	includeDeleted := node.Deleted
 	var applyDown func(n *BrowserNode)
 	applyDown = func(n *BrowserNode) {
@@ -2853,8 +3608,9 @@ func (t *UnifiedBrowserTree) SetMark(node *BrowserNode, mark bool) {
 		if eligibleCnt == 0 {
 			allMarked = false
 		}
-		p.Marked = allMarked
-		p.PartialMark = !allMarked && anyMarked
+		keepDirMark := p.Marked && allMarked
+		p.Marked = keepDirMark
+		p.PartialMark = !keepDirMark && anyMarked
 	}
 	t.syncFilteredMarks()
 }
@@ -2876,8 +3632,7 @@ func (t *UnifiedBrowserTree) ClearMarks() {
 	t.syncFilteredMarks()
 }
 
-// IsPathMarked queries the effective mark state of relPath without materializing unexpanded directories.
-func (t *UnifiedBrowserTree) IsPathMarked(relPath string) (marked bool, partial bool) {
+func (t *UnifiedBrowserTree) isPathMarkedOpts(relPath string, targetDeleted bool) (marked bool, partial bool) {
 	if t == nil || t.Root == nil {
 		return false, false
 	}
@@ -2885,13 +3640,16 @@ func (t *UnifiedBrowserTree) IsPathMarked(relPath string) (marked bool, partial 
 	if clean == "" {
 		return t.Root.Marked, t.Root.PartialMark
 	}
-	if t.Root.Marked {
+	if t.Root.Marked && !targetDeleted {
 		return true, false
 	}
 	parts := strings.Split(clean, "/")
 	cur := t.Root
 	for _, part := range parts {
 		if !cur.ChildrenLoaded {
+			if targetDeleted && !cur.Deleted {
+				return false, false
+			}
 			return cur.Marked, false
 		}
 		var next *BrowserNode
@@ -2905,11 +3663,19 @@ func (t *UnifiedBrowserTree) IsPathMarked(relPath string) (marked bool, partial 
 			return false, false
 		}
 		if next.Marked && !next.ChildrenLoaded {
+			if targetDeleted && !next.Deleted {
+				return false, false
+			}
 			return true, false
 		}
 		cur = next
 	}
 	return cur.Marked, cur.PartialMark
+}
+
+// IsPathMarked queries the effective mark state of relPath without materializing unexpanded directories.
+func (t *UnifiedBrowserTree) IsPathMarked(relPath string) (marked bool, partial bool) {
+	return t.isPathMarkedOpts(relPath, false)
 }
 
 // MarkedSummary returns the item count and aggregate byte size of all marked paths (including collapsed marked dirs).
@@ -3051,7 +3817,7 @@ func (t *UnifiedBrowserTree) syncFilteredMarks() {
 		return
 	}
 	for _, fn := range t.filteredNodes {
-		fn.Marked, fn.PartialMark = t.IsPathMarked(fn.RelPath)
+		fn.Marked, fn.PartialMark = t.isPathMarkedOpts(fn.RelPath, fn.Deleted)
 	}
 }
 
@@ -3059,59 +3825,94 @@ func (t *UnifiedBrowserTree) buildFilteredNodes(filter string) []*BrowserNode {
 	rx, up := compileCatalogFilter(filter)
 	byPath := make(map[string]mergedChildState)
 
-	for i, snap := range t.Set.LiveChain {
-		if i >= len(t.Set.LiveIndexes) || t.Set.LiveIndexes[i] == nil {
-			continue
-		}
-		_ = t.Set.LiveIndexes[i].ScanEntries(false, func(rec indexedEntry) bool {
-			if !matchCompiledCatalogFilter(rec.Entry.Path, rec.Name, rx, up) {
-				return true
-			}
-			if existing, ok := byPath[rec.Entry.Path]; ok {
-				byPath[rec.Entry.Path] = mergeIndexedChild(&existing, rec, snap, false, nil)
-				return true
-			}
-			if len(byPath) >= maxBrowserFilterHits {
-				return true
-			}
-			byPath[rec.Entry.Path] = mergeIndexedChild(nil, rec, snap, false, nil)
-			return true
-		})
-	}
-
-	if t.ShowDeleted {
-		for eIdx, pChain := range t.Set.PriorChains {
-			if eIdx >= len(t.Set.PriorIndexes) {
+	for mIdx := range t.mounts {
+		m := &t.mounts[mIdx]
+		for i, snap := range m.LiveChain {
+			if i >= len(m.LiveIndexes) || m.LiveIndexes[i] == nil {
 				continue
 			}
-			var delByPtr *SnapshotRecord
-			if eIdx < len(t.Set.PriorDeletedBy) {
-				cp := t.Set.PriorDeletedBy[eIdx]
-				delByPtr = &cp
-			}
-			epochHits := make(map[string]mergedChildState)
-			for sIdx, snap := range pChain {
-				if sIdx >= len(t.Set.PriorIndexes[eIdx]) || t.Set.PriorIndexes[eIdx][sIdx] == nil {
+			_ = m.LiveIndexes[i].ScanEntries(false, func(rec indexedEntry) bool {
+				vfsPath := joinVFSPrefix(m.VFSPrefix, rec.Entry.Path)
+				if t.owningMountIdx(vfsPath) != mIdx {
+					return true
+				}
+				if !matchCompiledCatalogFilter(vfsPath, rec.Name, rx, up) &&
+					(vfsPath == rec.Entry.Path || !matchCompiledCatalogFilter(rec.Entry.Path, rec.Name, rx, up)) {
+					return true
+				}
+				recVFS := rec
+				recVFS.Entry.Path = vfsPath
+				if existing, ok := byPath[vfsPath]; ok {
+					next := mergeIndexedChild(&existing, recVFS, snap, false, nil)
+					next.mountPoint = m.MountPoint
+					if i == m.baseIdxPos {
+						next.haveBaseStats = true
+						next.baseSubSz = rec.SubtreeSize
+						next.baseSubCnt = int64(rec.SubtreeCount)
+					}
+					byPath[vfsPath] = next
+					return true
+				}
+				if len(byPath) >= maxBrowserFilterHits {
+					return true
+				}
+				next := mergeIndexedChild(nil, recVFS, snap, false, nil)
+				next.mountPoint = m.MountPoint
+				if i == m.baseIdxPos {
+					next.haveBaseStats = true
+					next.baseSubSz = rec.SubtreeSize
+					next.baseSubCnt = int64(rec.SubtreeCount)
+				}
+				byPath[vfsPath] = next
+				return true
+			})
+		}
+
+		if t.ShowDeleted {
+			for eIdx, pChain := range m.PriorChains {
+				if eIdx >= len(m.PriorIndexes) {
 					continue
 				}
-				_ = t.Set.PriorIndexes[eIdx][sIdx].ScanEntries(false, func(rec indexedEntry) bool {
-					if !matchCompiledCatalogFilter(rec.Entry.Path, rec.Name, rx, up) {
+				var delByPtr *SnapshotRecord
+				if eIdx < len(m.PriorDeletedBy) {
+					cp := m.PriorDeletedBy[eIdx]
+					delByPtr = &cp
+				}
+				epochHits := make(map[string]mergedChildState)
+				for sIdx, snap := range pChain {
+					if sIdx >= len(m.PriorIndexes[eIdx]) || m.PriorIndexes[eIdx][sIdx] == nil {
+						continue
+					}
+					_ = m.PriorIndexes[eIdx][sIdx].ScanEntries(false, func(rec indexedEntry) bool {
+						vfsPath := joinVFSPrefix(m.VFSPrefix, rec.Entry.Path)
+						if t.owningMountIdx(vfsPath) != mIdx {
+							return true
+						}
+						if !matchCompiledCatalogFilter(vfsPath, rec.Name, rx, up) &&
+							(vfsPath == rec.Entry.Path || !matchCompiledCatalogFilter(rec.Entry.Path, rec.Name, rx, up)) {
+							return true
+						}
+						if _, liveExists := byPath[vfsPath]; liveExists {
+							return true
+						}
+						recVFS := rec
+						recVFS.Entry.Path = vfsPath
+						if existing, ok := epochHits[vfsPath]; ok {
+							next := mergeIndexedChild(&existing, recVFS, snap, true, delByPtr)
+							next.mountPoint = m.MountPoint
+							epochHits[vfsPath] = next
+						} else if len(byPath)+len(epochHits) < maxBrowserFilterHits {
+							next := mergeIndexedChild(nil, recVFS, snap, true, delByPtr)
+							next.mountPoint = m.MountPoint
+							epochHits[vfsPath] = next
+						}
 						return true
+					})
+				}
+				for vfsRel, st := range epochHits {
+					if _, exists := byPath[vfsRel]; !exists {
+						byPath[vfsRel] = st
 					}
-					if _, liveExists := byPath[rec.Entry.Path]; liveExists {
-						return true
-					}
-					if existing, ok := epochHits[rec.Entry.Path]; ok {
-						epochHits[rec.Entry.Path] = mergeIndexedChild(&existing, rec, snap, true, delByPtr)
-					} else if len(byPath)+len(epochHits) < maxBrowserFilterHits {
-						epochHits[rec.Entry.Path] = mergeIndexedChild(nil, rec, snap, true, delByPtr)
-					}
-					return true
-				})
-			}
-			for rel, st := range epochHits {
-				if _, exists := byPath[rel]; !exists {
-					byPath[rel] = st
 				}
 			}
 		}
@@ -3124,11 +3925,21 @@ func (t *UnifiedBrowserTree) buildFilteredNodes(filter string) []*BrowserNode {
 		if isDir {
 			ent.Type = "d"
 		}
-		mk, pm := t.IsPathMarked(ent.Path)
+		subSz := st.rec.SubtreeSize
+		subCnt := st.rec.SubtreeCount
+		if isDir && !st.deleted {
+			ownerIdx := t.owningMountIdx(ent.Path)
+			if ownerIdx >= 0 {
+				mntRel, _ := trimVFSPrefix(ent.Path, t.mounts[ownerIdx].VFSPrefix)
+				subSz, subCnt = t.liveChildDirStats(ownerIdx, mntRel, st.baseSubSz, st.baseSubCnt, st.haveBaseStats, ent.Path)
+			}
+		}
+		mk, pm := t.isPathMarkedOpts(ent.Path, st.deleted)
 		lvl := 1 + strings.Count(ent.Path, "/")
 		out = append(out, &BrowserNode{
 			Name:          st.rec.Name,
 			RelPath:       ent.Path,
+			MountPoint:    st.mountPoint,
 			Entry:         ent,
 			IsDir:         isDir,
 			Marked:        mk,
@@ -3138,8 +3949,8 @@ func (t *UnifiedBrowserTree) buildFilteredNodes(filter string) []*BrowserNode {
 			SourceSnap:    st.sourceSnap,
 			DeletedBySnap: st.deletedBySnap,
 			Level:         lvl,
-			SubtreeSize:   st.rec.SubtreeSize,
-			SubtreeCount:  st.rec.SubtreeCount,
+			SubtreeSize:   subSz,
+			SubtreeCount:  subCnt,
 		})
 	}
 	sort.Slice(out, func(i, j int) bool {
@@ -3178,18 +3989,41 @@ func (t *UnifiedBrowserTree) Flatten(filter string) []*BrowserNode {
 	return t.filteredNodes
 }
 
-// PlannedRestoreStep pairs a single chronologically-ordered archive with its required selective paths.
+// PlannedRestoreStep pairs a single chronologically-ordered mount archive with its mount-relative selective paths.
 type PlannedRestoreStep struct {
+	MountPoint   string
+	VFSPrefix    string
 	Snapshot     SnapshotRecord
 	MarkedPaths  []string
 	FullSnapshot bool
 }
 
-// ResolveUnifiedRestorePlan maps UI selections in the UnifiedBrowserTree to the minimal chronological
-// archive sequence required to restore those exact file/directory versions at target date T:
-//   - Non-directory leaf files dispatch ONLY their single winning SourceSnap archive.
-//   - Directories dispatch only the L0..Lk chain archives whose verified CatalogIndex contains matching paths.
-//   - rawSingleArchive ('X') forces extraction strictly from tree.Set.Target without baseline synthesis.
+func sortPlannedRestoreSteps(steps []PlannedRestoreStep) {
+	sort.Slice(steps, func(i, j int) bool {
+		di, dj := vfsMountDepth(steps[i].MountPoint), vfsMountDepth(steps[j].MountPoint)
+		if di != dj {
+			return di < dj
+		}
+		if steps[i].MountPoint != steps[j].MountPoint {
+			return steps[i].MountPoint < steps[j].MountPoint
+		}
+		ti, tj := steps[i].Snapshot.Meta.Timestamp, steps[j].Snapshot.Meta.Timestamp
+		if !ti.Equal(tj) {
+			return ti.Before(tj)
+		}
+		if steps[i].Snapshot.Meta.Level != steps[j].Snapshot.Meta.Level {
+			return steps[i].Snapshot.Meta.Level < steps[j].Snapshot.Meta.Level
+		}
+		return steps[i].Snapshot.Meta.BaseName < steps[j].Snapshot.Meta.BaseName
+	})
+}
+
+// ResolveUnifiedRestorePlan maps UI selections in the UnifiedBrowserTree to the minimal mount-depth-ordered,
+// chronological archive sequence required to restore those exact file/directory versions at target date T:
+//   - Non-directory leaf files dispatch ONLY their single winning SourceSnap archive on their owning mount.
+//   - Directories dispatch only the L0..Lk chain archives on their owning mount whose verified CatalogIndex matches,
+//     plus FullSnapshot chains on any nested child mounts covered beneath a marked directory.
+//   - rawSingleArchive ('X') forces extraction strictly from each selected mount's active target archive.
 func ResolveUnifiedRestorePlan(
 	tree *UnifiedBrowserTree,
 	fallbackNode *BrowserNode,
@@ -3197,6 +4031,12 @@ func ResolveUnifiedRestorePlan(
 ) (steps []PlannedRestoreStep, allPaths []string, fullRestore bool, err error) {
 	if tree == nil || tree.Set == nil {
 		return nil, nil, false, errors.New("no snapshot catalog loaded")
+	}
+	if len(tree.mounts) == 0 {
+		tree.initMountRuntime()
+	}
+	if len(tree.mounts) == 0 {
+		return nil, nil, false, errors.New("no snapshot mount loaded")
 	}
 
 	nodes, fullSnap := tree.EffectiveMarkedNodes()
@@ -3216,87 +4056,152 @@ func ResolveUnifiedRestorePlan(
 		return nil, nil, false, errors.New("select or mark at least one path to restore")
 	}
 
-	if rawSingleArchive {
-		if fullSnap {
-			return []PlannedRestoreStep{{
-				Snapshot:     tree.Set.Target,
-				FullSnapshot: true,
-			}}, nil, true, nil
-		}
-		rawPaths := make([]string, 0, len(nodes))
-		for _, n := range nodes {
-			if n.Deleted {
-				return nil, nil, false, fmt.Errorf("path %q is deleted at %s (press 'x' to recover from %s)",
-					n.RelPath, tree.Set.Target.Meta.BaseName, n.SourceSnap.Meta.BaseName)
-			}
-			rawPaths = append(rawPaths, n.RelPath)
-		}
-		norm, nErr := NormalizeRestorePaths(rawPaths)
-		if nErr != nil {
-			return nil, nil, false, nErr
-		}
-		return []PlannedRestoreStep{{
-			Snapshot:    tree.Set.Target,
-			MarkedPaths: norm,
-		}}, norm, false, nil
-	}
-
 	if fullSnap {
-		chain := tree.Set.LiveChain
-		if len(chain) == 0 {
-			chain = []SnapshotRecord{tree.Set.Target}
-		}
-		out := make([]PlannedRestoreStep, len(chain))
-		for i, sn := range chain {
-			out[i] = PlannedRestoreStep{
-				Snapshot:     sn,
-				FullSnapshot: true,
+		var out []PlannedRestoreStep
+		for i := range tree.mounts {
+			m := &tree.mounts[i]
+			if rawSingleArchive {
+				out = append(out, PlannedRestoreStep{
+					MountPoint:   m.MountPoint,
+					VFSPrefix:    m.VFSPrefix,
+					Snapshot:     m.Target,
+					FullSnapshot: true,
+				})
+				continue
+			}
+			chain := m.LiveChain
+			if len(chain) == 0 {
+				chain = []SnapshotRecord{m.Target}
+			}
+			for _, sn := range chain {
+				out = append(out, PlannedRestoreStep{
+					MountPoint:   m.MountPoint,
+					VFSPrefix:    m.VFSPrefix,
+					Snapshot:     sn,
+					FullSnapshot: true,
+				})
 			}
 		}
+		sortPlannedRestoreSteps(out)
 		return out, nil, true, nil
 	}
 
 	byBase := make(map[string]*PlannedRestoreStep)
-	addArchivePath := func(sn SnapshotRecord, rel string) {
+	addFullMount := func(m *mountRuntimeState) {
+		if rawSingleArchive {
+			st, ok := byBase[m.Target.Meta.BaseName]
+			if !ok {
+				st = &PlannedRestoreStep{
+					MountPoint: m.MountPoint,
+					VFSPrefix:  m.VFSPrefix,
+					Snapshot:   m.Target,
+				}
+				byBase[m.Target.Meta.BaseName] = st
+			}
+			st.FullSnapshot = true
+			st.MarkedPaths = nil
+			return
+		}
+		chain := m.LiveChain
+		if len(chain) == 0 {
+			chain = []SnapshotRecord{m.Target}
+		}
+		for _, sn := range chain {
+			st, ok := byBase[sn.Meta.BaseName]
+			if !ok {
+				st = &PlannedRestoreStep{
+					MountPoint: m.MountPoint,
+					VFSPrefix:  m.VFSPrefix,
+					Snapshot:   sn,
+				}
+				byBase[sn.Meta.BaseName] = st
+			}
+			st.FullSnapshot = true
+			st.MarkedPaths = nil
+		}
+	}
+	addArchivePath := func(m *mountRuntimeState, sn SnapshotRecord, mountRel string) {
 		st, ok := byBase[sn.Meta.BaseName]
 		if !ok {
-			st = &PlannedRestoreStep{Snapshot: sn}
+			st = &PlannedRestoreStep{
+				MountPoint: m.MountPoint,
+				VFSPrefix:  m.VFSPrefix,
+				Snapshot:   sn,
+			}
 			byBase[sn.Meta.BaseName] = st
 		}
-		st.MarkedPaths = append(st.MarkedPaths, rel)
+		if st.FullSnapshot {
+			return
+		}
+		st.MarkedPaths = append(st.MarkedPaths, mountRel)
 	}
 
 	rawTopPaths := make([]string, 0, len(nodes))
 	for _, n := range nodes {
-		if n.RelPath == "" {
+		vfsRel := cleanCatalogRelPath(n.RelPath)
+		if vfsRel == "" {
 			continue
 		}
-		rawTopPaths = append(rawTopPaths, n.RelPath)
+		rawTopPaths = append(rawTopPaths, vfsRel)
+
+		coveredChildMount := false
+		if n.IsDir && !n.Deleted {
+			for i := range tree.mounts {
+				cm := &tree.mounts[i]
+				if cm.VFSPrefix != "" && (cm.VFSPrefix == vfsRel || strings.HasPrefix(cm.VFSPrefix, vfsRel+"/")) {
+					addFullMount(cm)
+					coveredChildMount = true
+				}
+			}
+		}
+
+		ownerIdx := tree.owningMountIdx(vfsRel)
+		if ownerIdx < 0 {
+			continue
+		}
+		m := &tree.mounts[ownerIdx]
+		mntRel, ok := trimVFSPrefix(vfsRel, m.VFSPrefix)
+		if !ok || mntRel == "" {
+			if !coveredChildMount {
+				addFullMount(m)
+			}
+			continue
+		}
+
+		if rawSingleArchive {
+			if n.Deleted {
+				return nil, nil, false, fmt.Errorf("path %q is deleted at %s (press 'x' to recover from %s)",
+					n.RelPath, m.Target.Meta.BaseName, n.SourceSnap.Meta.BaseName)
+			}
+			addArchivePath(m, m.Target, mntRel)
+			continue
+		}
+
 		if !n.IsDir {
 			src := n.SourceSnap
 			if src.Meta.BaseName == "" {
-				src = tree.Set.Target
+				src = m.Target
 			}
-			addArchivePath(src, n.RelPath)
+			addArchivePath(m, src, mntRel)
 			continue
 		}
 
-		// Directory subtree: resolve across its epoch's L0..Lk chain up to SourceSnap/Target.
+		// Directory subtree on mount m: resolve across m's epoch L0..Lk chain up to SourceSnap/Target.
 		var chainSnaps []SnapshotRecord
 		var chainIdxs []*CatalogIndex
-		maxTS := tree.Set.Target.Meta.Timestamp
+		maxTS := m.Target.Meta.Timestamp
 
 		if !n.Deleted {
-			chainSnaps = tree.Set.LiveChain
-			chainIdxs = tree.Set.LiveIndexes
+			chainSnaps = m.LiveChain
+			chainIdxs = m.LiveIndexes
 		} else {
 			maxTS = n.SourceSnap.Meta.Timestamp
-			for eIdx, pChain := range tree.Set.PriorChains {
+			for eIdx, pChain := range m.PriorChains {
 				for _, ps := range pChain {
 					if ps.Meta.BaseName == n.SourceSnap.Meta.BaseName {
 						chainSnaps = pChain
-						if eIdx < len(tree.Set.PriorIndexes) {
-							chainIdxs = tree.Set.PriorIndexes[eIdx]
+						if eIdx < len(m.PriorIndexes) {
+							chainIdxs = m.PriorIndexes[eIdx]
 						}
 						break
 					}
@@ -3316,16 +4221,17 @@ func ResolveUnifiedRestorePlan(
 				continue
 			}
 			if i < len(chainIdxs) && chainIdxs[i] != nil {
-				has, hErr := chainIdxs[i].HasPathOrDescendant(n.RelPath)
+				has, hErr := chainIdxs[i].HasPathOrDescendant(mntRel)
 				if hErr == nil && !has {
 					continue
 				}
 			}
-			addArchivePath(sn, n.RelPath)
+			addArchivePath(m, sn, mntRel)
 			matchedAny = true
 		}
-		if !matchedAny && n.SourceSnap.Meta.BaseName != "" {
-			addArchivePath(n.SourceSnap, n.RelPath)
+		if !matchedAny && !coveredChildMount && n.SourceSnap.Meta.BaseName != "" &&
+			(m.Target.Meta.MountSlug == "" || n.SourceSnap.Meta.MountSlug == m.Target.Meta.MountSlug) {
+			addArchivePath(m, n.SourceSnap, mntRel)
 		}
 	}
 
@@ -3336,6 +4242,11 @@ func ResolveUnifiedRestorePlan(
 
 	steps = make([]PlannedRestoreStep, 0, len(byBase))
 	for _, st := range byBase {
+		if st.FullSnapshot {
+			st.MarkedPaths = nil
+			steps = append(steps, *st)
+			continue
+		}
 		normStep, sErr := NormalizeRestorePaths(st.MarkedPaths)
 		if sErr != nil {
 			return nil, nil, false, sErr
@@ -3347,17 +4258,7 @@ func ResolveUnifiedRestorePlan(
 		steps = append(steps, *st)
 	}
 
-	sort.Slice(steps, func(i, j int) bool {
-		ti, tj := steps[i].Snapshot.Meta.Timestamp, steps[j].Snapshot.Meta.Timestamp
-		if !ti.Equal(tj) {
-			return ti.Before(tj)
-		}
-		if steps[i].Snapshot.Meta.Level != steps[j].Snapshot.Meta.Level {
-			return steps[i].Snapshot.Meta.Level < steps[j].Snapshot.Meta.Level
-		}
-		return steps[i].Snapshot.Meta.BaseName < steps[j].Snapshot.Meta.BaseName
-	})
-
+	sortPlannedRestoreSteps(steps)
 	if len(steps) == 0 {
 		return nil, nil, false, errors.New("no matching archive found for selected paths")
 	}

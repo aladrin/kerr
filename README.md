@@ -1,11 +1,11 @@
 ![kerr](screenshot.png)
 # Kerr
 
-**Kerr** is a single-binary, zero-CGO command-line utility and 4-view restore-first interactive terminal UI for incremental backups, distributed peer escrow, and selective local or cross-peer restores across BSD, illumos, Linux, and Plan 9 (9front) systems. It compresses, encrypts, and authenticates native OS filesystem dumps and atomic snapshots in a single pass—streaming simultaneously to **up to 2 targets** across Amazon S3 `DEEP_ARCHIVE`, local disks / OS-mounted NFS, CIFS, & 9P shares, remote SSH hosts, and Explicit FTPS servers.
+**Kerr** is a single-binary, zero-CGO command-line utility and 4-view restore-first interactive terminal UI for incremental backups, distributed peer escrow, and selective local or cross-peer restores across BSD, illumos, Linux, and Plan 9 (9front) systems. It compresses, encrypts, and authenticates native OS filesystem dumps and atomic snapshots in a single pass—streaming simultaneously to **up to 2 targets** across Amazon S3 `DEEP_ARCHIVE`, local disks / OS-mounted NFS, CIFS, & 9P shares, remote SSH hosts, and Explicit FTPS servers. For recovery, Kerr merges each filesystem's `L0 -> L1 -> ... -> Ln` full and incremental snapshot catalogs and grafts all backed-up host mountpoints (`/`, `/var`, `/home`, `/boot/efi`, etc.) into a single unified `/` point-in-time restore tree.
 
 ### Supported Platforms & Filesystems
 
-- **OpenBSD (`openbsd`):** `ffs` (FFS1 / FFS2) + built-in cross-OS `PAX` archive restore
+- **OpenBSD (`openbsd`):** `ffs` (FFS1 / FFS2 via native base `/sbin/dump` & `/sbin/restore`)
 - **FreeBSD (`freebsd`):** `ufs` (UFS1 / UFS2), `zfs` (OpenZFS)
 - **NetBSD (`netbsd`):** `ffs` (FFSv1 / FFSv2), `zfs` (ZFS)
 - **DragonFly BSD (`dragonfly`):** `hammer2`, `ufs` (UFS1)
@@ -30,7 +30,7 @@ See [ROADMAP.md](ROADMAP.md) for more details (including explicit non-goals such
 ### Key Architecture & Features
 
 - **Security First:** Applies end-to-end encryption using pure-Go `zstd`, `ChaCha20` (`PBKDF2-HMAC-SHA256` with 100,000 iterations via `fd:3` on POSIX SSL hosts, plus universal built-in `GoChaCha20` cross-dialect decryption across all 7 OSes), and domain-bound `HMAC-SHA256` authentication records (`KERR-V2`). Everything is encrypted and authenticated before leaving the host, and full-archive `HMAC-SHA256` is verified in staging before any restored file touches live paths.
-- **Restore-First Unified Point-in-Time Browser (`KERRIDX1`):** Opens directly into the merged `L0 -> L1 -> ... -> Ln` filesystem tree for `/` at the latest capture date—surfacing unmodified `L0` baseline files on incremental dates, tracking real per-inode archive captures (`v`), optionally diffing prior `L0` epochs to recover deleted `[DEL]` files (`.`), and planning minimal chronological archive restores automatically (`x`). Backed by 16 KiB-paged `KERRIDX1` (`_list.idx`) binary indexes (`O(log B)` `pread`), keeping in-RAM overhead to tens of KiB per catalog even across multi-million-inode filesystems.
+- **Restore-First Unified Host VFS & Point-in-Time Browser (`KERRIDX1`):** Merges both incremental snapshot chains and separate host mountpoints into a single unified `/` restore tree at any chosen capture date (`Mount: ALL (N)`): within each mount, Kerr merges the `L0 -> L1 -> ... -> Ln` full and incremental catalogs so unmodified `L0` baseline files and newer incremental changes appear together; across mounts, Kerr coalesces staggered multi-mount cron dumps and grafts every active filesystem (`/`, `/var`, `/home`, `/boot/efi`, etc.) into `/`—rolling child mount byte sizes and file counts up onto mountpoint directories, tracking per-mount inode archive captures (`v`), optionally diffing prior `L0` epochs to recover deleted `[DEL]` files (`.`), and planning mount-depth-ordered minimal chronological archive restores automatically (`x`). Backed by 16 KiB-paged `KERRIDX1` (`_list.idx`) binary indexes (`O(log B)` `pread`), keeping in-RAM overhead to tens of KiB per catalog even across multi-million-inode filesystems.
 - **Distributed SSH Peer Pool & Hybrid Escrow (`sealed` / `unlocked`):** Peers synchronize host capabilities and encrypted `.escrow` bundles (`{client}.key` + optional S3/FTPS target secrets) over on-demand `ssh <peer> kerr --peer-stdio` with **zero listening daemons**. Each host chooses `"sealed"` (PBKDF2-100k Pool Escrow Passphrase with live rotation via `--peer-passwd` / TUI View 4) or `"unlocked"` (`0400` `pool.key`), and bounds inbound remote access via 3-tier `peer_access` (`"escrow_only"`, `"sandbox"` default, or `"full"`).
 - **3-Role Cross-Peer Recovery (`Controller -> Origin -> Destination`):** Browse any online or offline Origin (`O`) from any Controller (`C`) and dispatch restores back to `O`, locally to `self`, or onto any compatible standby peer (`D`), with automatic cross-OS extractor grouping, distro-specific missing-package hints, detached `--run-job` workers (surviving dropped SSH sessions), and self-wiping `0600` `{job_id}.lease` wrappers for multi-hour cron (`kerr -J`) Glacier thaws.
 - **Simultaneous Dual-Target Fan-Out (Max 2 Targets):** Compresses and encrypts the dump stream **once**, fanning ciphertext out concurrently across up to **2 configured targets** (`s3`, `local` / NFS / CIFS / 9P, `ssh`, `ftps`/`ftp`) under a dedicated `kerr/<client>/` target namespace with strict atomic rollback so partial uploads never commit.
@@ -43,7 +43,7 @@ See [ROADMAP.md](ROADMAP.md) for more details (including explicit non-goals such
 ### Terminal Interface Layout
 
 The interactive terminal UI is organized into four restore-focused views (plus an on-demand **Archive Inventory** sub-view via `i` and an **About Kerr** dialog via `?`):
-1. **Snapshot Browser (`1/4`, Default):** Automatically selects the highest-ranked `READY` target and opens the newest merged `L0..Ln` point-in-time tree for `/` on launch and peer switches (`h`). Step across dates (`[` / `]`), inspect real archive capture events per inode (`v`), toggle historical deleted `[DEL]` entries (`.`), switch mounts (`M` / `1`–`9`), pick any compatible Restore Destination peer (`d`) with package-install guidance, mark files or subtrees (`Space`), dispatch smart minimal-chain restores (`x`), or press `i` to inspect raw archive sizes, target slots (`g`), and snapshot deletion (`D`).
+1. **Snapshot Browser (`1/4`, Default):** Automatically selects the highest-ranked `READY` target and opens the newest unified host VFS (`Mount: ALL (N)`) grafting all active mounts' merged `L0..Ln` trees into `/` on launch and peer switches (`h`). Step across coalesced host capture dates (`[` / `]`), inspect per-mount archive capture events per inode (`v`), toggle historical deleted `[DEL]` entries (`.`), toggle between `ALL` and single-mount focus (`0` / `1`–`9` / `M`), pick any compatible Restore Destination peer (`d`) with multi-mount package-install guidance, mark files or subtrees across mounts (`Space`), dispatch mount-ordered smart minimal-chain restores (`x`), or press `i` to inspect raw archive sizes, target slots (`g`), and snapshot deletion (`D`).
 2. **Jobs & Glacier Monitor (`2/4`):** Monitor local or remote peer (`h`) restore workers, dependent `L0 -> Ln` chain jobs, and thawing Glacier jobs; retry failed runs (`R`) or cancel active workers (`C`) with automatic staging and `.lease` cleanup.
 3. **Targets & System Config (`3/4`):** Configure Target Slot 1 and Target Slot 2 (`s3`, `local`, `ssh`, `ftps`/`ftp`), keyfiles, and run live cryptographic and target connectivity self-tests.
 4. **Peer Pool & Escrow (`4/4`):** Manage local `peer_trust_mode` (`sealed` / `unlocked`), `escrow_target_secrets`, and 3-tier `peer_access` (`escrow_only` / `sandbox` / `full`), rotate the Pool Escrow Passphrase (`p`), generate Ed25519 peer SSH keys & view `_kerr` onboarding snippets (`k`), pin SSH host-key `SHA256` fingerprints, and enroll/probe/sync/unseal pool peers.
@@ -58,7 +58,7 @@ Because Kerr wraps standard OS streams and ciphers, you do not need the `kerr` b
 
 ### OpenBSD
 Kerr requires **zero third-party packages or ports at runtime** on OpenBSD—only standard base utilities:
-- **Supported Filesystems:** `ffs` (FFS1 / FFS2) via base `/sbin/dump` and `/sbin/restore` (plus built-in pure-Go `PAX` extraction for cross-OS `NEW_PATH` restores of ZFS, Btrfs, HAMMER2, NILFS2, CephFS, Linux `vfat`, and Plan 9 GEFS snapshots)
+- **Supported Filesystems:** `ffs` (FFS1 / FFS2) via native base `/sbin/dump` and `/sbin/restore` (an OpenBSD host can also act as a cross-OS `NEW_PATH` / `sandbox` restore destination to salvage foreign peers' ZFS, Btrfs, HAMMER2, NILFS2, CephFS, Linux `vfat`, and Plan 9 GEFS `PAX` snapshots using Kerr's built-in pure-Go `PAX` extractor with zero extra packages)
 - **SSL / Crypto Engine:** OpenBSD base **LibreSSL** (`/usr/bin/openssl`, `-chacha`), plus built-in `GoChaCha20` fallback for foreign `-chacha20` catalogs/archives
 - **SSH Target & Peer Client:** OpenBSD base **OpenSSH** (`/usr/bin/ssh`, `/usr/bin/doas`)
 - **Dump State:** `/etc/dumpdates`
@@ -296,7 +296,7 @@ On FreeBSD, NetBSD, illumos, and Linux, Kerr works immediately with system OpenS
 
 ```sh
 LIBRESSL_VER="4.4.0"
-curl -LO "[https://ftp.openbsd.org/pub/OpenBSD/LibreSSL/libressl-$](https://ftp.openbsd.org/pub/OpenBSD/LibreSSL/libressl-$){LIBRESSL_VER}.tar.gz"
+curl -LO "https://ftp.openbsd.org/pub/OpenBSD/LibreSSL/libressl-${LIBRESSL_VER}.tar.gz"
 tar xzf "libressl-${LIBRESSL_VER}.tar.gz"
 cd "libressl-${LIBRESSL_VER}"
 
@@ -566,19 +566,19 @@ Add tiered backup schedules and staggered periodic restore/escrow maintenance to
 ### Interactive Terminal UI (`kerr` or `kerr -u`)
 
 - **Global Keys**: `Left` / `Right` arrows (or `Tab`) switch across the **4 views**; `?` opens **About Kerr**; `q` or `Ctrl+C` exits cleanly (wiping any unsealed foreign peer keys from RAM).
-- **View 1 — Snapshot Browser & Point-in-Time Time-Travel (`1/4`, Default Startup View)**:
-  - `[` and `]` (or `<` / `>`): Step **older** (`[`) or **newer** (`]`) across capture dates while preserving expanded directories, marks, and path anchor across merged `L0..Ln` trees.
-  - `v`: Open the **Inode Capture History & Date Picker** modal (defaults to **`CAPTURES ONLY`** listing only archives that actually backed up or deleted the selected path; press **`a`** inside the modal to toggle all mountpoint dates, or `Enter` to jump the browser to that date).
+- **View 1 — Snapshot Browser & Point-in-Time Time-Travel (`1/4`, Default Startup View)**: Renders all backed-up host mountpoints and each mount's merged `L0 -> L1 -> ... -> Ln` full + incremental snapshot chain as a single unified `/` restore tree by default (`Mount: ALL (N)`):
+  - `[` and `]` (or `<` / `>`): Step **older** (`[`) or **newer** (`]`) across coalesced host capture dates in `ALL` mode (or single-mount dates when focused on one mount) while preserving expanded directories, marks, and path anchor across merged `L0..Ln` trees.
+  - `v`: Open the **Inode Capture History & Date Picker** modal routed automatically to the selected node's owning mount (defaults to **`CAPTURES ONLY`** listing only archives on that mount that actually backed up or deleted the selected path; press **`a`** inside the modal to toggle all mountpoint dates, or `Enter` to jump the browser to that date).
   - `.`: Toggle historical **`[DEL]`** entries diffed from prior `L0` baselines (marking a live directory deliberately leaves `[DEL]` children unmarked unless marked explicitly).
-  - `M` / `1`–`9`: Cycle (`M`) or jump directly (`1`–`9`) across backed-up mountpoints for the active Origin.
-  - `h` / `d`: Switch **Origin (`O`)** (`h`, auto-selecting the highest-ranked `READY` target) or open the **Restore Destination (`D`) Picker** (`d`) with compatibility badges and package-install hints (`r` re-probes a peer after package install).
-  - `Space` / `Enter` / `u`: Expand/collapse directories (`Enter`), mark/unmark files or directory subtrees (`Space`, or `Enter` on a file), and clear all marks (`u`).
-  - `/`: Regex or substring stream-filter across the merged `L0..Ln` catalog chain (`Enter` expands and jumps to the selected match in the directory tree; `Esc` clears).
+  - `0` / `1`–`9` / `M`: Return to `ALL` unified host VFS (`0`), toggle focus onto a specific backed-up mountpoint (`1`–`9`; pressing the active digit again returns to `ALL`), or cycle `ALL -> mount 1 -> ... -> ALL` (`M`).
+  - `h` / `d`: Switch **Origin (`O`)** (`h`, auto-selecting the highest-ranked `READY` target) or open the **Restore Destination (`D`) Picker** (`d`) with multi-mount compatibility badges and package-install hints (`r` re-probes a peer after package install).
+  - `Space` / `Enter` / `u`: Expand/collapse directories (`Enter`), mark/unmark files or directory subtrees across grafted mounts (`Space`, or `Enter` on a file), and clear all marks (`u`).
+  - `/`: Regex or substring stream-filter across all active mounts in the merged `L0..Ln` VFS (`Enter` expands and jumps to the selected match in the directory tree; `Esc` clears).
   - `m` / `o`: Switch **OVERWRITE** / **NEW_PATH** mode (automatically locked to `NEW_PATH` when `D != O` or `D` uses `sandbox` mode; `o` sets destination path/suffix).
   - `g`: Cycle restore source preference between **`AUTO`** (highest-ranked `READY` target, `config.json` order breaks ties), **`T1`**, and **`T2`**.
-  - `t` / `T`: Toggle default Glacier tier (`Bulk` / `Standard`) or submit thaw requests for any frozen archive in the active `L0..Ln` chain (`T`).
-  - `p` / `r`: Pre-index and verify all catalogs for the active mountpoint (`p`) or refresh the Origin snapshot inventory (`r`).
-  - `x` / `X`: Dispatch detached, HMAC-verified **smart restore** (`x` — extracts untouched baseline files directly from `L0`, deleted `[DEL]` files from their last surviving archive, or directories across only the `L0..Lk` chain archives containing matching paths via dependent ordered jobs) or **raw single-archive override** (`X` — extracts strictly from the currently displayed date's single archive without baseline synthesis).
+  - `t` / `T`: Toggle default Glacier tier (`Bulk` / `Standard`) or submit thaw requests for any frozen archive across all active mounts' `L0..Ln` chains (`T`).
+  - `p` / `r`: Pre-index and verify all catalogs across active mountpoints (`p`) or refresh the Origin snapshot inventory (`r`).
+  - `x` / `X`: Dispatch detached, HMAC-verified **smart restore** (`x` — plans mount-depth-ordered chronological jobs across all marked mounts, extracting untouched baseline files directly from `L0`, deleted `[DEL]` files from their last surviving archive, or directories across only the `L0..Lk` chain archives containing matching paths, preserving per-mount subpaths in `NEW_PATH` / `SANDBOX` directories and staging inside each mount on `OVERWRITE` so atomic renames never cross `EXDEV` boundaries) or **raw single-archive override** (`X` — extracts strictly from each selected mount's active target archive without baseline synthesis).
   - `i`: Toggle the **Archive Inventory (`SNAPSHOT BROWSER :: ARCHIVES`)** sub-view (`i` or `Esc` returns to the file tree; inside `i`: `g` cycles Target Slot 1 / Slot 2 inventory, `1`–`9`/`0` filters mounts, `T` thaws a single archive, `D` deletes a snapshot bundle with `y` confirmation, and `Enter` opens that date in the browser).
 - **View 2 — Jobs & Glacier Monitor (`2/4`)**:
   - `h`: Switch monitored job queue between `self` and any remote Destination peer.
