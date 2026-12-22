@@ -1,5 +1,16 @@
-![kerr](screenshot.png)
-# Kerr
+<p align="center"><img src="kerr.png" alt="Kerr" width="680"></p>
+
+<h1 align="center">Kerr</h1>
+
+<p align="center">
+  <strong>Zero-CGO, single-binary incremental backup, distributed peer escrow, and 4-view restore-first TUI across BSD, illumos, Linux, and Plan 9 (9front).</strong>
+</p>
+
+<p align="center"><img src="screenshot.png" alt="Kerr TUI Screenshot"></p>
+
+---
+
+## Overview
 
 **Kerr** is a single-binary, zero-CGO command-line utility and 4-view restore-first interactive terminal UI for incremental backups, distributed peer escrow, and selective local or cross-peer restores across BSD, illumos, Linux, and Plan 9 (9front) systems. It compresses, encrypts, and authenticates native OS filesystem dumps and atomic snapshots in a single pass—streaming simultaneously to **up to 2 targets** across Amazon S3 `DEEP_ARCHIVE`, local disks / OS-mounted NFS, CIFS, & 9P shares, remote SSH hosts, and Explicit FTPS servers. For recovery, Kerr merges each filesystem's `L0 -> L1 -> ... -> Ln` full and incremental snapshot catalogs and grafts all backed-up host mountpoints (`/`, `/var`, `/home`, `/boot/efi`, etc.) into a single unified `/` point-in-time restore tree.
 
