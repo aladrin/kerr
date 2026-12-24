@@ -376,30 +376,32 @@ func (t TargetConfig) DisplayURI(client string) string {
 // Config holds persistent target definitions (max 2), SSL/cryptographic settings, peer escrow policy, and local OS paths.
 // Legacy top-level S3 fields remain supported and auto-migrate into Targets[0] when "targets" is omitted.
 type Config struct {
-	Targets             []TargetConfig `json:"targets,omitempty"`
-	Bucket              string         `json:"bucket,omitempty"`
-	Region              string         `json:"region,omitempty"`
-	Endpoint            string         `json:"endpoint,omitempty"`
-	ForcePathStyle      bool           `json:"force_path_style,omitempty"`
-	AWSProfile          string         `json:"aws_profile,omitempty"`
-	AccessKeyID         string         `json:"access_key_id,omitempty"`
-	SecretAccessKey     string         `json:"secret_access_key,omitempty"`
-	Client              string         `json:"client"`
-	KeyPath             string         `json:"key_path"`
-	DefaultTier         string         `json:"default_tier"`
-	OpenSSLBin          string         `json:"openssl_bin,omitempty"`
-	LDLibraryPath       string         `json:"ld_library_path,omitempty"`
-	DumpDatesFile       string         `json:"dumpdates_file,omitempty"`
-	PeerTrustMode       string         `json:"peer_trust_mode,omitempty"`       // sealed (default) | unlocked
-	EscrowTargetSecrets *bool          `json:"escrow_target_secrets,omitempty"` // nil or true = bundle S3/FTPS secrets in .escrow
-	PeerAccess          string         `json:"peer_access,omitempty"`           // escrow_only | sandbox (default) | full
-	PeerRestoreRoot     string         `json:"peer_restore_root,omitempty"`     // sandbox restore root (default <db_dir>/restores)
-	PeerSSHKey          string         `json:"peer_ssh_key,omitempty"`          // optional SSH key for peer RPC
-	ConfigDir           string         `json:"config_dir"`
-	DBDir               string         `json:"db_dir"`
-	LockFile            string         `json:"lock_file"`
-	LockWaitSeconds     *int           `json:"lock_wait_seconds,omitempty"`
-	LogFile             string         `json:"log_file"`
+	Targets               []TargetConfig `json:"targets,omitempty"`
+	Bucket                string         `json:"bucket,omitempty"`
+	Region                string         `json:"region,omitempty"`
+	Endpoint              string         `json:"endpoint,omitempty"`
+	ForcePathStyle        bool           `json:"force_path_style,omitempty"`
+	AWSProfile            string         `json:"aws_profile,omitempty"`
+	AccessKeyID           string         `json:"access_key_id,omitempty"`
+	SecretAccessKey       string         `json:"secret_access_key,omitempty"`
+	Client                string         `json:"client"`
+	KeyPath               string         `json:"key_path"`
+	P2PKeyPath            string         `json:"p2p_key_path,omitempty"` // optional 0400 P2P hybrid KEM/sig keyfile path
+	DefaultTier           string         `json:"default_tier"`
+	OpenSSLBin            string         `json:"openssl_bin,omitempty"`
+	LDLibraryPath         string         `json:"ld_library_path,omitempty"`
+	DumpDatesFile         string         `json:"dumpdates_file,omitempty"`
+	PeerTrustMode         string         `json:"peer_trust_mode,omitempty"`           // sealed (default) | unlocked
+	EscrowTargetSecrets   *bool          `json:"escrow_target_secrets,omitempty"`     // nil or true = bundle S3/FTPS secrets in .escrow
+	PeerPQAllowECFallback *bool          `json:"peer_pq_allow_ec_fallback,omitempty"` // nil or true = allow X25519/Ed25519 fallback for legacy EC peers
+	PeerAccess            string         `json:"peer_access,omitempty"`               // escrow_only | sandbox (default) | full
+	PeerRestoreRoot       string         `json:"peer_restore_root,omitempty"`         // sandbox restore root (default <db_dir>/restores)
+	PeerSSHKey            string         `json:"peer_ssh_key,omitempty"`              // optional SSH key for peer RPC
+	ConfigDir             string         `json:"config_dir"`
+	DBDir                 string         `json:"db_dir"`
+	LockFile              string         `json:"lock_file"`
+	LockWaitSeconds       *int           `json:"lock_wait_seconds,omitempty"`
+	LogFile               string         `json:"log_file"`
 }
 
 // CLIOptions represents command-line flag overrides and execution modes.
@@ -471,19 +473,20 @@ func NormalizeTier(tier string) string {
 // DefaultConfig returns a baseline configuration populated with OS-appropriate defaults.
 func DefaultConfig() *Config {
 	return &Config{
-		Region:              defaultAWSRegion(),
-		AWSProfile:          os.Getenv("AWS_PROFILE"),
-		Client:              DefaultHostnameShort(),
-		DefaultTier:         "Bulk",
-		OpenSSLBin:          DefaultOpenSSLBin,
-		DumpDatesFile:       DefaultDumpDatesPath,
-		PeerTrustMode:       PeerTrustSealed,
-		EscrowTargetSecrets: BoolPtr(true),
-		PeerAccess:          PeerAccessSandbox,
-		ConfigDir:           DefaultConfigDir,
-		DBDir:               DefaultDBDir,
-		LockFile:            DefaultLockFile,
-		LogFile:             DefaultLogFile,
+		Region:                defaultAWSRegion(),
+		AWSProfile:            os.Getenv("AWS_PROFILE"),
+		Client:                DefaultHostnameShort(),
+		DefaultTier:           "Bulk",
+		OpenSSLBin:            DefaultOpenSSLBin,
+		DumpDatesFile:         DefaultDumpDatesPath,
+		PeerTrustMode:         PeerTrustSealed,
+		EscrowTargetSecrets:   BoolPtr(true),
+		PeerPQAllowECFallback: BoolPtr(true),
+		PeerAccess:            PeerAccessSandbox,
+		ConfigDir:             DefaultConfigDir,
+		DBDir:                 DefaultDBDir,
+		LockFile:              DefaultLockFile,
+		LogFile:               DefaultLogFile,
 	}
 }
 
@@ -495,6 +498,9 @@ func (c *Config) Clone() *Config {
 	cp := *c
 	if c.EscrowTargetSecrets != nil {
 		cp.EscrowTargetSecrets = BoolPtr(*c.EscrowTargetSecrets)
+	}
+	if c.PeerPQAllowECFallback != nil {
+		cp.PeerPQAllowECFallback = BoolPtr(*c.PeerPQAllowECFallback)
 	}
 	if c.LockWaitSeconds != nil {
 		cp.LockWaitSeconds = IntPtr(*c.LockWaitSeconds)
@@ -551,12 +557,16 @@ func (c *Config) Normalize() {
 	if c.EscrowTargetSecrets == nil {
 		c.EscrowTargetSecrets = BoolPtr(true)
 	}
+	if c.PeerPQAllowECFallback == nil {
+		c.PeerPQAllowECFallback = BoolPtr(true)
+	}
 	c.PeerAccess = NormalizePeerAccess(c.PeerAccess)
 	c.PeerRestoreRoot = strings.TrimSpace(c.PeerRestoreRoot)
 	if c.PeerRestoreRoot != "" {
 		c.PeerRestoreRoot = filepath.Clean(c.PeerRestoreRoot)
 	}
 	c.PeerSSHKey = strings.TrimSpace(c.PeerSSHKey)
+	c.P2PKeyPath = strings.TrimSpace(c.P2PKeyPath)
 
 	if strings.TrimSpace(c.ConfigDir) == "" {
 		c.ConfigDir = DefaultConfigDir
@@ -707,6 +717,13 @@ func (c *Config) EffectiveKeyPath() string {
 	return filepath.Join(c.EffectiveConfigDir(), c.EffectiveClient()+".key")
 }
 
+func (c *Config) EffectiveP2PKeyPath() string {
+	if c != nil && strings.TrimSpace(c.P2PKeyPath) != "" {
+		return strings.TrimSpace(c.P2PKeyPath)
+	}
+	return filepath.Join(c.EffectiveConfigDir(), c.EffectiveClient()+".p2p.key")
+}
+
 func (c *Config) EffectiveLockFile() string {
 	if c == nil || strings.TrimSpace(c.LockFile) == "" {
 		return DefaultLockFile
@@ -762,6 +779,13 @@ func (c *Config) EffectiveEscrowTargetSecrets() bool {
 	return *c.EscrowTargetSecrets
 }
 
+func (c *Config) EffectivePeerPQAllowECFallback() bool {
+	if c == nil || c.PeerPQAllowECFallback == nil {
+		return true
+	}
+	return *c.PeerPQAllowECFallback
+}
+
 func (c *Config) EffectivePeerAccess() string {
 	if c == nil {
 		return PeerAccessSandbox
@@ -779,6 +803,10 @@ func (c *Config) EffectivePeerRestoreRoot() string {
 	return filepath.Join(c.EffectiveDBDir(), "restores")
 }
 
+func (c *Config) DefaultPeerPQSSHKeyPath() string {
+	return filepath.Join(c.EffectiveConfigDir(), "id_mldsa44_ed25519_peer")
+}
+
 func (c *Config) DefaultPeerSSHKeyPath() string {
 	return filepath.Join(c.EffectiveConfigDir(), "id_ed25519_peer")
 }
@@ -786,6 +814,10 @@ func (c *Config) DefaultPeerSSHKeyPath() string {
 func (c *Config) EffectivePeerSSHKey() string {
 	if c != nil && strings.TrimSpace(c.PeerSSHKey) != "" {
 		return strings.TrimSpace(c.PeerSSHKey)
+	}
+	pqKey := c.DefaultPeerPQSSHKeyPath()
+	if st, err := os.Stat(pqKey); err == nil && !st.IsDir() {
+		return pqKey
 	}
 	defKey := c.DefaultPeerSSHKeyPath()
 	if st, err := os.Stat(defKey); err == nil && !st.IsDir() {
@@ -808,6 +840,10 @@ func (c *Config) PeersDir() string {
 
 func (c *Config) PeersRegistryPath() string {
 	return filepath.Join(c.PeersDir(), "peers.json")
+}
+
+func (c *Config) SelfP2PPublicPath() string {
+	return filepath.Join(c.PeersDir(), "self.p2p.pub")
 }
 
 func (c *Config) PeerEscrowPath(client string) string {

@@ -420,7 +420,7 @@ func readRestrictedKeyFile(path string) ([]byte, error) {
 	if (perm & 0077) != 0 {
 		return nil, fmt.Errorf("keyfile %s has insecure permissions %#o (require chmod 0400)", path, perm)
 	}
-	raw, err := io.ReadAll(io.LimitReader(f, 256))
+	raw, err := io.ReadAll(io.LimitReader(f, 8192))
 	if err != nil {
 		return nil, fmt.Errorf("read keyfile %s: %w", path, err)
 	}
@@ -487,6 +487,14 @@ func resolvePlatformSSHBinary() (string, error) {
 		return p, nil
 	}
 	return "", errors.New("Plan 9 /bin/ssh binary not found")
+}
+
+func localSSHSupportsPQHybridKey() bool {
+	return false
+}
+
+func localSSHPreferredKexSummary() string {
+	return "plan9-native-ssh (app-layer MLKEM768-X25519)"
 }
 
 // buildPlatformSSHCmd invokes native 9front /bin/ssh (-R -T 0 [-u user] [-t thumbfile] tcp!host!port cmd).

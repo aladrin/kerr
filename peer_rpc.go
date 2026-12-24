@@ -59,23 +59,37 @@ type PeerPingResult struct {
 
 // PeerSyncParams carries peer registry state and encrypted `.escrow` envelopes during gossip.
 type PeerSyncParams struct {
-	Caller          string           `json:"caller,omitempty"`
-	Registry        *PeerRegistry    `json:"registry"`
-	Escrows         []EscrowEnvelope `json:"escrows,omitempty"`
-	OfferPoolKeyHex string           `json:"offer_pool_key_hex,omitempty"`
-	WantPoolKey     bool             `json:"want_pool_key,omitempty"`
+	Caller           string                 `json:"caller,omitempty"`
+	Registry         *PeerRegistry          `json:"registry"`
+	Escrows          []EscrowEnvelope       `json:"escrows,omitempty"`
+	OfferPoolKeyHPKE *EscrowRecipientStanza `json:"offer_pool_key_hpke,omitempty"`
+	OfferPoolKeyHex  string                 `json:"offer_pool_key_hex,omitempty"`
+	WantPoolKey      bool                   `json:"want_pool_key,omitempty"`
 }
 
 // PeerSyncResult returns the remote peer's merged registry and `.escrow` envelopes.
 type PeerSyncResult struct {
-	Self       PeerRecord       `json:"self"`
-	Registry   *PeerRegistry    `json:"registry"`
-	Escrows    []EscrowEnvelope `json:"escrows,omitempty"`
-	PoolKeyHex string           `json:"pool_key_hex,omitempty"`
+	Self        PeerRecord             `json:"self"`
+	Registry    *PeerRegistry          `json:"registry"`
+	Escrows     []EscrowEnvelope       `json:"escrows,omitempty"`
+	PoolKeyHPKE *EscrowRecipientStanza `json:"pool_key_hpke,omitempty"`
+	PoolKeyHex  string                 `json:"pool_key_hex,omitempty"`
 }
 
 type privInstallPoolKeyParams struct {
-	PoolKeyHex string `json:"pool_key_hex"`
+	SenderClient string                 `json:"sender_client,omitempty"`
+	PoolKeyHPKE  *EscrowRecipientStanza `json:"pool_key_hpke,omitempty"`
+	PoolKeyHex   string                 `json:"pool_key_hex,omitempty"`
+}
+
+type privExportPoolKeyParams struct {
+	RecipientClient string            `json:"recipient_client"`
+	RecipientPub    PeerP2PPublicKeys `json:"recipient_pub"`
+}
+
+type privExportPoolKeyResult struct {
+	PoolKeyHPKE *EscrowRecipientStanza `json:"pool_key_hpke,omitempty"`
+	PoolKeyHex  string                 `json:"pool_key_hex,omitempty"`
 }
 
 // PrivListSnapshotsParams requests snapshot listings from an online Origin peer.
@@ -275,34 +289,49 @@ func loadAllLocalEscrows(cfg *Config) []EscrowEnvelope {
 }
 
 func resolveUnprivSelfRecord(cfg *Config, reg *PeerRegistry) PeerRecord {
+	var rec PeerRecord
+	resolved := false
 	if reg != nil {
 		if sc := strings.TrimSpace(reg.SelfClient); sc != "" {
 			if existing, ok := reg.Peers[sc]; ok {
 				existing.Online = true
 				existing.LastSeen = time.Now()
-				return existing
+				rec = existing
+				resolved = true
+			} else {
+				cpCfg := cfg.Clone()
+				cpCfg.Client = sc
+				rec = BuildSelfPeerRecord(cpCfg, reg)
+				resolved = true
 			}
-			cpCfg := cfg.Clone()
-			cpCfg.Client = sc
-			return BuildSelfPeerRecord(cpCfg, reg)
-		}
-		selfClient := cfg.EffectiveClient()
-		if existing, ok := reg.Peers[selfClient]; ok {
-			existing.Online = true
-			existing.LastSeen = time.Now()
-			return existing
-		}
-		if len(reg.Peers) == 1 {
-			for _, only := range reg.Peers {
-				if only.Host == "" {
-					only.Online = true
-					only.LastSeen = time.Now()
-					return only
+		} else {
+			selfClient := cfg.EffectiveClient()
+			if existing, ok := reg.Peers[selfClient]; ok {
+				existing.Online = true
+				existing.LastSeen = time.Now()
+				rec = existing
+				resolved = true
+			} else if len(reg.Peers) == 1 {
+				for _, only := range reg.Peers {
+					if only.Host == "" {
+						only.Online = true
+						only.LastSeen = time.Now()
+						rec = only
+						resolved = true
+					}
 				}
 			}
 		}
 	}
-	return BuildSelfPeerRecord(cfg, reg)
+	if !resolved {
+		rec = BuildSelfPeerRecord(cfg, reg)
+	}
+	if !rec.P2PPublic.HasAny() {
+		if pub, ok := LoadSelfP2PPublicBundle(cfg); ok {
+			rec.P2PPublic = pub
+		}
+	}
+	return rec
 }
 
 func callLocalPeerPriv(ctx context.Context, configPath, method string, params any, out any) error {
@@ -382,10 +411,12 @@ func dispatchPrivAction(ctx context.Context, eng *Engine, method string, rawPara
 	if hasLocalConfigAccess(cfg) {
 		return executePrivMethodInProcess(ctx, eng, method, rawParams)
 	}
-	if reg, err := LoadPeerRegistry(cfg); err == nil {
-		selfRec := resolveUnprivSelfRecord(cfg, reg)
-		if NormalizePeerAccess(selfRec.PeerAccess) == PeerAccessEscrowOnly {
-			return nil, errors.New("remote operation denied: host peer_access is escrow_only")
+	if method != "priv.refresh_escrow" {
+		if reg, err := LoadPeerRegistry(cfg); err == nil {
+			selfRec := resolveUnprivSelfRecord(cfg, reg)
+			if NormalizePeerAccess(selfRec.PeerAccess) == PeerAccessEscrowOnly {
+				return nil, errors.New("remote operation denied: host peer_access is escrow_only")
+			}
 		}
 	}
 	var rawResult json.RawMessage
@@ -409,6 +440,14 @@ func executePrivMethodInProcess(ctx context.Context, eng *Engine, method string,
 	}
 	_ = ensurePeersStoragePerms(cfg)
 
+	if method == "priv.refresh_escrow" {
+		selfRec, rErr := RefreshSelfPeerState(ctx, cfg, "")
+		if rErr != nil {
+			return nil, rErr
+		}
+		return selfRec, nil
+	}
+
 	access := cfg.EffectivePeerAccess()
 	if access == PeerAccessEscrowOnly {
 		return nil, errors.New("remote operation denied: host peer_access is escrow_only")
@@ -425,7 +464,7 @@ func executePrivMethodInProcess(ctx context.Context, eng *Engine, method string,
 			Version:     Version(),
 			Privileged:  true,
 			PrivCheckOK: true,
-			PrivNote:    fmt.Sprintf("privileged helper active (peer_access=%s)", access),
+			PrivNote:    fmt.Sprintf("privileged helper active (peer_access=%s, p2p=%s)", access, selfRec.P2PPublic.ShortBadge()),
 		}, nil
 
 	case "priv.install_pool_key":
@@ -436,7 +475,28 @@ func executePrivMethodInProcess(ctx context.Context, eng *Engine, method string,
 		if err := json.Unmarshal(rawParams, &p); err != nil {
 			return nil, err
 		}
-		km, kErr := InstallPoolKeyHex(cfg, p.PoolKeyHex, false)
+		rawHex := strings.TrimSpace(p.PoolKeyHex)
+		if p.PoolKeyHPKE != nil {
+			ks, kErr := EnsurePeerP2PKeySet(cfg, true)
+			if kErr != nil {
+				return nil, kErr
+			}
+			decHex, oErr := OpenPoolKeyWithLocal(
+				ks,
+				p.SenderClient,
+				cfg.EffectiveClient(),
+				*p.PoolKeyHPKE,
+				cfg.EffectivePeerPQAllowECFallback(),
+			)
+			ks.Wipe()
+			if oErr != nil {
+				return nil, oErr
+			}
+			rawHex = decHex
+		} else if rawHex != "" && !cfg.EffectivePeerPQAllowECFallback() {
+			return nil, ErrP2PECFallbackDisabled
+		}
+		km, kErr := InstallPoolKeyHex(cfg, rawHex, false)
 		if kErr != nil {
 			return nil, kErr
 		}
@@ -444,6 +504,45 @@ func executePrivMethodInProcess(ctx context.Context, eng *Engine, method string,
 		km.Wipe()
 		_, _ = RefreshSelfPeerState(ctx, cfg, "")
 		return map[string]string{"pool_key_fp": fp}, nil
+
+	case "priv.export_pool_key":
+		if cfg.EffectivePeerTrustMode() != PeerTrustUnlocked {
+			return nil, errors.New("host peer_trust_mode is sealed; refusing pool.key export")
+		}
+		var p privExportPoolKeyParams
+		if err := json.Unmarshal(rawParams, &p); err != nil {
+			return nil, err
+		}
+		createIfMissing := !p.RecipientPub.HasKEM()
+		poolKM, pErr := EnsurePoolKey(cfg, createIfMissing)
+		if pErr != nil {
+			return privExportPoolKeyResult{}, nil
+		}
+		defer poolKM.Wipe()
+		hexBytes, hErr := poolKM.EncodeHex()
+		if hErr != nil {
+			return nil, hErr
+		}
+		defer clear(hexBytes)
+		hexStr := strings.TrimSpace(string(hexBytes))
+
+		if p.RecipientPub.HasKEM() {
+			stanza, sErr := SealPoolKeyForPeer(
+				p.RecipientPub,
+				cfg.EffectiveClient(),
+				p.RecipientClient,
+				hexStr,
+				cfg.EffectivePeerPQAllowECFallback(),
+			)
+			if sErr != nil {
+				return nil, sErr
+			}
+			return privExportPoolKeyResult{PoolKeyHPKE: stanza}, nil
+		}
+		if !cfg.EffectivePeerPQAllowECFallback() {
+			return nil, ErrP2PECFallbackDisabled
+		}
+		return privExportPoolKeyResult{PoolKeyHex: hexStr}, nil
 
 	case "priv.list_snapshots":
 		var p PrivListSnapshotsParams
@@ -679,7 +778,7 @@ func handlePeerStdioMethod(ctx context.Context, eng *Engine, caller string, meth
 				res.PrivNote = "peer_access=escrow_only (registry/escrow sync only)"
 			} else if hasAccess {
 				res.PrivCheckOK = true
-				res.PrivNote = fmt.Sprintf("in-process root (peer_access=%s)", selfRec.PeerAccess)
+				res.PrivNote = fmt.Sprintf("in-process root (peer_access=%s, p2p=%s)", selfRec.PeerAccess, selfRec.P2PPublic.ShortBadge())
 			} else {
 				var privPing PeerPingResult
 				if err := callLocalPeerPriv(ctx, eng.ConfigPath(), "priv.ping", nil, &privPing); err != nil {
@@ -700,33 +799,33 @@ func handlePeerStdioMethod(ctx context.Context, eng *Engine, caller string, meth
 			return nil, err
 		}
 
-		if strings.TrimSpace(p.OfferPoolKeyHex) != "" {
-			if hasAccess && cfg.EffectivePeerTrustMode() == PeerTrustUnlocked {
-				if km, iErr := InstallPoolKeyHex(cfg, p.OfferPoolKeyHex, false); iErr == nil {
-					km.Wipe()
-				}
-			} else if !hasAccess {
-				_, _ = dispatchPrivAction(ctx, eng, "priv.install_pool_key", mustMarshalRaw(privInstallPoolKeyParams{
-					PoolKeyHex: p.OfferPoolKeyHex,
-				}))
-			}
+		senderID := strings.TrimSpace(p.Caller)
+		if senderID == "" {
+			senderID = strings.TrimSpace(caller)
+		}
+		if p.OfferPoolKeyHPKE != nil || strings.TrimSpace(p.OfferPoolKeyHex) != "" {
+			_, _ = dispatchPrivAction(ctx, eng, "priv.install_pool_key", mustMarshalRaw(privInstallPoolKeyParams{
+				SenderClient: senderID,
+				PoolKeyHPKE:  p.OfferPoolKeyHPKE,
+				PoolKeyHex:   p.OfferPoolKeyHex,
+			}))
 		}
 
-		var selfRec PeerRecord
-		if hasAccess {
-			selfRec, _ = RefreshSelfPeerState(ctx, cfg, "")
-		}
-
+		// Phase 1: Merge incoming peer registry (including P2P public keys) and verify incoming .escrow bundles.
 		peerRegMu.Lock()
 		localReg, err := LoadPeerRegistry(cfg)
 		if err != nil {
 			peerRegMu.Unlock()
 			return nil, err
 		}
-		if !hasAccess {
+		var selfRec PeerRecord
+		if hasAccess {
+			selfRec = BuildSelfPeerRecord(cfg, localReg)
+		} else {
 			selfRec = resolveUnprivSelfRecord(cfg, localReg)
 		}
 
+		var callerPub PeerP2PPublicKeys
 		if p.Registry != nil {
 			if p.Registry.PassphraseSeq > localReg.PassphraseSeq && p.Registry.PassphraseID != "" {
 				localReg.PassphraseSalt = p.Registry.PassphraseSalt
@@ -740,15 +839,22 @@ func handlePeerStdioMethod(ctx context.Context, eng *Engine, caller string, meth
 				MergePeerRecord(localReg, incRec, false)
 			}
 		}
+		if senderID != "" {
+			if cRec, ok := localReg.Peers[senderID]; ok {
+				callerPub = cRec.P2PPublic
+			}
+		}
 
 		for i := range p.Escrows {
 			env := p.Escrows[i]
-			saved, sErr := SaveEscrowEnvelope(cfg, &env, false)
+			saved, sErr := SaveEscrowEnvelopeWithRegistry(cfg, localReg, &env, false)
 			if sErr == nil && saved {
 				if rec, ok := localReg.Peers[env.Client]; ok {
 					rec.HasEscrow = true
 					if env.EscrowSeq >= rec.EscrowSeq {
 						rec.EscrowSeq = env.EscrowSeq
+						rec.EscrowKEM = env.KEMMode
+						rec.EscrowSigAlg = env.SigAlg
 						rec.PassphraseID = env.PassphraseID
 					}
 					localReg.Peers[env.Client] = rec
@@ -763,6 +869,36 @@ func handlePeerStdioMethod(ctx context.Context, eng *Engine, caller string, meth
 			peerRegMu.Unlock()
 			return nil, sErr
 		}
+		peerRegMu.Unlock()
+
+		// Phase 2: Refresh self.escrow so newly merged peer P2P KEM public keys receive HPKE recipient stanzas immediately.
+		if hasAccess {
+			if refreshed, rErr := RefreshSelfPeerState(ctx, cfg, ""); rErr == nil {
+				selfRec = refreshed
+			}
+		} else if NormalizePeerTrustMode(selfRec.TrustMode) == PeerTrustUnlocked {
+			_, _ = dispatchPrivAction(ctx, eng, "priv.refresh_escrow", nil)
+		}
+
+		// Phase 3: Snapshot merged registry and updated .escrow bundles to return to caller.
+		peerRegMu.Lock()
+		localReg, err = LoadPeerRegistry(cfg)
+		if err != nil {
+			peerRegMu.Unlock()
+			return nil, err
+		}
+		if !hasAccess {
+			selfRec = resolveUnprivSelfRecord(cfg, localReg)
+		}
+		if selfRec.Client != "" {
+			MergePeerRecord(localReg, selfRec, false)
+			_ = SavePeerRegistry(cfg, localReg)
+		}
+		if senderID != "" && !callerPub.HasKEM() {
+			if cRec, ok := localReg.Peers[senderID]; ok {
+				callerPub = cRec.P2PPublic
+			}
+		}
 		escrows := loadAllLocalEscrows(cfg)
 		regSnap := *localReg
 		regSnap.SelfClient = ""
@@ -773,16 +909,24 @@ func handlePeerStdioMethod(ctx context.Context, eng *Engine, caller string, meth
 			Registry: &regSnap,
 			Escrows:  escrows,
 		}
-		if p.WantPoolKey && hasAccess && cfg.EffectivePeerTrustMode() == PeerTrustUnlocked {
-			if poolKM, pErr := EnsurePoolKey(cfg, true); pErr == nil {
-				if hexBytes, hErr := poolKM.EncodeHex(); hErr == nil {
-					out.PoolKeyHex = strings.TrimSpace(string(hexBytes))
-					clear(hexBytes)
+		if p.WantPoolKey && NormalizePeerTrustMode(selfRec.TrustMode) == PeerTrustUnlocked && senderID != "" {
+			rawExp, eErr := dispatchPrivAction(ctx, eng, "priv.export_pool_key", mustMarshalRaw(privExportPoolKeyParams{
+				RecipientClient: senderID,
+				RecipientPub:    callerPub,
+			}))
+			if eErr == nil && rawExp != nil {
+				if exported, ok := rawExp.(privExportPoolKeyResult); ok {
+					out.PoolKeyHPKE = exported.PoolKeyHPKE
+					out.PoolKeyHex = exported.PoolKeyHex
+				} else if rawJSON, ok := rawExp.(json.RawMessage); ok {
+					var exported privExportPoolKeyResult
+					if json.Unmarshal(rawJSON, &exported) == nil {
+						out.PoolKeyHPKE = exported.PoolKeyHPKE
+						out.PoolKeyHex = exported.PoolKeyHex
+					}
 				}
-				poolKM.Wipe()
 			}
 		}
-		_ = caller
 		return out, nil
 
 	default:
@@ -1130,6 +1274,20 @@ func (e *Engine) evictPeerRPC(client string) {
 func (e *Engine) SyncWithPeer(ctx context.Context, peer PeerRecord, enrollUnlocked bool) (*PeerRecord, error) {
 	cfg := e.ConfigSnapshot()
 	hasAccess := hasLocalConfigAccess(cfg)
+	allowEC := cfg.EffectivePeerPQAllowECFallback()
+
+	// Persist any P2P public keys discovered during peer.ping prior to RefreshSelfPeerState
+	// so self.escrow immediately includes an MLKEM768-X25519 (or X25519 fallback) recipient stanza for peer.
+	if peer.Client != "" && peer.P2PPublic.HasAny() {
+		peerRegMu.Lock()
+		if preReg, pErr := LoadPeerRegistry(cfg); pErr == nil {
+			if MergePeerRecord(preReg, peer, true) {
+				_ = SavePeerRegistry(cfg, preReg)
+			}
+		}
+		peerRegMu.Unlock()
+	}
+
 	_, _ = RefreshSelfPeerState(ctx, cfg, "")
 
 	peerRegMu.Lock()
@@ -1138,38 +1296,63 @@ func (e *Engine) SyncWithPeer(ctx context.Context, peer PeerRecord, enrollUnlock
 		peerRegMu.Unlock()
 		return nil, err
 	}
+	remotePub := peer.P2PPublic
+	if !remotePub.HasKEM() && peer.Client != "" {
+		if existing, ok := localReg.Peers[peer.Client]; ok {
+			remotePub = existing.P2PPublic
+		}
+	}
 	localRegCopy := *localReg
 	localRegCopy.SelfClient = ""
 	localEscrows := loadAllLocalEscrows(cfg)
 	peerRegMu.Unlock()
 
-	var offerPoolHex string
-	wantPool := false
+	var (
+		offerPoolHPKE *EscrowRecipientStanza
+		offerPoolHex  string
+		wantPool      bool
+	)
 	if enrollUnlocked && hasAccess && cfg.EffectivePeerTrustMode() == PeerTrustUnlocked {
-		if poolKM, pErr := EnsurePoolKey(cfg, true); pErr == nil {
-			if hexBytes, hErr := poolKM.EncodeHex(); hErr == nil {
-				offerPoolHex = strings.TrimSpace(string(hexBytes))
-				clear(hexBytes)
+		if remotePub.HasKEM() {
+			// Only wrap a pre-existing legacy pool.key via HPKE if one exists on disk; V2 peers otherwise rely on per-peer HPKE stanzas.
+			if poolKM, pErr := EnsurePoolKey(cfg, false); pErr == nil {
+				if hexBytes, hErr := poolKM.EncodeHex(); hErr == nil {
+					stanza, sErr := SealPoolKeyForPeer(remotePub, cfg.EffectiveClient(), peer.Client, strings.TrimSpace(string(hexBytes)), allowEC)
+					clear(hexBytes)
+					if sErr == nil {
+						offerPoolHPKE = stanza
+					}
+				}
+				poolKM.Wipe()
 			}
-			poolKM.Wipe()
+			wantPool = true
+		} else if allowEC {
+			// Rolling-upgrade fallback for legacy V1 (0.2.27) unlocked peers advertising no P2P KEM key.
+			if poolKM, pErr := EnsurePoolKey(cfg, true); pErr == nil {
+				if hexBytes, hErr := poolKM.EncodeHex(); hErr == nil {
+					offerPoolHex = strings.TrimSpace(string(hexBytes))
+					clear(hexBytes)
+				}
+				poolKM.Wipe()
+			}
+			wantPool = true
 		}
-		wantPool = true
 	}
 
 	var syncRes PeerSyncResult
 	err = e.callPeerRPC(ctx, peer, "peer.sync", PeerSyncParams{
-		Caller:          cfg.EffectiveClient(),
-		Registry:        &localRegCopy,
-		Escrows:         localEscrows,
-		OfferPoolKeyHex: offerPoolHex,
-		WantPoolKey:     wantPool,
+		Caller:           cfg.EffectiveClient(),
+		Registry:         &localRegCopy,
+		Escrows:          localEscrows,
+		OfferPoolKeyHPKE: offerPoolHPKE,
+		OfferPoolKeyHex:  offerPoolHex,
+		WantPoolKey:      wantPool,
 	}, &syncRes)
 
 	peerRegMu.Lock()
-	defer peerRegMu.Unlock()
-
 	regNow, lErr := LoadPeerRegistry(cfg)
 	if lErr != nil {
+		peerRegMu.Unlock()
 		return nil, lErr
 	}
 	if err != nil {
@@ -1179,12 +1362,24 @@ func (e *Engine) SyncWithPeer(ctx context.Context, peer PeerRecord, enrollUnlock
 			regNow.Peers[peer.Client] = existing
 			_ = SavePeerRegistry(cfg, regNow)
 		}
+		peerRegMu.Unlock()
 		return nil, err
 	}
 
-	if syncRes.PoolKeyHex != "" && hasAccess && cfg.EffectivePeerTrustMode() == PeerTrustUnlocked {
-		if km, iErr := InstallPoolKeyHex(cfg, syncRes.PoolKeyHex, false); iErr == nil {
-			km.Wipe()
+	if hasAccess && cfg.EffectivePeerTrustMode() == PeerTrustUnlocked {
+		if syncRes.PoolKeyHPKE != nil {
+			if ks, kErr := EnsurePeerP2PKeySet(cfg, true); kErr == nil {
+				if decHex, oErr := OpenPoolKeyWithLocal(ks, syncRes.Self.Client, cfg.EffectiveClient(), *syncRes.PoolKeyHPKE, allowEC); oErr == nil {
+					if km, iErr := InstallPoolKeyHex(cfg, decHex, false); iErr == nil {
+						km.Wipe()
+					}
+				}
+				ks.Wipe()
+			}
+		} else if syncRes.PoolKeyHex != "" && allowEC {
+			if km, iErr := InstallPoolKeyHex(cfg, syncRes.PoolKeyHex, false); iErr == nil {
+				km.Wipe()
+			}
 		}
 	}
 
@@ -1198,6 +1393,9 @@ func (e *Engine) SyncWithPeer(ctx context.Context, peer PeerRecord, enrollUnlock
 	remoteSelf.LastSeen = time.Now()
 	remoteSelf.LastSyncErr = ""
 
+	prevRemotePub := regNow.Peers[remoteSelf.Client].P2PPublic
+	newKEMDiscovered := !prevRemotePub.HasKEM() && remoteSelf.P2PPublic.HasKEM()
+
 	if syncRes.Registry != nil {
 		if syncRes.Registry.PassphraseSeq > regNow.PassphraseSeq && syncRes.Registry.PassphraseID != "" {
 			regNow.PassphraseSalt = syncRes.Registry.PassphraseSalt
@@ -1208,6 +1406,9 @@ func (e *Engine) SyncWithPeer(ctx context.Context, peer PeerRecord, enrollUnlock
 			if rec.Client == cfg.EffectiveClient() || rec.Client == remoteSelf.Client {
 				continue
 			}
+			if !regNow.Peers[rec.Client].P2PPublic.HasKEM() && rec.P2PPublic.HasKEM() {
+				newKEMDiscovered = true
+			}
 			MergePeerRecord(regNow, rec, false)
 		}
 	}
@@ -1216,12 +1417,14 @@ func (e *Engine) SyncWithPeer(ctx context.Context, peer PeerRecord, enrollUnlock
 
 	for i := range syncRes.Escrows {
 		env := syncRes.Escrows[i]
-		saved, sErr := SaveEscrowEnvelope(cfg, &env, false)
+		saved, sErr := SaveEscrowEnvelopeWithRegistry(cfg, regNow, &env, false)
 		if sErr == nil && saved {
 			if rec, ok := regNow.Peers[env.Client]; ok {
 				rec.HasEscrow = true
 				if env.EscrowSeq >= rec.EscrowSeq {
 					rec.EscrowSeq = env.EscrowSeq
+					rec.EscrowKEM = env.KEMMode
+					rec.EscrowSigAlg = env.SigAlg
 					rec.PassphraseID = env.PassphraseID
 				}
 				regNow.Peers[env.Client] = rec
@@ -1230,9 +1433,15 @@ func (e *Engine) SyncWithPeer(ctx context.Context, peer PeerRecord, enrollUnlock
 	}
 
 	if err := SavePeerRegistry(cfg, regNow); err != nil {
+		peerRegMu.Unlock()
 		return nil, err
 	}
 	updated := regNow.Peers[remoteSelf.Client]
+	peerRegMu.Unlock()
+
+	if newKEMDiscovered && hasAccess && cfg.EffectivePeerTrustMode() == PeerTrustUnlocked {
+		_, _ = RefreshSelfPeerState(ctx, cfg, "")
+	}
 	return &updated, nil
 }
 
@@ -1269,8 +1478,15 @@ func (e *Engine) EnrollPeer(ctx context.Context, endpointSpec, sshKeyOverride, k
 		return nil, nil, fmt.Errorf("remote peer reports identical client ID %q as self (each pool host must have a unique client ID)", pingRes.Self.Client)
 	}
 
-	cand.Client = pingRes.Self.Client
-	cand.Capabilities = pingRes.Self.Capabilities
+	cand = pingRes.Self.Clone()
+	cand.Host = host
+	cand.Port = port
+	cand.User = user
+	cand.SSHKey = strings.TrimSpace(sshKeyOverride)
+	cand.KerrBin = strings.TrimSpace(kerrBinOverride)
+	cand.Online = true
+	cand.LastSeen = time.Now()
+
 	syncedRec, err := e.SyncWithPeer(ctx, cand, cfg.EffectivePeerTrustMode() == PeerTrustUnlocked)
 	if err != nil {
 		return nil, &pingRes, err
@@ -1435,7 +1651,8 @@ func (e *Engine) UpdatePeerEndpoint(client, host string, port int, user, sshKey,
 	return nil
 }
 
-// RemovePeer deletes a peer from `peers.json` and optionally unlinks its cached `.escrow` artifact.
+// RemovePeer deletes a peer from `peers.json`, optionally unlinks its cached `.escrow` artifact,
+// and re-seals local unlocked escrow so the removed peer is excluded from future HPKE recipient stanzas.
 func (e *Engine) RemovePeer(client string, purgeEscrow bool) error {
 	cfg := e.ConfigSnapshot()
 	cleanClient, err := validatePeerClientName(client)
@@ -1449,17 +1666,24 @@ func (e *Engine) RemovePeer(client string, purgeEscrow bool) error {
 	e.ClearUnsealedPeers(cleanClient)
 
 	peerRegMu.Lock()
-	defer peerRegMu.Unlock()
-
 	reg, err := LoadPeerRegistry(cfg)
 	if err != nil {
+		peerRegMu.Unlock()
 		return err
 	}
 	delete(reg.Peers, cleanClient)
 	if purgeEscrow {
 		_ = os.Remove(cfg.PeerEscrowPath(cleanClient))
 	}
-	return SavePeerRegistry(cfg, reg)
+	saveErr := SavePeerRegistry(cfg, reg)
+	peerRegMu.Unlock()
+	if saveErr != nil {
+		return saveErr
+	}
+	if hasLocalConfigAccess(cfg) && cfg.EffectivePeerTrustMode() == PeerTrustUnlocked {
+		_, _ = RefreshSelfPeerState(context.Background(), cfg, "")
+	}
+	return nil
 }
 
 // RotatePoolPassphrase rotates all local and cached `"sealed"` `.escrow` bundles and replicates them to online peers.
@@ -1689,6 +1913,8 @@ func (e *Engine) dispatchPoolRestoreInternal(ctx context.Context, destClient str
 			spec.ForeignTargets = targets
 		}
 		job, err := e.EnqueuePeerRestoreJob(spec)
+		spec.ForeignKeyHex = ""
+		spec.ForeignTargets = nil
 		if err != nil {
 			return nil, err
 		}
@@ -1725,8 +1951,44 @@ func (e *Engine) dispatchPoolRestoreInternal(ctx context.Context, destClient str
 		if cErr != nil {
 			return nil, cErr
 		}
-		spec.ForeignKeyHex = keyHex
-		spec.ForeignTargets = targets
+		if !destPeer.P2PPublic.HasKEM() {
+			var pingRes PeerPingResult
+			if e.callPeerRPC(ctx, destPeer, "peer.ping", PeerPingParams{Caller: selfClient}, &pingRes) == nil && pingRes.Self.P2PPublic.HasKEM() {
+				destPeer.P2PPublic = pingRes.Self.P2PPublic
+				peerRegMu.Lock()
+				if regNow, lErr := LoadPeerRegistry(cfg); lErr == nil {
+					if cur, exists := regNow.Peers[cleanDest]; exists {
+						cur.P2PPublic = destPeer.P2PPublic
+						regNow.Peers[cleanDest] = cur
+						_ = SavePeerRegistry(cfg, regNow)
+					}
+				}
+				peerRegMu.Unlock()
+			}
+		}
+
+		allowEC := cfg.EffectivePeerPQAllowECFallback()
+		if destPeer.P2PPublic.HasKEM() {
+			creds := ForeignCredsPayload{
+				OriginClient: cleanOrigin,
+				MasterKeyHex: keyHex,
+				Targets:      targets,
+			}
+			stanza, sErr := SealForeignCredsForPeer(destPeer.P2PPublic, cleanDest, spec.Archive.BaseName, creds, allowEC)
+			creds.Wipe()
+			if sErr != nil {
+				return nil, fmt.Errorf("seal foreign restore credentials to %s: %w", cleanDest, sErr)
+			}
+			spec.ForeignCredsHPKE = stanza
+			spec.ForeignKeyHex = ""
+			spec.ForeignTargets = nil
+		} else {
+			if !allowEC {
+				return nil, fmt.Errorf("destination peer %s advertises no P2P KEM public key: %w", cleanDest, ErrP2PECFallbackDisabled)
+			}
+			spec.ForeignKeyHex = keyHex
+			spec.ForeignTargets = targets
+		}
 	}
 
 	rpcMethod := "priv.enqueue_restore"
@@ -1735,6 +1997,7 @@ func (e *Engine) dispatchPoolRestoreInternal(ctx context.Context, destClient str
 	}
 	var remoteJob RestoreJob
 	err = e.callPeerRPC(ctx, destPeer, rpcMethod, spec, &remoteJob)
+	spec.ForeignCredsHPKE = nil
 	spec.ForeignKeyHex = ""
 	spec.ForeignTargets = nil
 	if err != nil {

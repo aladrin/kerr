@@ -6,6 +6,8 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/base64"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -179,9 +181,9 @@ func TestRotatePoolPassphraseLocalReEncryptsCachedPeers(t *testing.T) {
 	if _, _, err := UnsealEscrowBundle(ctx, reloaded, "old-passphrase-123", nil); err == nil {
 		t.Fatal("old passphrase should no longer unseal rotated envelope")
 	}
-	payload, uKM, err := UnsealEscrowBundle(ctx, reloaded, "new-passphrase-456", nil)
+	payload, uKM, err := UnsealLocalEscrowEnvelope(ctx, cfg, reloaded, "new-passphrase-456")
 	if err != nil {
-		t.Fatalf("UnsealEscrowBundle with new passphrase failed: %v", err)
+		t.Fatalf("UnsealLocalEscrowEnvelope with new passphrase failed: %v", err)
 	}
 	if uKM.Fingerprint() != peerKM.Fingerprint() || payload.Targets[0].SecretAccessKey != "SEC1" {
 		t.Fatal("rotated escrow lost peer key or S3 credentials")
@@ -512,6 +514,9 @@ func TestPeerStdioRPCFramingSyncAndEscrowOnlyGate(t *testing.T) {
 	if pingRes.Self.Client != "dmz-mail" || pingRes.PrivCheckOK {
 		t.Fatalf("unexpected ping response for escrow_only host: %+v", pingRes)
 	}
+	if !pingRes.Self.P2PPublic.HasPQKEM() || !pingRes.Self.P2PPublic.HasPQSig() {
+		t.Fatalf("expected dmz-mail to advertise PQ-hybrid KEM+SIG public keys, got %+v", pingRes.Self.P2PPublic)
+	}
 
 	var syncRes PeerSyncResult
 	err := rpcCli.Call(ctx, "peer.sync", PeerSyncParams{
@@ -528,6 +533,9 @@ func TestPeerStdioRPCFramingSyncAndEscrowOnlyGate(t *testing.T) {
 	}
 	if len(syncRes.Escrows) != 1 || syncRes.Escrows[0].Client != "dmz-mail" {
 		t.Fatalf("expected dmz-mail sealed .escrow in sync response, got %+v", syncRes.Escrows)
+	}
+	if syncRes.Escrows[0].SigAlg != SigAlgPQHybrid || syncRes.Escrows[0].SignatureB64 == "" {
+		t.Fatalf("expected dmz-mail sealed .escrow to carry %s signature, got alg=%q", SigAlgPQHybrid, syncRes.Escrows[0].SigAlg)
 	}
 
 	var snaps PrivListSnapshotsResult
@@ -730,4 +738,277 @@ func TestTargetStorageNamespaceIsolationAndHMACCompatibility(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(backupRoot, "bex", ".tmp.kerr.legacy_should_not_be_reaped")); err != nil {
 		t.Fatalf("legacy root directory file was unexpectedly touched: %v", err)
 	}
+}
+
+func TestP2PPQHybridEscrowECFallbackAndSignatureVerification(t *testing.T) {
+	ctx := context.Background()
+
+	summary, err := SelfTestPQCrypto()
+	if err != nil || !strings.Contains(summary, "MLKEM768-X25519") {
+		t.Fatalf("SelfTestPQCrypto() = (%q, %v)", summary, err)
+	}
+
+	alphaCfg, _ := newTempTestConfig(t, "alpha")
+	ecCfg, _ := newTempTestConfig(t, "ec-peer")
+
+	alphaKM, err := LoadOrCreateKey(alphaCfg.EffectiveKeyPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer alphaKM.Wipe()
+
+	alphaKS, err := EnsurePeerP2PKeySet(alphaCfg, true)
+	if err != nil {
+		t.Fatalf("EnsurePeerP2PKeySet(alpha): %v", err)
+	}
+	defer alphaKS.Wipe()
+
+	ecKS, err := EnsurePeerP2PKeySet(ecCfg, true)
+	if err != nil {
+		t.Fatalf("EnsurePeerP2PKeySet(ec-peer): %v", err)
+	}
+	defer ecKS.Wipe()
+
+	ecOnlyPub := ecKS.Public.ECOnlyFallbackKeys()
+	reg := &PeerRegistry{
+		Version: PeerRegistryVersion,
+		Peers: map[string]PeerRecord{
+			"alpha":   {Client: "alpha", P2PPublic: alphaKS.Public},
+			"ec-peer": {Client: "ec-peer", P2PPublic: ecOnlyPub},
+		},
+	}
+
+	targets := []TargetConfig{
+		{Type: TargetTypeS3, Bucket: "pq-bkt", Region: "ap-southeast-2", AccessKeyID: "AKIA_PQ", SecretAccessKey: "SECRET_PQ_KEY"},
+	}
+	recips := map[string]PeerP2PPublicKeys{
+		"alpha":   alphaKS.Public,
+		"ec-peer": ecOnlyPub,
+	}
+
+	// Strict PQ mode (allowECFallback=false) must refuse encapsulating to an EC-only peer.
+	if _, err := SealEscrowBundleP2P(ctx, "alpha", alphaKM, targets, true, PeerTrustUnlocked, 1, "", "", nil, recips, "alpha", alphaKS, false); !errors.Is(err, ErrP2PECFallbackDisabled) {
+		t.Fatalf("expected ErrP2PECFallbackDisabled when allowECFallback=false, got %v", err)
+	}
+
+	// Default mode (allowECFallback=true) encapsulates MLKEM768-X25519 for alpha and X25519 fallback for ec-peer.
+	env, err := SealEscrowBundleP2P(ctx, "alpha", alphaKM, targets, true, PeerTrustUnlocked, 1, "", "", nil, recips, "alpha", alphaKS, true)
+	if err != nil {
+		t.Fatalf("SealEscrowBundleP2P: %v", err)
+	}
+	if env.Version != EscrowFormatVersion || env.KEMMode != EscrowKEMModeMixedFallback || env.SigAlg != SigAlgPQHybrid {
+		t.Fatalf("unexpected envelope headers: ver=%d kem=%s sig=%s", env.Version, env.KEMMode, env.SigAlg)
+	}
+
+	// Both PQ-hybrid recipient (alpha) and EC-fallback recipient (ec-peer) unseal cleanly without pool.key.
+	pAlpha, kAlpha, err := UnsealEscrowBundleP2P(ctx, env, "", nil, "alpha", alphaKS, reg, false)
+	if err != nil {
+		t.Fatalf("UnsealEscrowBundleP2P(alpha PQ): %v", err)
+	}
+	if kAlpha.Fingerprint() != alphaKM.Fingerprint() || pAlpha.Targets[0].SecretAccessKey != "SECRET_PQ_KEY" {
+		t.Fatal("alpha PQ unseal mismatch")
+	}
+	pAlpha.Wipe()
+	kAlpha.Wipe()
+
+	if _, _, err := UnsealEscrowBundleP2P(ctx, env, "", nil, "ec-peer", ecKS, reg, false); !errors.Is(err, ErrP2PECFallbackDisabled) {
+		t.Fatalf("expected ec-peer unseal with allowECFallback=false to fail with ErrP2PECFallbackDisabled, got %v", err)
+	}
+	pEC, kEC, err := UnsealEscrowBundleP2P(ctx, env, "", nil, "ec-peer", ecKS, reg, true)
+	if err != nil {
+		t.Fatalf("UnsealEscrowBundleP2P(ec-peer fallback): %v", err)
+	}
+	if kEC.Fingerprint() != alphaKM.Fingerprint() || pEC.Targets[0].SecretAccessKey != "SECRET_PQ_KEY" {
+		t.Fatal("ec-peer fallback unseal mismatch")
+	}
+	pEC.Wipe()
+	kEC.Wipe()
+
+	// Composite ML-DSA-44 + Ed25519 signature tamper rejection.
+	rawSig, err := base64.RawStdEncoding.DecodeString(env.SignatureB64)
+	if err != nil {
+		t.Fatalf("decode SignatureB64: %v", err)
+	}
+	tamperedEnv := *env
+	rawSig[0] ^= 0x01
+	tamperedEnv.SignatureB64 = base64.RawStdEncoding.EncodeToString(rawSig)
+	if _, _, err := UnsealEscrowBundleP2P(ctx, &tamperedEnv, "", nil, "alpha", alphaKS, reg, true); !errors.Is(err, ErrP2PSignatureInvalid) {
+		t.Fatalf("expected tampered composite signature to fail with ErrP2PSignatureInvalid, got %v", err)
+	}
+
+	// Signed -> unsigned downgrade protection in SaveEscrowEnvelopeWithRegistry.
+	if saved, err := SaveEscrowEnvelopeWithRegistry(ecCfg, reg, env, false); err != nil || !saved {
+		t.Fatalf("SaveEscrowEnvelopeWithRegistry(signed seq=1) = (%v, %v)", saved, err)
+	}
+	unsignedSeq2, err := SealEscrowBundleP2P(ctx, "alpha", alphaKM, targets, true, PeerTrustUnlocked, 2, "", "", nil, recips, "alpha", nil, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := SaveEscrowEnvelopeWithRegistry(ecCfg, reg, unsignedSeq2, false); err == nil {
+		t.Fatal("expected SaveEscrowEnvelopeWithRegistry to refuse unsigned downgrade over signed escrow")
+	}
+}
+
+func TestUnlockedP2PSyncWithoutPoolKeyAndHPKERestoreCreds(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	if got := StreamFamilyForMount("plan9", "gefs"); got != StreamPAX {
+		t.Fatalf("StreamFamilyForMount(plan9, gefs) = %q, want %q", got, StreamPAX)
+	}
+
+	cfgA, cfgAPath := newTempTestConfig(t, "node-a")
+	cfgA.PeerTrustMode = PeerTrustUnlocked
+	cfgA.Targets = []TargetConfig{
+		{Type: TargetTypeS3, Bucket: "pool-s3", Region: "ap-southeast-2", AccessKeyID: "AKIA_A", SecretAccessKey: "SEC_A"},
+	}
+	if err := SaveConfig(cfgAPath, cfgA); err != nil {
+		t.Fatal(err)
+	}
+	kmA, err := LoadOrCreateKey(cfgA.EffectiveKeyPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer kmA.Wipe()
+	selfA, err := RefreshSelfPeerState(ctx, cfgA, "")
+	if err != nil {
+		t.Fatalf("RefreshSelfPeerState(node-a): %v", err)
+	}
+
+	cfgB, cfgBPath := newTempTestConfig(t, "node-b")
+	cfgB.PeerTrustMode = PeerTrustUnlocked
+	cfgB.PeerAccess = PeerAccessSandbox
+	cfgB.Targets = []TargetConfig{
+		{Type: TargetTypeS3, Bucket: "pool-s3", Region: "ap-southeast-2", AccessKeyID: "AKIA_B", SecretAccessKey: "SEC_B"},
+	}
+	if err := SaveConfig(cfgBPath, cfgB); err != nil {
+		t.Fatal(err)
+	}
+	kmB, err := LoadOrCreateKey(cfgB.EffectiveKeyPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer kmB.Wipe()
+	if _, err := RefreshSelfPeerState(ctx, cfgB, ""); err != nil {
+		t.Fatalf("RefreshSelfPeerState(node-b): %v", err)
+	}
+
+	engB := NewEngine(cfgB, cfgBPath)
+	defer engB.Close()
+
+	clientR, serverW := io.Pipe()
+	serverR, clientW := io.Pipe()
+	srvDone := make(chan error, 1)
+	go func() {
+		srvDone <- ServePeerStdioStream(ctx, engB, "node-a", serverR, serverW)
+	}()
+
+	rpcCli := &PeerRPCClient{
+		stdin:  clientW,
+		stdout: bufio.NewReaderSize(clientR, 64*1024),
+		stderr: &bytes.Buffer{},
+	}
+
+	regA, err := LoadPeerRegistry(cfgA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var syncRes PeerSyncResult
+	if err := rpcCli.Call(ctx, "peer.sync", PeerSyncParams{
+		Caller:   "node-a",
+		Registry: regA,
+		Escrows:  loadAllLocalEscrows(cfgA),
+	}, &syncRes); err != nil {
+		t.Fatalf("peer.sync(node-a -> node-b): %v", err)
+	}
+
+	// Verify neither node created legacy /etc/kerr.d/pool.key.
+	if _, err := os.Stat(cfgA.PoolKeyPath()); !os.IsNotExist(err) {
+		t.Fatalf("expected zero pool.key on node-a, stat err=%v", err)
+	}
+	if _, err := os.Stat(cfgB.PoolKeyPath()); !os.IsNotExist(err) {
+		t.Fatalf("expected zero pool.key on node-b, stat err=%v", err)
+	}
+
+	MergePeerRecord(regA, syncRes.Self, true)
+	if err := SavePeerRegistry(cfgA, regA); err != nil {
+		t.Fatal(err)
+	}
+
+	var envB *EscrowEnvelope
+	for i := range syncRes.Escrows {
+		if syncRes.Escrows[i].Client == "node-b" {
+			cp := syncRes.Escrows[i]
+			envB = &cp
+			break
+		}
+	}
+	if envB == nil {
+		t.Fatalf("expected node-b escrow in sync result, got %+v", syncRes.Escrows)
+	}
+	if envB.KEMMode != EscrowKEMModePQHybrid || envB.SigAlg != SigAlgPQHybrid {
+		t.Fatalf("expected node-b escrow KEM=%s SIG=%s, got KEM=%s SIG=%s",
+			EscrowKEMModePQHybrid, SigAlgPQHybrid, envB.KEMMode, envB.SigAlg)
+	}
+	if _, err := SaveEscrowEnvelopeWithRegistry(cfgA, regA, envB, false); err != nil {
+		t.Fatalf("SaveEscrowEnvelopeWithRegistry(node-b on node-a): %v", err)
+	}
+
+	// node-a unseals node-b's unlocked escrow using node-a's 0400 MLKEM768-X25519 keyset alone.
+	unsealedB, unsealedKMB, err := UnsealLocalEscrowEnvelope(ctx, cfgA, envB, "")
+	if err != nil {
+		t.Fatalf("UnsealLocalEscrowEnvelope(node-b on node-a): %v", err)
+	}
+	if unsealedKMB.Fingerprint() != kmB.Fingerprint() || unsealedB.Targets[0].SecretAccessKey != "SEC_B" {
+		t.Fatalf("unsealed node-b mismatch: fp=%s secret=%q", unsealedKMB.Fingerprint(), unsealedB.Targets[0].SecretAccessKey)
+	}
+	unsealedB.Wipe()
+	unsealedKMB.Wipe()
+
+	// Test MLKEM768-X25519 HPKE foreign restore credential transport into EnqueuePeerRestoreJob on node-b.
+	hexA, err := kmA.EncodeHex()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer clear(hexA)
+	meta := FormatArchiveBase(time.Now().Truncate(time.Second), "node-a", "/var", 0)
+	stanza, err := SealForeignCredsForPeer(syncRes.Self.P2PPublic, "node-b", meta.BaseName, ForeignCredsPayload{
+		OriginClient: "node-a",
+		MasterKeyHex: strings.TrimSpace(string(hexA)),
+		Targets:      cfgA.Targets,
+	}, false)
+	if err != nil {
+		t.Fatalf("SealForeignCredsForPeer: %v", err)
+	}
+	if stanza.Alg != KEMAlgPQHybrid {
+		t.Fatalf("expected ForeignCredsHPKE alg %s, got %s", KEMAlgPQHybrid, stanza.Alg)
+	}
+
+	job, err := engB.EnqueuePeerRestoreJob(PeerRestoreJobSpec{
+		OriginClient:     "node-a",
+		Controller:       selfA.Client,
+		Archive:          meta,
+		MountPoint:       "/var",
+		Mode:             RestoreModeNewPath,
+		TargetDest:       "hpke_restore_check",
+		FullSnapshot:     true,
+		SandboxConfined:  true,
+		ForeignCredsHPKE: stanza,
+	})
+	if err != nil {
+		t.Fatalf("EnqueuePeerRestoreJob(ForeignCredsHPKE): %v", err)
+	}
+	lease, leaseKM, err := ReadJobLease(ctx, cfgB, job.ID)
+	if err != nil {
+		t.Fatalf("ReadJobLease: %v", err)
+	}
+	if lease.OriginClient != "node-a" || leaseKM.Fingerprint() != kmA.Fingerprint() || lease.Targets[0].SecretAccessKey != "SEC_A" {
+		t.Fatalf("decapsulated job lease mismatch: origin=%s fp=%s", lease.OriginClient, leaseKM.Fingerprint())
+	}
+	leaseKM.Wipe()
+	WipeJobLease(cfgB, job.ID)
+
+	_ = rpcCli.Close()
+	_ = serverW.Close()
+	<-srvDone
 }

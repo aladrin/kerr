@@ -537,7 +537,7 @@ func readRestrictedKeyFile(path string) ([]byte, error) {
 	if (mode & 0077) != 0 {
 		return nil, fmt.Errorf("keyfile %s has insecure permissions %#o (require chmod 0400)", path, mode&0777)
 	}
-	raw, err := io.ReadAll(io.LimitReader(f, 256))
+	raw, err := io.ReadAll(io.LimitReader(f, 8192))
 	if err != nil {
 		return nil, fmt.Errorf("read keyfile %s: %w", path, err)
 	}
@@ -656,6 +656,148 @@ func resolvePlatformSSHBinary() (string, error) {
 	return "", errors.New("ssh binary not found in system paths")
 }
 
+type openSSHFeatureSet struct {
+	preferredKexArg   string
+	topPQKex          string
+	hasMLDSA44Ed25519 bool
+}
+
+var sshFeatureCache sync.Map
+
+func probeOpenSSHFeatures(sshBin string) openSSHFeatureSet {
+	cleanBin := strings.TrimSpace(sshBin)
+	if cleanBin == "" {
+		return openSSHFeatureSet{}
+	}
+	if cached, ok := sshFeatureCache.Load(cleanBin); ok {
+		return cached.(openSSHFeatureSet)
+	}
+
+	var feat openSSHFeatureSet
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	if kexOut, err := exec.CommandContext(ctx, cleanBin, "-Q", "kex").Output(); err == nil && len(kexOut) > 0 {
+		supported := make(map[string]bool)
+		sc := bufio.NewScanner(bytes.NewReader(kexOut))
+		for sc.Scan() {
+			tok := strings.TrimSpace(sc.Text())
+			if tok != "" {
+				supported[tok] = true
+			}
+		}
+		pqOrder := []string{
+			"mlkem768x25519-sha256",
+			"sntrup761x25519-sha512",
+			"sntrup761x25519-sha512@openssh.com",
+		}
+		ecOrder := []string{
+			"curve25519-sha256",
+			"curve25519-sha256@libssh.org",
+			"ecdh-sha2-nistp256",
+			"ecdh-sha2-nistp384",
+			"ecdh-sha2-nistp521",
+			"diffie-hellman-group14-sha256",
+		}
+		var ordered []string
+		hasPQ, hasEC := false, false
+		for _, alg := range pqOrder {
+			if supported[alg] {
+				if feat.topPQKex == "" {
+					feat.topPQKex = alg
+				}
+				ordered = append(ordered, alg)
+				hasPQ = true
+			}
+		}
+		for _, alg := range ecOrder {
+			if supported[alg] {
+				ordered = append(ordered, alg)
+				hasEC = true
+			}
+		}
+		if hasPQ && hasEC {
+			feat.preferredKexArg = strings.Join(ordered, ",")
+		}
+	}
+
+	keyOut, keyErr := exec.CommandContext(ctx, cleanBin, "-Q", "key").Output()
+	if keyErr != nil || len(keyOut) == 0 {
+		keyOut, keyErr = exec.CommandContext(ctx, cleanBin, "-Q", "PubkeyAcceptedAlgorithms").Output()
+	}
+	if keyErr == nil && len(keyOut) > 0 {
+		sc := bufio.NewScanner(bytes.NewReader(keyOut))
+		for sc.Scan() {
+			if strings.TrimSpace(sc.Text()) == "ssh-mldsa44-ed25519" {
+				feat.hasMLDSA44Ed25519 = true
+				break
+			}
+		}
+	}
+
+	sshFeatureCache.Store(cleanBin, feat)
+	return feat
+}
+
+func localSSHSupportsPQHybridKey() bool {
+	sshBin, err := resolvePlatformSSHBinary()
+	if err != nil {
+		return false
+	}
+	return probeOpenSSHFeatures(sshBin).hasMLDSA44Ed25519
+}
+
+func localSSHPreferredKexSummary() string {
+	sshBin, err := resolvePlatformSSHBinary()
+	if err != nil {
+		return "ssh-missing"
+	}
+	feat := probeOpenSSHFeatures(sshBin)
+	if feat.topPQKex != "" {
+		return feat.topPQKex + " (+curve25519-sha256 fallback)"
+	}
+	return "os-default (curve25519-sha256)"
+}
+
+func resolvePeerSSHIdentityArgs(sshBin, sshKey string) []string {
+	cleanKey := strings.TrimSpace(sshKey)
+	if cleanKey == "" {
+		return nil
+	}
+	feat := probeOpenSSHFeatures(sshBin)
+	base := filepath.Base(cleanKey)
+	dir := filepath.Dir(cleanKey)
+
+	switch base {
+	case "id_mldsa44_ed25519_peer":
+		ecFallback := filepath.Join(dir, "id_ed25519_peer")
+		_, hasEC := os.Stat(ecFallback)
+		if feat.hasMLDSA44Ed25519 {
+			out := []string{"-i", cleanKey}
+			if hasEC == nil {
+				out = append(out, "-i", ecFallback)
+			}
+			return out
+		}
+		if hasEC == nil {
+			return []string{"-i", ecFallback}
+		}
+		return []string{"-i", cleanKey}
+
+	case "id_ed25519_peer":
+		pqSibling := filepath.Join(dir, "id_mldsa44_ed25519_peer")
+		if feat.hasMLDSA44Ed25519 {
+			if st, err := os.Stat(pqSibling); err == nil && !st.IsDir() {
+				return []string{"-i", pqSibling, "-i", cleanKey}
+			}
+		}
+		return []string{"-i", cleanKey}
+
+	default:
+		return []string{"-i", cleanKey}
+	}
+}
+
 func buildPlatformSSHCmd(ctx context.Context, sshBin, host string, port int, user, sshKey, remoteCmd string) *exec.Cmd {
 	return buildPlatformPeerSSHCmd(ctx, sshBin, host, port, user, sshKey, "", remoteCmd)
 }
@@ -668,6 +810,9 @@ func buildPlatformPeerSSHCmd(ctx context.Context, sshBin, host string, port int,
 		"-o", "ServerAliveInterval=15",
 		"-o", "ServerAliveCountMax=3",
 	}
+	if feat := probeOpenSSHFeatures(sshBin); feat.preferredKexArg != "" {
+		args = append(args, "-o", "KexAlgorithms="+feat.preferredKexArg)
+	}
 	if kh := strings.TrimSpace(knownHostsPath); kh != "" && !strings.ContainsAny(kh, " \t\r\n\"'") {
 		if st, err := os.Stat(kh); err == nil && !st.IsDir() {
 			args = append(args, "-o", fmt.Sprintf("UserKnownHostsFile=%s ~/.ssh/known_hosts", kh))
@@ -676,9 +821,7 @@ func buildPlatformPeerSSHCmd(ctx context.Context, sshBin, host string, port int,
 	if port > 0 && port != 22 {
 		args = append(args, "-p", strconv.Itoa(port))
 	}
-	if sshKey != "" {
-		args = append(args, "-i", sshKey)
-	}
+	args = append(args, resolvePeerSSHIdentityArgs(sshBin, sshKey)...)
 	dest := host
 	if user != "" {
 		dest = user + "@" + host
@@ -710,13 +853,25 @@ func probeSSHHostKeyPlatform(ctx context.Context, host string, port int) (string
 	if err != nil {
 		return "", "", err
 	}
-	args := []string{"-T", "10", "-t", "ed25519,ecdsa,rsa"}
+	keyTypes := "ed25519,ecdsa,rsa"
+	if localSSHSupportsPQHybridKey() {
+		keyTypes = "ssh-mldsa44-ed25519,ed25519,ecdsa,rsa"
+	}
+	args := []string{"-T", "10", "-t", keyTypes}
 	if port > 0 && port != 22 {
 		args = append(args, "-p", strconv.Itoa(port))
 	}
 	args = append(args, "--", host)
 
 	out, err := exec.CommandContext(ctx, scanBin, args...).Output()
+	if err != nil && len(out) == 0 && keyTypes != "ed25519,ecdsa,rsa" {
+		fallbackArgs := []string{"-T", "10", "-t", "ed25519,ecdsa,rsa"}
+		if port > 0 && port != 22 {
+			fallbackArgs = append(fallbackArgs, "-p", strconv.Itoa(port))
+		}
+		fallbackArgs = append(fallbackArgs, "--", host)
+		out, err = exec.CommandContext(ctx, scanBin, fallbackArgs...).Output()
+	}
 	if err != nil && len(out) == 0 {
 		return "", "", fmt.Errorf("ssh-keyscan %s: %w", host, err)
 	}
@@ -742,6 +897,8 @@ func probeSSHHostKeyPlatform(ctx context.Context, host string, port int) (string
 		kt := fields[1]
 		prio := 50
 		switch {
+		case kt == "ssh-mldsa44-ed25519":
+			prio = 0
 		case kt == "ssh-ed25519":
 			prio = 1
 		case strings.HasPrefix(kt, "ecdsa-sha2-"):

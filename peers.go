@@ -29,8 +29,9 @@ import (
 )
 
 const (
-	PeerRegistryVersion = 1
-	EscrowFormatVersion = 1
+	PeerRegistryVersion   = 2
+	EscrowFormatVersionV1 = 1
+	EscrowFormatVersion   = 2
 
 	StreamUnknown          = "unknown"
 	StreamPAX              = "pax"
@@ -50,7 +51,7 @@ var peerCronSyncFn func(ctx context.Context, eng *Engine)
 
 var peerRegMu sync.Mutex
 
-// HostCapabilities describes an OS node's runtime archive extractors, cipher dialect, and privilege helpers.
+// HostCapabilities describes an OS node's runtime archive extractors, cipher dialect, SSH PQ capabilities, and privilege helpers.
 type HostCapabilities struct {
 	OS              string `json:"os"`
 	Arch            string `json:"arch"`
@@ -59,6 +60,8 @@ type HostCapabilities struct {
 	DistroPretty    string `json:"distro_pretty,omitempty"`
 	SSLProvider     string `json:"ssl_provider,omitempty"`
 	CipherFlag      string `json:"cipher_flag,omitempty"`
+	SSHPreferredKex string `json:"ssh_preferred_kex,omitempty"`
+	HasSSHPQKey     bool   `json:"has_ssh_pq_key,omitempty"`
 	HasBSDRestore   bool   `json:"has_bsd_restore,omitempty"`
 	HasLinuxRestore bool   `json:"has_linux_restore,omitempty"`
 	HasXFSRestore   bool   `json:"has_xfsrestore,omitempty"`
@@ -106,34 +109,53 @@ type PeerMountInfo struct {
 	StreamFamily string `json:"stream_family"`
 }
 
-// PeerRecord stores cleartext operational metadata for a node in peers.json (never raw keys or target passwords).
+// PeerRecord stores cleartext operational metadata and P2P public keys for a node in peers.json (never raw secret keys or target passwords).
 type PeerRecord struct {
-	Client              string           `json:"client"`
-	Host                string           `json:"host,omitempty"`
-	Port                int              `json:"port,omitempty"`
-	User                string           `json:"user,omitempty"`
-	SSHKey              string           `json:"ssh_key,omitempty"`
-	KerrBin             string           `json:"kerr_bin,omitempty"`
-	Generation          uint64           `json:"generation"`
-	TrustMode           string           `json:"trust_mode"`
-	PeerAccess          string           `json:"peer_access"`
-	PeerRestoreRoot     string           `json:"peer_restore_root,omitempty"`
-	EscrowTargetSecrets bool             `json:"escrow_target_secrets"`
-	KeyFingerprint      string           `json:"key_fingerprint,omitempty"`
-	EscrowSeq           uint64           `json:"escrow_seq,omitempty"`
-	PassphraseID        string           `json:"passphrase_id,omitempty"`
-	HasEscrow           bool             `json:"has_escrow"`
-	Capabilities        HostCapabilities `json:"capabilities"`
-	Mounts              []PeerMountInfo  `json:"mounts,omitempty"`
-	Targets             []TargetConfig   `json:"targets,omitempty"` // Always sanitized
-	LastSeen            time.Time        `json:"last_seen,omitempty"`
-	LastSyncErr         string           `json:"last_sync_err,omitempty"`
-	Online              bool             `json:"online,omitempty"`
+	Client              string            `json:"client"`
+	Host                string            `json:"host,omitempty"`
+	Port                int               `json:"port,omitempty"`
+	User                string            `json:"user,omitempty"`
+	SSHKey              string            `json:"ssh_key,omitempty"`
+	KerrBin             string            `json:"kerr_bin,omitempty"`
+	Generation          uint64            `json:"generation"`
+	TrustMode           string            `json:"trust_mode"`
+	PeerAccess          string            `json:"peer_access"`
+	PeerRestoreRoot     string            `json:"peer_restore_root,omitempty"`
+	EscrowTargetSecrets bool              `json:"escrow_target_secrets"`
+	KeyFingerprint      string            `json:"key_fingerprint,omitempty"`
+	P2PPublic           PeerP2PPublicKeys `json:"p2p_public,omitempty"`
+	EscrowSeq           uint64            `json:"escrow_seq,omitempty"`
+	EscrowKEM           string            `json:"escrow_kem,omitempty"`
+	EscrowSigAlg        string            `json:"escrow_sig_alg,omitempty"`
+	PassphraseID        string            `json:"passphrase_id,omitempty"`
+	HasEscrow           bool              `json:"has_escrow"`
+	Capabilities        HostCapabilities  `json:"capabilities"`
+	Mounts              []PeerMountInfo   `json:"mounts,omitempty"`
+	Targets             []TargetConfig    `json:"targets,omitempty"` // Always sanitized
+	LastSeen            time.Time         `json:"last_seen,omitempty"`
+	LastSyncErr         string            `json:"last_sync_err,omitempty"`
+	Online              bool              `json:"online,omitempty"`
+}
+
+// CryptoPostureBadge summarizes the peer's P2P PQ-hybrid vs classical EC fallback posture.
+func (p PeerRecord) CryptoPostureBadge() string {
+	switch p.EscrowKEM {
+	case EscrowKEMModeMixedFallback:
+		return "PQ+EC-MIX"
+	case EscrowKEMModeECFallback:
+		return "EC-FALLBACK"
+	case EscrowKEMModeLegacyPoolKey:
+		return "V1-POOLKEY"
+	}
+	return p.P2PPublic.ShortBadge()
 }
 
 // Clone returns a deep copy of PeerRecord with sanitized target descriptors.
 func (p PeerRecord) Clone() PeerRecord {
 	cp := p
+	if cp.P2PPublic.HasAny() && cp.P2PPublic.KeyID == "" {
+		cp.P2PPublic.KeyID = cp.P2PPublic.ComputeKeyID()
+	}
 	if len(p.Mounts) > 0 {
 		cp.Mounts = append([]PeerMountInfo(nil), p.Mounts...)
 	}
@@ -221,18 +243,27 @@ func (p *EscrowSecretPayload) Wipe() {
 }
 
 // EscrowEnvelope is the authenticated ciphertext artifact stored at `<db_dir>/peers/<client>.escrow`.
+// Version 2 defaults to per-recipient MLKEM768-X25519 HPKE wrapping (with X25519 fallback for EC-only peers)
+// in "unlocked" mode, PBKDF2-HMAC-SHA256 in "sealed" mode, and composite ML-DSA-44 + Ed25519 signatures
+// (with Ed25519 fallback) across both modes, while remaining backwards-compatible with Version 1 envelopes.
 type EscrowEnvelope struct {
-	Version        int       `json:"version"`
-	Client         string    `json:"client"`
-	TrustMode      string    `json:"trust_mode"` // "sealed" | "unlocked"
-	EscrowSeq      uint64    `json:"escrow_seq"`
-	PassphraseSalt string    `json:"passphrase_salt,omitempty"`
-	PassphraseID   string    `json:"passphrase_id,omitempty"`
-	PoolKeyFP      string    `json:"pool_key_fp,omitempty"`
-	HasTargetCreds bool      `json:"has_target_creds"`
-	UpdatedAt      time.Time `json:"updated_at"`
-	CipherHex      string    `json:"cipher_hex"`
-	HMACRecord     string    `json:"hmac_record"`
+	Version        int                     `json:"version"`
+	Client         string                  `json:"client"`
+	TrustMode      string                  `json:"trust_mode"` // "sealed" | "unlocked"
+	EscrowSeq      uint64                  `json:"escrow_seq"`
+	KEMMode        string                  `json:"kem_mode,omitempty"`
+	Recipients     []EscrowRecipientStanza `json:"recipients,omitempty"`
+	PassphraseSalt string                  `json:"passphrase_salt,omitempty"`
+	PassphraseID   string                  `json:"passphrase_id,omitempty"`
+	PoolKeyFP      string                  `json:"pool_key_fp,omitempty"`
+	HasTargetCreds bool                    `json:"has_target_creds"`
+	SigAlg         string                  `json:"sig_alg,omitempty"`
+	SignerClient   string                  `json:"signer_client,omitempty"`
+	SignerKeyID    string                  `json:"signer_key_id,omitempty"`
+	SignatureB64   string                  `json:"signature_b64,omitempty"`
+	UpdatedAt      time.Time               `json:"updated_at"`
+	CipherHex      string                  `json:"cipher_hex"`
+	HMACRecord     string                  `json:"hmac_record"`
 }
 
 // UnsealedPeerSession holds an unsealed foreign peer's master key and target configs in controller RAM only.
@@ -471,7 +502,7 @@ func probeTarFlavour(bin string) (isBSD, isGNU bool) {
 	return false, false
 }
 
-// ProbeLocalCapabilities inspects the running host's OS/distro, SSL runtime, extractors, escalators, and mounts.
+// ProbeLocalCapabilities inspects the running host's OS/distro, SSL runtime, SSH PQ support, extractors, escalators, and mounts.
 func ProbeLocalCapabilities(cfg *Config) (HostCapabilities, []PeerMountInfo) {
 	distroID, distroPretty := detectOSDistro()
 	caps := HostCapabilities{
@@ -488,6 +519,8 @@ func ProbeLocalCapabilities(cfg *Config) (HostCapabilities, []PeerMountInfo) {
 	}
 	if _, err := resolvePlatformSSHBinary(); err == nil {
 		caps.HasSSH = true
+		caps.SSHPreferredKex = localSSHPreferredKexSummary()
+		caps.HasSSHPQKey = localSSHSupportsPQHybridKey()
 	}
 
 	if runtime.GOOS != "plan9" {
@@ -957,7 +990,7 @@ func SanitizeSandboxDest(sandboxRoot, originClient, requestedDest string) (strin
 }
 
 // ============================================================================
-// PEER REGISTRY, ESCROW ENVELOPES, & PASSPHRASE ROTATION
+// PEER REGISTRY, ESCROW ENVELOPES (V2 PQ-HYBRID + V1 COMPAT), & ROTATION
 // ============================================================================
 
 func writePeerFileAtomic0600(cfg *Config, path string, data []byte) error {
@@ -969,6 +1002,45 @@ func writePeerFileAtomic0600(cfg *Config, path string, data []byte) error {
 	}
 	fixPeerArtifactOwner(path)
 	return nil
+}
+
+// SaveSelfP2PPublicBundle mirrors this host's non-secret P2P public keys into `<db_dir>/peers/self.p2p.pub`
+// (`0600`, readable by `_kerr`) so unprivileged `--peer-stdio` queries always advertise live public keys.
+func SaveSelfP2PPublicBundle(cfg *Config, pub PeerP2PPublicKeys) error {
+	if cfg == nil || !pub.HasAny() {
+		return nil
+	}
+	if pub.KeyID == "" {
+		pub.KeyID = pub.ComputeKeyID()
+	}
+	raw, err := json.MarshalIndent(pub, "", "  ")
+	if err != nil {
+		return err
+	}
+	raw = append(raw, '\n')
+	return writePeerFileAtomic0600(cfg, cfg.SelfP2PPublicPath(), raw)
+}
+
+// LoadSelfP2PPublicBundle reads `<db_dir>/peers/self.p2p.pub` when present and valid.
+func LoadSelfP2PPublicBundle(cfg *Config) (PeerP2PPublicKeys, bool) {
+	if cfg == nil {
+		return PeerP2PPublicKeys{}, false
+	}
+	raw, err := os.ReadFile(cfg.SelfP2PPublicPath())
+	if err != nil {
+		return PeerP2PPublicKeys{}, false
+	}
+	var pub PeerP2PPublicKeys
+	if err := json.Unmarshal(raw, &pub); err != nil || !pub.HasAny() {
+		return PeerP2PPublicKeys{}, false
+	}
+	if pub.KeyID == "" {
+		pub.KeyID = pub.ComputeKeyID()
+	}
+	if pub.Validate() != nil {
+		return PeerP2PPublicKeys{}, false
+	}
+	return pub, true
 }
 
 // LoadPeerRegistry reads `<db_dir>/peers/peers.json` or returns an empty initialized registry.
@@ -1027,6 +1099,9 @@ func SavePeerRegistry(cfg *Config, reg *PeerRegistry) error {
 		}
 		cp := p.Clone()
 		cp.Client = cleanName
+		if cp.P2PPublic.HasAny() && cp.P2PPublic.Validate() != nil {
+			cp.P2PPublic = PeerP2PPublicKeys{}
+		}
 		if _, err := os.Stat(cfg.PeerEscrowPath(cleanName)); err == nil {
 			cp.HasEscrow = true
 		}
@@ -1057,6 +1132,9 @@ func MergePeerRecord(reg *PeerRegistry, incoming PeerRecord, overwriteEndpoint b
 	}
 	inc := incoming.Clone()
 	inc.Client = cleanClient
+	if inc.P2PPublic.HasAny() && inc.P2PPublic.Validate() != nil {
+		inc.P2PPublic = PeerP2PPublicKeys{}
+	}
 
 	existing, exists := reg.Peers[cleanClient]
 	if !exists {
@@ -1069,6 +1147,9 @@ func MergePeerRecord(reg *PeerRegistry, incoming PeerRecord, overwriteEndpoint b
 	}
 
 	merged := inc
+	if !merged.P2PPublic.HasAny() && existing.P2PPublic.HasAny() {
+		merged.P2PPublic = existing.P2PPublic
+	}
 	if !overwriteEndpoint {
 		if existing.Host != "" {
 			merged.Host = existing.Host
@@ -1092,6 +1173,8 @@ func MergePeerRecord(reg *PeerRegistry, incoming PeerRecord, overwriteEndpoint b
 	if merged.EscrowSeq < existing.EscrowSeq {
 		merged.EscrowSeq = existing.EscrowSeq
 		merged.PassphraseID = existing.PassphraseID
+		merged.EscrowKEM = existing.EscrowKEM
+		merged.EscrowSigAlg = existing.EscrowSigAlg
 	}
 	if existing.HasEscrow {
 		merged.HasEscrow = true
@@ -1100,7 +1183,7 @@ func MergePeerRecord(reg *PeerRegistry, incoming PeerRecord, overwriteEndpoint b
 	return true
 }
 
-// BuildSelfPeerRecord constructs this host's sanitized PeerRecord for registry storage and gossip.
+// BuildSelfPeerRecord constructs this host's sanitized PeerRecord (including P2P hybrid public keys) for registry storage and gossip.
 func BuildSelfPeerRecord(cfg *Config, existingReg *PeerRegistry) PeerRecord {
 	if cfg == nil {
 		cfg = DefaultConfig()
@@ -1125,19 +1208,33 @@ func BuildSelfPeerRecord(cfg *Config, existingReg *PeerRegistry) PeerRecord {
 	}
 
 	keyFP := prev.KeyFingerprint
+	p2pPub := prev.P2PPublic
 	if hasLocalConfigAccess(cfg) {
 		if km, err := LoadKey(cfg.EffectiveKeyPath()); err == nil {
 			keyFP = km.Fingerprint()
 			km.Wipe()
 		}
+		if ks, err := EnsurePeerP2PKeySet(cfg, false); err == nil {
+			p2pPub = ks.Public
+			ks.Wipe()
+		}
+	}
+	if !p2pPub.HasAny() {
+		if cachedPub, ok := LoadSelfP2PPublicBundle(cfg); ok {
+			p2pPub = cachedPub
+		}
 	}
 
 	escrowSeq := prev.EscrowSeq
+	escrowKEM := prev.EscrowKEM
+	escrowSig := prev.EscrowSigAlg
 	passID := prev.PassphraseID
 	hasEscrow := false
 	if env, err := LoadEscrowEnvelope(cfg, selfClient); err == nil && env != nil {
 		hasEscrow = true
 		escrowSeq = env.EscrowSeq
+		escrowKEM = env.KEMMode
+		escrowSig = env.SigAlg
 		passID = env.PassphraseID
 	}
 
@@ -1154,7 +1251,10 @@ func BuildSelfPeerRecord(cfg *Config, existingReg *PeerRegistry) PeerRecord {
 		PeerRestoreRoot:     cfg.EffectivePeerRestoreRoot(),
 		EscrowTargetSecrets: cfg.EffectiveEscrowTargetSecrets(),
 		KeyFingerprint:      keyFP,
+		P2PPublic:           p2pPub,
 		EscrowSeq:           escrowSeq,
+		EscrowKEM:           escrowKEM,
+		EscrowSigAlg:        escrowSig,
 		PassphraseID:        passID,
 		HasEscrow:           hasEscrow,
 		Capabilities:        caps,
@@ -1165,11 +1265,110 @@ func BuildSelfPeerRecord(cfg *Config, existingReg *PeerRegistry) PeerRecord {
 	}
 }
 
-func escrowObjectDomainKey(client string, seq uint64, trustMode string) string {
-	return fmt.Sprintf("_escrow/%s/v%d/seq=%d/mode=%s", client, EscrowFormatVersion, seq, NormalizePeerTrustMode(trustMode))
+func effectiveEscrowVersion(v int) int {
+	if v <= 0 {
+		return EscrowFormatVersionV1
+	}
+	return v
 }
 
-// EnsurePoolKey loads or generates the 0400 `/etc/kerr.d/pool.key` used for `"unlocked"` peer escrow envelopes.
+func escrowObjectDomainKeyVersioned(version int, client string, seq uint64, trustMode string) string {
+	return fmt.Sprintf("_escrow/%s/v%d/seq=%d/mode=%s",
+		client, effectiveEscrowVersion(version), seq, NormalizePeerTrustMode(trustMode))
+}
+
+func escrowObjectDomainKey(client string, seq uint64, trustMode string) string {
+	return escrowObjectDomainKeyVersioned(EscrowFormatVersion, client, seq, trustMode)
+}
+
+func escrowSignatureMessage(env *EscrowEnvelope) []byte {
+	var b bytes.Buffer
+	fmt.Fprintf(&b, "v=%d\nclient=%s\nmode=%s\nseq=%d\nkem=%s\nsalt=%s\npass_id=%s\npool_fp=%s\ncreds=%v\nhmac=%s\ncipher=%s\n",
+		effectiveEscrowVersion(env.Version),
+		strings.TrimSpace(env.Client),
+		NormalizePeerTrustMode(env.TrustMode),
+		env.EscrowSeq,
+		strings.TrimSpace(env.KEMMode),
+		strings.TrimSpace(env.PassphraseSalt),
+		strings.TrimSpace(env.PassphraseID),
+		strings.TrimSpace(env.PoolKeyFP),
+		env.HasTargetCreds,
+		strings.TrimSpace(env.HMACRecord),
+		strings.TrimSpace(env.CipherHex),
+	)
+	if len(env.Recipients) > 0 {
+		recips := append([]EscrowRecipientStanza(nil), env.Recipients...)
+		sort.Slice(recips, func(i, j int) bool {
+			if recips[i].Recipient != recips[j].Recipient {
+				return recips[i].Recipient < recips[j].Recipient
+			}
+			return recips[i].Alg < recips[j].Alg
+		})
+		for _, r := range recips {
+			fmt.Fprintf(&b, "rcpt=%s:%s:%s:%s\n",
+				strings.TrimSpace(r.Recipient),
+				strings.TrimSpace(r.KeyID),
+				strings.TrimSpace(r.Alg),
+				strings.TrimSpace(r.SealedB64))
+		}
+	}
+	return b.Bytes()
+}
+
+// AttachEscrowSignature signs an EscrowEnvelope using ks (ML-DSA-44 + Ed25519 by default, Ed25519 fallback).
+func AttachEscrowSignature(env *EscrowEnvelope, signerClient string, ks *PeerP2PKeySet, forceECFallback bool) error {
+	if env == nil || ks == nil {
+		return nil
+	}
+	cleanSigner, err := validatePeerClientName(signerClient)
+	if err != nil {
+		return err
+	}
+	domain := escrowObjectDomainKeyVersioned(env.Version, env.Client, env.EscrowSeq, env.TrustMode)
+	alg, sigB64, keyID, err := SignP2PPayload(ks, domain, escrowSignatureMessage(env), forceECFallback)
+	if err != nil {
+		return err
+	}
+	env.SigAlg = alg
+	env.SignerClient = cleanSigner
+	env.SignerKeyID = keyID
+	env.SignatureB64 = sigB64
+	return nil
+}
+
+// VerifyEscrowSignatureAgainstRegistry verifies an EscrowEnvelope's P2P signature when the signer's
+// public key is known in reg. Unsigned envelopes are tolerated for V1 rolling upgrades unless a pinned
+// peer already advertises P2P signing keys and an attacker attempts an unsigned self-claim.
+func VerifyEscrowSignatureAgainstRegistry(reg *PeerRegistry, env *EscrowEnvelope, allowECFallback bool) error {
+	if env == nil {
+		return errors.New("nil escrow envelope")
+	}
+	if strings.TrimSpace(env.SignatureB64) == "" {
+		return nil
+	}
+	signer := strings.TrimSpace(env.SignerClient)
+	if signer == "" {
+		signer = strings.TrimSpace(env.Client)
+	}
+	if signer != env.Client && NormalizePeerTrustMode(env.TrustMode) != PeerTrustSealed {
+		return fmt.Errorf("unlocked escrow for %s cannot be signed by foreign peer %s", env.Client, signer)
+	}
+	if reg == nil {
+		return nil
+	}
+	rec, ok := reg.Peers[signer]
+	if !ok || !rec.P2PPublic.HasSig() {
+		return nil
+	}
+	if env.SignerKeyID != "" && rec.P2PPublic.KeyID != "" && env.SignerKeyID != rec.P2PPublic.KeyID {
+		return fmt.Errorf("escrow signer key ID mismatch for %s (envelope=%s registry=%s)",
+			signer, env.SignerKeyID, rec.P2PPublic.KeyID)
+	}
+	domain := escrowObjectDomainKeyVersioned(env.Version, env.Client, env.EscrowSeq, env.TrustMode)
+	return VerifyP2PPayload(rec.P2PPublic, env.SigAlg, env.SignatureB64, domain, escrowSignatureMessage(env), allowECFallback)
+}
+
+// EnsurePoolKey loads or generates the 0400 `/etc/kerr.d/pool.key` used for legacy V1 `"unlocked"` peer escrow fallback.
 func EnsurePoolKey(cfg *Config, createIfMissing bool) (*KeyMaterial, error) {
 	if cfg == nil {
 		return nil, errors.New("nil config")
@@ -1216,8 +1415,69 @@ func InstallPoolKeyHex(cfg *Config, rawHex string, force bool) (*KeyMaterial, er
 	return LoadKey(path)
 }
 
-// SealEscrowBundle encrypts and HMAC-signs a peer's master key and (optional) target credentials into an EscrowEnvelope.
-func SealEscrowBundle(
+func generateEphemeralBundleKey() (*KeyMaterial, []byte, error) {
+	var raw [64]byte
+	if _, err := io.ReadFull(rand.Reader, raw[:]); err != nil {
+		return nil, nil, fmt.Errorf("read CSPRNG for escrow bundle DEK: %w", err)
+	}
+	defer clear(raw[:])
+
+	hexBuf := make([]byte, KeyHexTotalLen)
+	hex.Encode(hexBuf, raw[:])
+	km, err := ParseKeyHex(hexBuf, "memory:escrow-dek")
+	if err != nil {
+		clear(hexBuf)
+		return nil, nil, err
+	}
+	return km, hexBuf, nil
+}
+
+func collectPoolRecipientPublicKeys(reg *PeerRegistry, selfClient string, selfPub PeerP2PPublicKeys) map[string]PeerP2PPublicKeys {
+	out := make(map[string]PeerP2PPublicKeys)
+	if selfClient != "" && selfPub.HasKEM() {
+		out[selfClient] = selfPub
+	}
+	if reg != nil {
+		for client, rec := range reg.Peers {
+			if rec.P2PPublic.HasKEM() {
+				out[client] = rec.P2PPublic
+			}
+		}
+	}
+	return out
+}
+
+func unlockedRecipientsMatch(env *EscrowEnvelope, want map[string]PeerP2PPublicKeys) bool {
+	if env == nil || len(env.Recipients) != len(want) || len(want) == 0 {
+		return false
+	}
+	for _, r := range env.Recipients {
+		pub, ok := want[r.Recipient]
+		if !ok {
+			return false
+		}
+		wantID := pub.KeyID
+		if wantID == "" {
+			wantID = pub.ComputeKeyID()
+		}
+		if r.KeyID != wantID {
+			return false
+		}
+		wantAlg := KEMAlgECFallback
+		if pub.HasPQKEM() {
+			wantAlg = KEMAlgPQHybrid
+		}
+		if r.Alg != wantAlg {
+			return false
+		}
+	}
+	return true
+}
+
+// SealEscrowBundleP2P encrypts and signs a Version 2 EscrowEnvelope, defaulting to per-recipient
+// MLKEM768-X25519 HPKE wrapping (with X25519 EC fallback for EC-only peers, or legacy pool.key fallback
+// only when zero recipient KEM keys are supplied) in "unlocked" mode, and PBKDF2-HMAC-SHA256 in "sealed" mode.
+func SealEscrowBundleP2P(
 	ctx context.Context,
 	client string,
 	masterKM *KeyMaterial,
@@ -1228,6 +1488,10 @@ func SealEscrowBundle(
 	passphrase string,
 	passID string,
 	poolKM *KeyMaterial,
+	recipientPubs map[string]PeerP2PPublicKeys,
+	signerClient string,
+	signerKS *PeerP2PKeySet,
+	allowECFallback bool,
 ) (*EscrowEnvelope, error) {
 	cleanClient, err := validatePeerClientName(client)
 	if err != nil {
@@ -1278,16 +1542,62 @@ func SealEscrowBundle(
 	}
 	defer clear(plainJSON)
 
-	var wrapKM *KeyMaterial
-	var saltHex string
-	var poolFP string
+	var (
+		wrapKM     *KeyMaterial
+		saltHex    string
+		poolFP     string
+		kemMode    string
+		recipients []EscrowRecipientStanza
+	)
 
 	if mode == PeerTrustUnlocked {
-		if poolKM == nil {
-			return nil, errors.New("pool.key is required for unlocked trust mode")
+		var recipientNames []string
+		for rName, pub := range recipientPubs {
+			if pub.HasKEM() {
+				recipientNames = append(recipientNames, rName)
+			}
 		}
-		wrapKM = poolKM.Clone()
-		poolFP = poolKM.Fingerprint()
+		sort.Strings(recipientNames)
+
+		if len(recipientNames) > 0 {
+			var dekHex []byte
+			wrapKM, dekHex, err = generateEphemeralBundleKey()
+			if err != nil {
+				return nil, err
+			}
+			defer clear(dekHex)
+
+			hpkeCtx := escrowHPKEContext(cleanClient, EscrowFormatVersion, seq, mode)
+			sawPQ, sawEC := false, false
+			for _, rName := range recipientNames {
+				stanza, sErr := SealForPeerPublicKeys(recipientPubs[rName], rName, hpkeCtx, dekHex, allowECFallback)
+				if sErr != nil {
+					wrapKM.Wipe()
+					return nil, sErr
+				}
+				if stanza.Alg == KEMAlgPQHybrid {
+					sawPQ = true
+				} else {
+					sawEC = true
+				}
+				recipients = append(recipients, *stanza)
+			}
+			switch {
+			case sawPQ && sawEC:
+				kemMode = EscrowKEMModeMixedFallback
+			case sawPQ:
+				kemMode = EscrowKEMModePQHybrid
+			default:
+				kemMode = EscrowKEMModeECFallback
+			}
+		} else {
+			if poolKM == nil {
+				return nil, errors.New("recipient P2P public keys or legacy pool.key required for unlocked trust mode")
+			}
+			wrapKM = poolKM.Clone()
+			poolFP = poolKM.Fingerprint()
+			kemMode = EscrowKEMModeLegacyPoolKey
+		}
 	} else {
 		if passphrase == "" {
 			return nil, errors.New("escrow passphrase is required for sealed trust mode")
@@ -1304,20 +1614,23 @@ func SealEscrowBundle(
 		if passID == "" {
 			passID, _ = ComputePassphraseID(passphrase, salt[:])
 		}
+		kemMode = EscrowKEMModePassphrase
 	}
 	defer wrapKM.Wipe()
 
-	objKey := escrowObjectDomainKey(cleanClient, seq, mode)
+	objKey := escrowObjectDomainKeyVersioned(EscrowFormatVersion, cleanClient, seq, mode)
 	cipher, hmacRec, err := EncryptAndSignBytes(ctx, BuiltinSSLRuntime(), wrapKM, objKey, plainJSON)
 	if err != nil {
 		return nil, fmt.Errorf("seal escrow envelope: %w", err)
 	}
 
-	return &EscrowEnvelope{
+	env := &EscrowEnvelope{
 		Version:        EscrowFormatVersion,
 		Client:         cleanClient,
 		TrustMode:      mode,
 		EscrowSeq:      seq,
+		KEMMode:        kemMode,
+		Recipients:     recipients,
 		PassphraseSalt: saltHex,
 		PassphraseID:   passID,
 		PoolKeyFP:      poolFP,
@@ -1325,11 +1638,48 @@ func SealEscrowBundle(
 		UpdatedAt:      time.Now(),
 		CipherHex:      hex.EncodeToString(cipher),
 		HMACRecord:     strings.TrimSpace(string(hmacRec)),
-	}, nil
+	}
+	if signerKS != nil {
+		effSigner := strings.TrimSpace(signerClient)
+		if effSigner == "" {
+			effSigner = cleanClient
+		}
+		if err := AttachEscrowSignature(env, effSigner, signerKS, false); err != nil {
+			return nil, fmt.Errorf("sign escrow envelope: %w", err)
+		}
+	}
+	return env, nil
 }
 
-// UnsealEscrowBundle verifies domain-bound KERR-V2 HMAC-SHA256 and decrypts an EscrowEnvelope in memory.
-func UnsealEscrowBundle(ctx context.Context, env *EscrowEnvelope, passphrase string, poolKM *KeyMaterial) (*EscrowSecretPayload, *KeyMaterial, error) {
+// SealEscrowBundle preserves the V1 helper call signature while emitting Version 2 envelopes.
+func SealEscrowBundle(
+	ctx context.Context,
+	client string,
+	masterKM *KeyMaterial,
+	targets []TargetConfig,
+	includeSecrets bool,
+	trustMode string,
+	seq uint64,
+	passphrase string,
+	passID string,
+	poolKM *KeyMaterial,
+) (*EscrowEnvelope, error) {
+	return SealEscrowBundleP2P(ctx, client, masterKM, targets, includeSecrets, trustMode, seq, passphrase, passID, poolKM, nil, "", nil, true)
+}
+
+// UnsealEscrowBundleP2P verifies any attached P2P composite/fallback signature, verifies domain-bound
+// KERR-V2 HMAC-SHA256, and decrypts an EscrowEnvelope using localKS (HPKE MLKEM768-X25519 / X25519 fallback),
+// legacy pool.key (V1 unlocked fallback), or PBKDF2 passphrase ("sealed" mode).
+func UnsealEscrowBundleP2P(
+	ctx context.Context,
+	env *EscrowEnvelope,
+	passphrase string,
+	poolKM *KeyMaterial,
+	localClient string,
+	localKS *PeerP2PKeySet,
+	reg *PeerRegistry,
+	allowECFallback bool,
+) (*EscrowSecretPayload, *KeyMaterial, error) {
 	if env == nil {
 		return nil, nil, errors.New("escrow envelope is nil")
 	}
@@ -1337,18 +1687,54 @@ func UnsealEscrowBundle(ctx context.Context, env *EscrowEnvelope, passphrase str
 	if err != nil {
 		return nil, nil, err
 	}
+	if err := VerifyEscrowSignatureAgainstRegistry(reg, env, allowECFallback); err != nil {
+		return nil, nil, fmt.Errorf("escrow signature verification failed for %s: %w", cleanClient, err)
+	}
 	cipher, err := hex.DecodeString(strings.TrimSpace(env.CipherHex))
 	if err != nil || len(cipher) == 0 {
 		return nil, nil, fmt.Errorf("invalid escrow ciphertext hex for %s", cleanClient)
 	}
 
+	effVer := effectiveEscrowVersion(env.Version)
 	mode := NormalizePeerTrustMode(env.TrustMode)
 	var wrapKM *KeyMaterial
+
 	if mode == PeerTrustUnlocked {
-		if poolKM == nil {
-			return nil, nil, errors.New("missing local 0400 pool.key required to unseal unlocked peer escrow")
+		if len(env.Recipients) > 0 && localKS != nil && strings.TrimSpace(localClient) != "" {
+			cleanLocal := strings.TrimSpace(localClient)
+			hpkeCtx := escrowHPKEContext(cleanClient, effVer, env.EscrowSeq, mode)
+			var lastOpenErr error
+			for _, stanza := range env.Recipients {
+				if stanza.Recipient != cleanLocal {
+					continue
+				}
+				dekHex, oErr := OpenWithLocalP2PKey(localKS, cleanLocal, hpkeCtx, stanza, allowECFallback)
+				if oErr != nil {
+					lastOpenErr = oErr
+					continue
+				}
+				km, pErr := ParseKeyHex(dekHex, "hpke-escrow:"+cleanClient)
+				clear(dekHex)
+				if pErr != nil {
+					lastOpenErr = pErr
+					continue
+				}
+				wrapKM = km
+				break
+			}
+			if wrapKM == nil && poolKM == nil {
+				if lastOpenErr != nil {
+					return nil, nil, fmt.Errorf("HPKE decapsulation failed for %s escrow: %w", cleanClient, lastOpenErr)
+				}
+				return nil, nil, fmt.Errorf("local host %s is not listed in %s unlocked HPKE recipients (re-sync peer pool)", cleanLocal, cleanClient)
+			}
 		}
-		wrapKM = poolKM.Clone()
+		if wrapKM == nil {
+			if poolKM == nil {
+				return nil, nil, errors.New("missing local 0400 P2P key stanza (or legacy pool.key) required to unseal unlocked peer escrow")
+			}
+			wrapKM = poolKM.Clone()
+		}
 	} else {
 		if passphrase == "" {
 			return nil, nil, fmt.Errorf("peer %s escrow is SEALED (passphrase required)", cleanClient)
@@ -1364,7 +1750,7 @@ func UnsealEscrowBundle(ctx context.Context, env *EscrowEnvelope, passphrase str
 	}
 	defer wrapKM.Wipe()
 
-	objKey := escrowObjectDomainKey(cleanClient, env.EscrowSeq, mode)
+	objKey := escrowObjectDomainKeyVersioned(effVer, cleanClient, env.EscrowSeq, mode)
 	plainJSON, err := VerifyAndDecryptBytes(ctx, BuiltinSSLRuntime(), wrapKM, objKey, cipher, []byte(env.HMACRecord))
 	if err != nil {
 		if errors.Is(err, ErrHMACMismatch) && mode == PeerTrustSealed {
@@ -1390,7 +1776,35 @@ func UnsealEscrowBundle(ctx context.Context, env *EscrowEnvelope, passphrase str
 	return &payload, km, nil
 }
 
-// LoadEscrowEnvelope reads `<db_dir>/peers/<client>.escrow` from disk.
+// UnsealEscrowBundle preserves the V1 helper call signature while transparently handling V1 and V2 envelopes.
+func UnsealEscrowBundle(ctx context.Context, env *EscrowEnvelope, passphrase string, poolKM *KeyMaterial) (*EscrowSecretPayload, *KeyMaterial, error) {
+	return UnsealEscrowBundleP2P(ctx, env, passphrase, poolKM, "", nil, nil, true)
+}
+
+// UnsealLocalEscrowEnvelope unseals env using cfg's 0400 P2P keyset, registry public keys, and legacy pool.key fallback.
+func UnsealLocalEscrowEnvelope(ctx context.Context, cfg *Config, env *EscrowEnvelope, passphrase string) (*EscrowSecretPayload, *KeyMaterial, error) {
+	if cfg == nil {
+		cfg = DefaultConfig()
+	}
+	var (
+		localKS *PeerP2PKeySet
+		poolKM  *KeyMaterial
+	)
+	if NormalizePeerTrustMode(env.TrustMode) == PeerTrustUnlocked {
+		if ks, err := EnsurePeerP2PKeySet(cfg, false); err == nil {
+			localKS = ks
+			defer localKS.Wipe()
+		}
+		if km, err := EnsurePoolKey(cfg, false); err == nil {
+			poolKM = km
+			defer poolKM.Wipe()
+		}
+	}
+	reg, _ := LoadPeerRegistry(cfg)
+	return UnsealEscrowBundleP2P(ctx, env, passphrase, poolKM, cfg.EffectiveClient(), localKS, reg, cfg.EffectivePeerPQAllowECFallback())
+}
+
+// LoadEscrowEnvelope reads `<db_dir>/peers/<client>.escrow` from disk (supporting both V1 and V2 domain tags).
 func LoadEscrowEnvelope(cfg *Config, client string) (*EscrowEnvelope, error) {
 	cleanClient, err := validatePeerClientName(client)
 	if err != nil {
@@ -1407,14 +1821,19 @@ func LoadEscrowEnvelope(cfg *Config, client string) (*EscrowEnvelope, error) {
 	if env.Client != cleanClient {
 		return nil, fmt.Errorf("escrow filename/client mismatch (%s vs %s)", cleanClient, env.Client)
 	}
-	if _, err := ParseHMACRecord([]byte(env.HMACRecord), escrowObjectDomainKey(env.Client, env.EscrowSeq, env.TrustMode)); err != nil {
+	if env.Version <= 0 {
+		env.Version = EscrowFormatVersionV1
+	}
+	domainKey := escrowObjectDomainKeyVersioned(env.Version, env.Client, env.EscrowSeq, env.TrustMode)
+	if _, err := ParseHMACRecord([]byte(env.HMACRecord), domainKey); err != nil {
 		return nil, fmt.Errorf("invalid escrow HMAC header for %s: %w", cleanClient, err)
 	}
 	return &env, nil
 }
 
-// SaveEscrowEnvelope validates HMAC domain binding, enforces monotonic EscrowSeq anti-rollback, and writes `0600`.
-func SaveEscrowEnvelope(cfg *Config, env *EscrowEnvelope, force bool) (bool, error) {
+// SaveEscrowEnvelopeWithRegistry validates HMAC domain binding, verifies any P2P signature against reg,
+// enforces monotonic EscrowSeq anti-rollback, and writes `0600`.
+func SaveEscrowEnvelopeWithRegistry(cfg *Config, reg *PeerRegistry, env *EscrowEnvelope, force bool) (bool, error) {
 	if cfg == nil || env == nil {
 		return false, errors.New("nil config or escrow envelope")
 	}
@@ -1422,16 +1841,28 @@ func SaveEscrowEnvelope(cfg *Config, env *EscrowEnvelope, force bool) (bool, err
 	if err != nil {
 		return false, err
 	}
-	if _, err := ParseHMACRecord([]byte(env.HMACRecord), escrowObjectDomainKey(cleanClient, env.EscrowSeq, env.TrustMode)); err != nil {
+	if env.Version <= 0 {
+		env.Version = EscrowFormatVersionV1
+	}
+	domainKey := escrowObjectDomainKeyVersioned(env.Version, cleanClient, env.EscrowSeq, env.TrustMode)
+	if _, err := ParseHMACRecord([]byte(env.HMACRecord), domainKey); err != nil {
 		return false, fmt.Errorf("rejecting malformed escrow envelope for %s: %w", cleanClient, err)
+	}
+	if err := VerifyEscrowSignatureAgainstRegistry(reg, env, cfg.EffectivePeerPQAllowECFallback()); err != nil {
+		return false, fmt.Errorf("rejecting unverified escrow envelope for %s: %w", cleanClient, err)
 	}
 
 	if !force {
 		if existing, lErr := LoadEscrowEnvelope(cfg, cleanClient); lErr == nil && existing != nil {
+			if existing.SignatureB64 != "" && env.SignatureB64 == "" {
+				return false, fmt.Errorf("refusing unsigned downgrade of signed escrow envelope for %s", cleanClient)
+			}
 			if env.EscrowSeq < existing.EscrowSeq {
 				return false, nil
 			}
-			if env.EscrowSeq == existing.EscrowSeq && env.HMACRecord == existing.HMACRecord {
+			if env.EscrowSeq == existing.EscrowSeq &&
+				env.HMACRecord == existing.HMACRecord &&
+				env.SignatureB64 == existing.SignatureB64 {
 				return false, nil
 			}
 		}
@@ -1448,8 +1879,17 @@ func SaveEscrowEnvelope(cfg *Config, env *EscrowEnvelope, force bool) (bool, err
 	return true, nil
 }
 
-// RefreshSelfPeerState updates `self`'s PeerRecord in `peers.json` and refreshes `self.escrow`
-// automatically when operating in `"unlocked"` mode (or when `passphrase` is provided for `"sealed"` mode).
+// SaveEscrowEnvelope validates HMAC + signature (against disk peers.json), enforces anti-rollback, and writes `0600`.
+func SaveEscrowEnvelope(cfg *Config, env *EscrowEnvelope, force bool) (bool, error) {
+	var reg *PeerRegistry
+	if cfg != nil {
+		reg, _ = LoadPeerRegistry(cfg)
+	}
+	return SaveEscrowEnvelopeWithRegistry(cfg, reg, env, force)
+}
+
+// RefreshSelfPeerState updates `self`'s PeerRecord (and `0400` P2P hybrid keyset) in `peers.json`
+// and refreshes `self.escrow` automatically when operating in `"unlocked"` mode (or when `passphrase` is provided for `"sealed"` mode).
 func RefreshSelfPeerState(ctx context.Context, cfg *Config, passphrase string) (PeerRecord, error) {
 	peerRegMu.Lock()
 	defer peerRegMu.Unlock()
@@ -1464,6 +1904,7 @@ func RefreshSelfPeerState(ctx context.Context, cfg *Config, passphrase string) (
 
 	selfClient := cfg.EffectiveClient()
 	mode := cfg.EffectivePeerTrustMode()
+	allowEC := cfg.EffectivePeerPQAllowECFallback()
 
 	if hasLocalConfigAccess(cfg) {
 		if prevSC := strings.TrimSpace(reg.SelfClient); prevSC != "" && prevSC != selfClient {
@@ -1473,24 +1914,68 @@ func RefreshSelfPeerState(ctx context.Context, cfg *Config, passphrase string) (
 		}
 		reg.SelfClient = selfClient
 
+		var p2pKS *PeerP2PKeySet
+		if ks, p2pErr := EnsurePeerP2PKeySet(cfg, true); p2pErr == nil {
+			p2pKS = ks
+			_ = SaveSelfP2PPublicBundle(cfg, ks.Public)
+		}
+		defer func() {
+			if p2pKS != nil {
+				p2pKS.Wipe()
+			}
+		}()
+
 		km, kErr := LoadOrCreateKey(cfg.EffectiveKeyPath())
 		if kErr == nil {
 			targets, _ := cfg.ConfiguredTargets()
+			existing, _ := LoadEscrowEnvelope(cfg, selfClient)
 			prevSeq := uint64(0)
-			if existing, eErr := LoadEscrowEnvelope(cfg, selfClient); eErr == nil && existing != nil {
+			if existing != nil {
 				prevSeq = existing.EscrowSeq
 			}
 
 			switch {
 			case mode == PeerTrustUnlocked:
-				poolKM, pErr := EnsurePoolKey(cfg, true)
-				if pErr == nil {
-					env, sErr := SealEscrowBundle(ctx, selfClient, km, targets, cfg.EffectiveEscrowTargetSecrets(), PeerTrustUnlocked, prevSeq+1, "", "", poolKM)
-					poolKM.Wipe()
+				var selfPub PeerP2PPublicKeys
+				if p2pKS != nil {
+					selfPub = p2pKS.Public
+				}
+				recips := collectPoolRecipientPublicKeys(reg, selfClient, selfPub)
+				needReseal := existing == nil ||
+					existing.Version < EscrowFormatVersion ||
+					NormalizePeerTrustMode(existing.TrustMode) != PeerTrustUnlocked ||
+					(p2pKS != nil && existing.SignatureB64 == "") ||
+					!unlockedRecipientsMatch(existing, recips)
+
+				if needReseal {
+					var poolKM *KeyMaterial
+					if len(recips) == 0 {
+						poolKM, _ = EnsurePoolKey(cfg, true)
+					}
+					env, sErr := SealEscrowBundleP2P(
+						ctx,
+						selfClient,
+						km,
+						targets,
+						cfg.EffectiveEscrowTargetSecrets(),
+						PeerTrustUnlocked,
+						prevSeq+1,
+						"",
+						"",
+						poolKM,
+						recips,
+						selfClient,
+						p2pKS,
+						allowEC,
+					)
+					if poolKM != nil {
+						poolKM.Wipe()
+					}
 					if sErr == nil {
-						_, _ = SaveEscrowEnvelope(cfg, env, true)
+						_, _ = SaveEscrowEnvelopeWithRegistry(cfg, reg, env, true)
 					}
 				}
+
 			case mode == PeerTrustSealed && passphrase != "":
 				passID := reg.PassphraseID
 				if reg.PassphraseSalt != "" {
@@ -1508,9 +1993,24 @@ func RefreshSelfPeerState(ctx context.Context, cfg *Config, passphrase string) (
 						reg.PassphraseSeq = 1
 					}
 				}
-				env, sErr := SealEscrowBundle(ctx, selfClient, km, targets, cfg.EffectiveEscrowTargetSecrets(), PeerTrustSealed, prevSeq+1, passphrase, passID, nil)
+				env, sErr := SealEscrowBundleP2P(
+					ctx,
+					selfClient,
+					km,
+					targets,
+					cfg.EffectiveEscrowTargetSecrets(),
+					PeerTrustSealed,
+					prevSeq+1,
+					passphrase,
+					passID,
+					nil,
+					nil,
+					selfClient,
+					p2pKS,
+					allowEC,
+				)
 				if sErr == nil {
-					_, _ = SaveEscrowEnvelope(cfg, env, true)
+					_, _ = SaveEscrowEnvelopeWithRegistry(cfg, reg, env, true)
 				}
 			}
 			km.Wipe()
@@ -1526,7 +2026,7 @@ func RefreshSelfPeerState(ctx context.Context, cfg *Config, passphrase string) (
 }
 
 // RotatePoolPassphraseLocal unseals all cached `"sealed"` peer `.escrow` bundles with `oldPassphrase`,
-// re-encrypts them + `self.escrow` under `newPassphrase` with incremented `EscrowSeq` and a new `PassphraseID`.
+// re-encrypts them + `self.escrow` under `newPassphrase` as signed V2 bundles with incremented `EscrowSeq` and a new `PassphraseID`.
 func RotatePoolPassphraseLocal(ctx context.Context, cfg *Config, oldPassphrase, newPassphrase string) ([]string, string, error) {
 	if strings.TrimSpace(newPassphrase) == "" {
 		return nil, "", errors.New("new pool escrow passphrase cannot be empty")
@@ -1547,9 +2047,21 @@ func RotatePoolPassphraseLocal(ctx context.Context, cfg *Config, oldPassphrase, 
 	}
 
 	selfClient := cfg.EffectiveClient()
+	allowEC := cfg.EffectivePeerPQAllowECFallback()
+	var selfP2P *PeerP2PKeySet
 	if hasLocalConfigAccess(cfg) {
 		reg.SelfClient = selfClient
+		if ks, pErr := EnsurePeerP2PKeySet(cfg, true); pErr == nil {
+			selfP2P = ks
+			_ = SaveSelfP2PPublicBundle(cfg, ks.Public)
+		}
 	}
+	defer func() {
+		if selfP2P != nil {
+			selfP2P.Wipe()
+		}
+	}()
+
 	entries, _ := os.ReadDir(cfg.PeersDir())
 
 	type pendingReseal struct {
@@ -1587,7 +2099,7 @@ func RotatePoolPassphraseLocal(ctx context.Context, cfg *Config, oldPassphrase, 
 		if oldPassphrase == "" {
 			return nil, "", fmt.Errorf("current passphrase is required to re-encrypt existing sealed escrow for peer %s", client)
 		}
-		payload, km, uErr := UnsealEscrowBundle(ctx, env, oldPassphrase, nil)
+		payload, km, uErr := UnsealEscrowBundleP2P(ctx, env, oldPassphrase, nil, selfClient, selfP2P, reg, allowEC)
 		if uErr != nil {
 			return nil, "", uErr
 		}
@@ -1612,15 +2124,32 @@ func RotatePoolPassphraseLocal(ctx context.Context, cfg *Config, oldPassphrase, 
 
 	var rotated []string
 	for _, item := range pending {
-		newEnv, sErr := SealEscrowBundle(ctx, item.client, item.km, item.payload.Targets, true, PeerTrustSealed, item.nextSeq, newPassphrase, newPassID, nil)
+		newEnv, sErr := SealEscrowBundleP2P(
+			ctx,
+			item.client,
+			item.km,
+			item.payload.Targets,
+			true,
+			PeerTrustSealed,
+			item.nextSeq,
+			newPassphrase,
+			newPassID,
+			nil,
+			nil,
+			selfClient,
+			selfP2P,
+			allowEC,
+		)
 		if sErr != nil {
 			return nil, "", sErr
 		}
-		if _, wErr := SaveEscrowEnvelope(cfg, newEnv, true); wErr != nil {
+		if _, wErr := SaveEscrowEnvelopeWithRegistry(cfg, reg, newEnv, true); wErr != nil {
 			return nil, "", wErr
 		}
 		if rec, ok := reg.Peers[item.client]; ok {
 			rec.EscrowSeq = newEnv.EscrowSeq
+			rec.EscrowKEM = newEnv.KEMMode
+			rec.EscrowSigAlg = newEnv.SigAlg
 			rec.PassphraseID = newPassID
 			rec.HasEscrow = true
 			reg.Peers[item.client] = rec
@@ -1638,7 +2167,7 @@ func RotatePoolPassphraseLocal(ctx context.Context, cfg *Config, oldPassphrase, 
 		prevSelfSeq := uint64(0)
 		if selfEnv, eErr := LoadEscrowEnvelope(cfg, selfClient); eErr == nil && selfEnv != nil {
 			if len(pending) == 0 && NormalizePeerTrustMode(selfEnv.TrustMode) == PeerTrustSealed && oldPassphrase != "" {
-				if p, k, uErr := UnsealEscrowBundle(ctx, selfEnv, oldPassphrase, nil); uErr != nil {
+				if p, k, uErr := UnsealEscrowBundleP2P(ctx, selfEnv, oldPassphrase, nil, selfClient, selfP2P, reg, allowEC); uErr != nil {
 					return nil, "", uErr
 				} else {
 					p.Wipe()
@@ -1648,11 +2177,26 @@ func RotatePoolPassphraseLocal(ctx context.Context, cfg *Config, oldPassphrase, 
 			prevSelfSeq = selfEnv.EscrowSeq
 		}
 		targets, _ := cfg.ConfiguredTargets()
-		selfEnv, sErr := SealEscrowBundle(ctx, selfClient, selfKM, targets, cfg.EffectiveEscrowTargetSecrets(), PeerTrustSealed, prevSelfSeq+1, newPassphrase, newPassID, nil)
+		selfEnv, sErr := SealEscrowBundleP2P(
+			ctx,
+			selfClient,
+			selfKM,
+			targets,
+			cfg.EffectiveEscrowTargetSecrets(),
+			PeerTrustSealed,
+			prevSelfSeq+1,
+			newPassphrase,
+			newPassID,
+			nil,
+			nil,
+			selfClient,
+			selfP2P,
+			allowEC,
+		)
 		if sErr != nil {
 			return nil, "", sErr
 		}
-		if _, wErr := SaveEscrowEnvelope(cfg, selfEnv, true); wErr != nil {
+		if _, wErr := SaveEscrowEnvelopeWithRegistry(cfg, reg, selfEnv, true); wErr != nil {
 			return nil, "", wErr
 		}
 		rotated = append(rotated, selfClient)
@@ -1797,7 +2341,7 @@ func WipeJobLease(cfg *Config, jobID string) {
 }
 
 // ============================================================================
-// SSH HOST-KEY PINNING, PEER ED25519 KEYGEN, & ONBOARDING SNIPPETS
+// SSH HOST-KEY PINNING, PQ-HYBRID + ED25519 PEER KEYGEN, & ONBOARDING SNIPPETS
 // ============================================================================
 
 // ProbeSSHHostKey queries a peer's SSH host key and returns `(fingerprint, knownHostsLine, error)`.
@@ -1884,85 +2428,142 @@ func encodeOpenSSHEd25519Keypair(pub ed25519.PublicKey, priv ed25519.PrivateKey,
 	return pemBytes, authorizedLine, nil
 }
 
-// EnsurePeerSSHKeypair loads or generates `/etc/kerr.d/id_ed25519_peer` (`0400`) and `.pub` (`0644`).
-func EnsurePeerSSHKeypair(cfg *Config) (privPath, pubLine string, created bool, err error) {
-	privPath = cfg.EffectivePeerSSHKey()
-	if privPath == "" {
-		privPath = cfg.DefaultPeerSSHKeyPath()
-	}
+func ensureSingleEd25519SSHKey(privPath, comment string) (pubLine string, created bool, err error) {
 	pubPath := privPath + ".pub"
-	comment := "kerr-peer@" + cfg.EffectiveClient()
-
 	if _, sErr := os.Stat(privPath); sErr == nil {
 		if rawPub, rErr := os.ReadFile(pubPath); rErr == nil && len(bytes.TrimSpace(rawPub)) > 0 {
-			return privPath, strings.TrimSpace(string(rawPub)), false, nil
+			return strings.TrimSpace(string(rawPub)), false, nil
 		}
 		if keygenBin, ok := findExecutableInDirs([]string{"ssh-keygen"}, []string{"/usr/bin", "/usr/local/bin", "/bin"}); ok {
 			if out, kErr := exec.Command(keygenBin, "-y", "-f", privPath).Output(); kErr == nil && len(bytes.TrimSpace(out)) > 0 {
 				line := strings.TrimSpace(string(out)) + " " + comment
 				_ = os.WriteFile(pubPath, []byte(line+"\n"), 0644)
-				return privPath, line, false, nil
+				return line, false, nil
 			}
 		}
-		return privPath, "(public key at " + pubPath + " unavailable)", false, nil
+		return "(public key at " + pubPath + " unavailable)", false, nil
 	}
 
 	if err := os.MkdirAll(filepath.Dir(privPath), 0700); err != nil {
-		return "", "", false, err
+		return "", false, err
 	}
-
 	if runtime.GOOS != "plan9" {
 		if keygenBin, ok := findExecutableInDirs([]string{"ssh-keygen"}, []string{"/usr/bin", "/usr/local/bin", "/bin"}); ok {
-			out, kErr := exec.Command(keygenBin, "-q", "-t", "ed25519", "-N", "", "-C", comment, "-f", privPath).CombinedOutput()
-			if kErr == nil {
+			if _, kErr := exec.Command(keygenBin, "-q", "-t", "ed25519", "-N", "", "-C", comment, "-f", privPath).CombinedOutput(); kErr == nil {
 				_ = os.Chmod(privPath, 0400)
 				_ = os.Chmod(pubPath, 0644)
 				rawPub, _ := os.ReadFile(pubPath)
-				return privPath, strings.TrimSpace(string(rawPub)), true, nil
+				return strings.TrimSpace(string(rawPub)), true, nil
 			}
-			_ = out
 		}
 	}
 
 	pub, priv, gErr := ed25519.GenerateKey(rand.Reader)
 	if gErr != nil {
-		return "", "", false, fmt.Errorf("generate ed25519 peer key: %w", gErr)
+		return "", false, fmt.Errorf("generate ed25519 peer key: %w", gErr)
 	}
 	defer clear(priv)
 
 	privPEM, pubStr, eErr := encodeOpenSSHEd25519Keypair(pub, priv, comment)
 	if eErr != nil {
-		return "", "", false, eErr
+		return "", false, eErr
 	}
 	defer clear(privPEM)
 
 	if _, cErr := createRestrictedKeyFile(privPath, privPEM); cErr != nil {
-		return "", "", false, cErr
+		return "", false, cErr
 	}
 	if err := os.WriteFile(pubPath, []byte(pubStr+"\n"), 0644); err != nil {
-		return "", "", false, err
+		return "", false, err
 	}
-	return privPath, pubStr, true, nil
+	return pubStr, true, nil
 }
 
-// BuildPeerOnboardingGuide returns copy-ready `_kerr` SSH transport + `--peer-priv` setup snippets.
+// EnsurePeerSSHKeypair loads or generates OpenBSD 8.0 PQ-hybrid `/etc/kerr.d/id_mldsa44_ed25519_peer` (`0400`)
+// when supported by local OpenSSH, while always provisioning `/etc/kerr.d/id_ed25519_peer` (`0400`) as a classical EC fallback.
+func EnsurePeerSSHKeypair(cfg *Config) (privPath, pubLine string, created bool, err error) {
+	if cfg == nil {
+		cfg = DefaultConfig()
+	}
+	comment := "kerr-peer@" + cfg.EffectiveClient()
+
+	if custom := strings.TrimSpace(cfg.PeerSSHKey); custom != "" &&
+		custom != cfg.DefaultPeerSSHKeyPath() &&
+		custom != cfg.DefaultPeerPQSSHKeyPath() {
+		line, cr, e := ensureSingleEd25519SSHKey(custom, comment)
+		return custom, line, cr, e
+	}
+
+	ecPath := cfg.DefaultPeerSSHKeyPath()
+	ecLine, ecCreated, ecErr := ensureSingleEd25519SSHKey(ecPath, comment)
+	if ecErr != nil {
+		return "", "", false, ecErr
+	}
+
+	if runtime.GOOS != "plan9" && localSSHSupportsPQHybridKey() {
+		pqPath := cfg.DefaultPeerPQSSHKeyPath()
+		pqPubPath := pqPath + ".pub"
+		pqCreated := false
+		if _, sErr := os.Stat(pqPath); errors.Is(sErr, os.ErrNotExist) {
+			if keygenBin, ok := findExecutableInDirs([]string{"ssh-keygen"}, []string{"/usr/bin", "/usr/local/bin", "/bin"}); ok {
+				for _, kt := range []string{"mldsa44-ed25519", "ssh-mldsa44-ed25519"} {
+					if _, kErr := exec.Command(keygenBin, "-q", "-t", kt, "-N", "", "-C", comment, "-f", pqPath).CombinedOutput(); kErr == nil {
+						_ = os.Chmod(pqPath, 0400)
+						_ = os.Chmod(pqPubPath, 0644)
+						pqCreated = true
+						break
+					}
+				}
+			}
+		}
+		if _, sErr := os.Stat(pqPath); sErr == nil {
+			rawPQPub, rErr := os.ReadFile(pqPubPath)
+			if rErr == nil && len(bytes.TrimSpace(rawPQPub)) > 0 {
+				combined := strings.TrimSpace(string(rawPQPub))
+				if ecLine != "" {
+					combined += "\n" + ecLine
+				}
+				return pqPath, combined, ecCreated || pqCreated, nil
+			}
+		}
+	}
+
+	return ecPath, ecLine, ecCreated, nil
+}
+
+// BuildPeerOnboardingGuide returns copy-ready `_kerr` SSH transport + `--peer-priv` setup snippets
+// (rendering both PQ-hybrid `ssh-mldsa44-ed25519` and fallback `ssh-ed25519` lines when present).
 func BuildPeerOnboardingGuide(cfg *Config, pubKeyLine string) []string {
 	caller := cfg.EffectiveClient()
-	authLine := fmt.Sprintf(`restrict,command="/usr/local/sbin/kerr --peer-stdio --peer-caller=%s" %s`, caller, strings.TrimSpace(pubKeyLine))
-	return []string{
+	var authLines []string
+	for _, rawLine := range strings.Split(strings.TrimSpace(pubKeyLine), "\n") {
+		trimmed := strings.TrimSpace(rawLine)
+		if trimmed == "" {
+			continue
+		}
+		authLines = append(authLines, fmt.Sprintf(`   restrict,command="/usr/local/sbin/kerr --peer-stdio --peer-caller=%s" %s`, caller, trimmed))
+	}
+	if len(authLines) == 0 {
+		authLines = append(authLines, fmt.Sprintf(`   restrict,command="/usr/local/sbin/kerr --peer-stdio --peer-caller=%s" <pubkey>`, caller))
+	}
+
+	guide := []string{
 		"1. Create recommended unprivileged '_kerr' SSH transport account on target peer (POSIX):",
 		"   OpenBSD : useradd -m -d /var/db/kerr/home -s /bin/sh _kerr",
 		"   Linux   : useradd -r -m -d /var/lib/kerr-ssh -s /bin/sh _kerr",
 		"   FreeBSD : pw useradd _kerr -d /var/db/kerr/home -m -s /bin/sh",
 		"   (Ensure 'kerr -J' or 'kerr -S' has run once as root so /var/db/kerr/peers is 0700 _kerr)",
 		"",
-		"2. Append to ~_kerr/.ssh/authorized_keys (0600) on the remote peer:",
-		"   " + authLine,
+		"2. Append to ~_kerr/.ssh/authorized_keys (0600) on the remote peer (PQ-hybrid + EC fallback):",
+	}
+	guide = append(guide, authLines...)
+	guide = append(guide,
 		"",
 		"3. Enable Plane 2 '--peer-priv' escalation ONLY if peer_access is 'sandbox' or 'full':",
 		"   OpenBSD (/etc/doas.conf)    : permit nopass _kerr as root cmd /usr/local/sbin/kerr args --peer-priv",
 		"   Linux   (/etc/sudoers.d/kerr): _kerr ALL=(root) NOPASSWD: /usr/local/sbin/kerr --peer-priv",
 		"   illumos (/etc/security/exec_attr): Maintenance and Repair:solaris:cmd:::/usr/local/sbin/kerr:uid=0",
 		"   Base-only BSD (optional)    : user 'root' with PermitRootLogin forced-commands-only",
-	}
+	)
+	return guide
 }

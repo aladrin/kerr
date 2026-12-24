@@ -78,6 +78,7 @@ type tuiPeerState struct {
 	jobsHostItems   []string
 	onboardingLines []string
 	onboardingKey   string
+	onboardingPubs  string
 	inspectClient   string
 	removeClient    string
 
@@ -2045,13 +2046,33 @@ func (p *tuiPeerState) openOnboardingModal(s *tuiState) {
 		s.setStatus("Peer SSH keygen failed: "+err.Error(), true)
 		return
 	}
+	var pubPaths []string
+	seenPub := make(map[string]bool)
+	addPubIfExists := func(cand string) {
+		if cand == "" || seenPub[cand] {
+			return
+		}
+		if _, sErr := os.Stat(cand); sErr == nil {
+			seenPub[cand] = true
+			pubPaths = append(pubPaths, cand)
+		}
+	}
+	if privPath != "" {
+		addPubIfExists(privPath + ".pub")
+	}
+	cfgDir := cfg.EffectiveConfigDir()
+	addPubIfExists(filepath.Join(cfgDir, "id_mldsa44_ed25519_peer.pub"))
+	addPubIfExists(filepath.Join(cfgDir, "id_ed25519_peer.pub"))
+
 	if created {
-		s.cfgDraft.PeerSSHKey = privPath
-		s.cfgDirty = true
-		s.syncDraftToEngine()
-		s.setStatus("Generated 0400 Ed25519 peer key "+privPath, false)
+		if strings.Contains(pubLine, "mldsa44") || strings.Contains(privPath, "mldsa44") {
+			s.setStatus("Generated 0400 PQ-hybrid + Ed25519 peer SSH keys ("+privPath+")", false)
+		} else {
+			s.setStatus("Generated 0400 Ed25519 peer SSH key "+privPath, false)
+		}
 	}
 	p.onboardingKey = privPath
+	p.onboardingPubs = strings.Join(pubPaths, " & ")
 	p.onboardingLines = BuildPeerOnboardingGuide(cfg, pubLine)
 	p.modal = peerModalOnboarding
 }
@@ -2443,8 +2464,8 @@ func (p *tuiPeerState) runAsyncEnroll(s *tuiState, passphrase string) {
 				st.setStatus("Enroll failed: "+err.Error(), true)
 				return
 			}
-			st.setStatus(fmt.Sprintf("Enrolled %s (%s/%s, access=%s, priv=%v)",
-				rec.Client, rec.Capabilities.OS, rec.Capabilities.Arch, rec.PeerAccess, pingRes.PrivCheckOK), false)
+			st.setStatus(fmt.Sprintf("Enrolled %s (%s/%s, p2p=%s, access=%s, priv=%v)",
+				rec.Client, rec.Capabilities.OS, rec.Capabilities.Arch, rec.CryptoPostureBadge(), rec.PeerAccess, pingRes.PrivCheckOK), false)
 		})
 	}()
 }
@@ -2452,7 +2473,7 @@ func (p *tuiPeerState) runAsyncEnroll(s *tuiState, passphrase string) {
 func (p *tuiPeerState) startEditPeerFlow(s *tuiState, client string) {
 	cfg := s.eng.ConfigSnapshot()
 	if client == cfg.EffectiveClient() {
-		s.setStatus("Local host uses local execution (edit policy with 1/2/3/4 above).", false)
+		s.setStatus("Local host uses local execution (edit policy with 1-5 above).", false)
 		return
 	}
 	p.reloadRegistry(s)
@@ -2495,7 +2516,7 @@ func (p *tuiPeerState) startUnsealPeerFlow(s *tuiState, client string, reloadOri
 }
 
 func (p *tuiPeerState) runAsyncUnsealPeer(s *tuiState, client, passphrase string, reloadOrigin bool) {
-	s.busyLabel = "Verifying HMAC & unsealing escrow for " + client + " ..."
+	s.busyLabel = "Verifying signature/HMAC & unsealing escrow for " + client + " ..."
 	go func() {
 		opCtx, cancel := context.WithTimeout(s.ctx, 15*time.Second)
 		defer cancel()
@@ -2580,9 +2601,9 @@ func (p *tuiPeerState) triggerProbePeer(s *tuiState, client string, refreshDestM
 				st.setStatus(fmt.Sprintf("Probe %s failed: %v", client, err), true)
 				return
 			}
-			st.setStatus(fmt.Sprintf("PASS %s (%dms): %s/%s, access=%s, priv=%v (%s)",
+			st.setStatus(fmt.Sprintf("PASS %s (%dms): %s/%s, p2p=%s, access=%s, priv=%v (%s)",
 				client, rtt.Milliseconds(), pingRes.Self.Capabilities.OS, pingRes.Self.Capabilities.Arch,
-				pingRes.Self.PeerAccess, pingRes.PrivCheckOK, pingRes.PrivNote), false)
+				pingRes.Self.CryptoPostureBadge(), pingRes.Self.PeerAccess, pingRes.PrivCheckOK, pingRes.PrivNote), false)
 		})
 	}()
 }
@@ -2689,6 +2710,17 @@ func (p *tuiPeerState) handlePeersViewInput(s *tuiState, ev tuiEvent) {
 		case '4':
 			p.openPeerPrompt(peerPromptSandboxRoot, "Sandbox Restore Root Path", s.cfgDraft.EffectivePeerRestoreRoot(), false)
 
+		case '5':
+			next := !s.cfgDraft.EffectivePeerPQAllowECFallback()
+			s.cfgDraft.PeerPQAllowECFallback = BoolPtr(next)
+			s.cfgDirty = true
+			s.syncDraftToEngine()
+			modeDesc := "ALLOWED (X25519/Ed25519 fallback)"
+			if !next {
+				modeDesc = "DISABLED (STRICT PQ-HYBRID ONLY)"
+			}
+			s.setStatus("P2P Classical EC Fallback -> "+modeDesc+" (press 'w' to save 0600 config.json)", false)
+
 		case 'w', 'W':
 			s.saveDraftConfig()
 			p.reloadRegistry(s)
@@ -2791,6 +2823,12 @@ func (p *tuiPeerState) renderPeersView(s *tuiState, out *strings.Builder, cfg *C
 	case PeerAccessFull:
 		accessCol = LIME + BOLD
 	}
+	ecFallbackLabel := "ALLOWED"
+	ecFallbackCol := LIME + BOLD
+	if !s.cfgDraft.EffectivePeerPQAllowECFallback() {
+		ecFallbackLabel = "STRICT-PQ"
+		ecFallbackCol = YELLOW + BOLD
+	}
 
 	epochDisp := "unset"
 	if p.reg != nil && p.reg.PassphraseID != "" {
@@ -2801,20 +2839,22 @@ func (p *tuiPeerState) renderPeersView(s *tuiState, out *strings.Builder, cfg *C
 		dirtyBadge = YELLOW + BOLD + "UNSAVED [press 'w']" + RESET
 	}
 
+	sandboxBudget := max(14, maxCols-(43+len(ecFallbackLabel)+displayWidth(epochDisp)))
 	out.WriteString(fmt.Sprintf("%s[1] Trust:%s %s%s%s │ %s[2] Escrow Creds:%s %s │ %s[3] Inbound:%s %s%s%s │ %s\n",
 		BOLD, RESET, trustCol, trustMode, RESET,
 		BOLD, RESET, escCreds,
 		BOLD, RESET, accessCol, accessStr, RESET,
 		dirtyBadge))
-	out.WriteString(fmt.Sprintf("%s[4] Sandbox Root:%s %s │ %sPassphrase Epoch:%s %s\n",
-		BOLD, RESET, trimDisplayWidth(s.cfgDraft.EffectivePeerRestoreRoot(), max(16, maxCols-46)),
+	out.WriteString(fmt.Sprintf("%s[4] Sandbox:%s %s │ %s[5] EC Fallback:%s %s%s%s │ %sEpoch:%s %s\n",
+		BOLD, RESET, trimDisplayWidth(s.cfgDraft.EffectivePeerRestoreRoot(), sandboxBudget),
+		BOLD, RESET, ecFallbackCol, ecFallbackLabel, RESET,
 		BOLD, RESET, epochDisp))
 	out.WriteString(fmt.Sprintf("%s[ Actions ]%s %s[a] Add Peer%s  %s[s] Sync Pool%s  %s[p] Rotate Passphrase%s  %s[k] SSH Key & _kerr Setup%s\n",
 		BOLD, RESET, CYAN+BOLD, RESET, CYAN+BOLD, RESET, CYAN+BOLD, RESET, CYAN+BOLD, RESET))
 	out.WriteString(strings.Repeat("─", maxCols) + "\n")
 
-	out.WriteString(fmt.Sprintf("%s  %-14s │ %-20s │ %-13s │ %-10s │ %-11s │ %-13s │ %s%s\n%s\n",
-		BOLD, "PEER CLIENT", "SSH ENDPOINT", "OS / ARCH", "TRUST", "ACCESS", "ESCROW", "STATE", RESET, strings.Repeat("─", maxCols)))
+	out.WriteString(fmt.Sprintf("%s  %-13s │ %-18s │ %-13s │ %-8s │ %-11s │ %-11s │ %-13s │ %s%s\n%s\n",
+		BOLD, "PEER CLIENT", "SSH ENDPOINT", "OS / ARCH", "TRUST", "ACCESS", "P2P CRYPTO", "ESCROW", "STATE", RESET, strings.Repeat("─", maxCols)))
 
 	peers := p.sortedPeerRecords(cfg)
 	maxRows := p.peersViewportRows(s)
@@ -2835,6 +2875,17 @@ func (p *tuiPeerState) renderPeersView(s *tuiState, out *strings.Builder, cfg *C
 		osArch := trimDisplayWidth(rec.Capabilities.OS+"/"+rec.Capabilities.Arch, 13)
 		osPad := max(0, 13-displayWidth(osArch))
 
+		p2pBadge := rec.CryptoPostureBadge()
+		p2pCell := trimDisplayWidth(p2pBadge, 11)
+		p2pPad := max(0, 11-displayWidth(p2pCell))
+		p2pCol := YELLOW
+		switch p2pBadge {
+		case "PQ-HYBRID":
+			p2pCol = LIME + BOLD
+		case "EC-FALLBACK", "PQ-KEM/EC-SIG":
+			p2pCol = CYAN
+		}
+
 		escStr := RED + "MISSING      " + RESET
 		if rec.HasEscrow {
 			tag := fmt.Sprintf("SEQ %-3d", rec.EscrowSeq)
@@ -2854,20 +2905,21 @@ func (p *tuiPeerState) renderPeersView(s *tuiState, out *strings.Builder, cfg *C
 		case rec.Online:
 			stateStr = GREEN + BOLD + "ONLINE" + RESET
 		case rec.LastSyncErr != "":
-			stateStr = RED + trimDisplayWidth("ERR: "+rec.LastSyncErr, max(8, maxCols-96)) + RESET
+			stateStr = RED + trimDisplayWidth("ERR: "+rec.LastSyncErr, max(8, maxCols-106)) + RESET
 		}
 
-		cCell := trimDisplayWidth(rec.Client, 14)
-		cPad := max(0, 14-displayWidth(cCell))
-		epCell := trimDisplayWidth(ep, 20)
-		epPad := max(0, 20-displayWidth(epCell))
+		cCell := trimDisplayWidth(rec.Client, 13)
+		cPad := max(0, 13-displayWidth(cCell))
+		epCell := trimDisplayWidth(ep, 18)
+		epPad := max(0, 18-displayWidth(epCell))
 
-		out.WriteString(fmt.Sprintf("%s%s%s%s%s │ %s%s │ %s%s │ %-10s │ %-11s │ %s │ %s\n",
+		out.WriteString(fmt.Sprintf("%s%s%s%s%s │ %s%s │ %s%s │ %-8s │ %-11s │ %s%s%s%s │ %s │ %s\n",
 			prefix, nameStyle, cCell, RESET, strings.Repeat(" ", cPad),
 			epCell, strings.Repeat(" ", epPad),
 			osArch, strings.Repeat(" ", osPad),
 			strings.ToUpper(NormalizePeerTrustMode(rec.TrustMode)),
 			strings.ToUpper(NormalizePeerAccess(rec.PeerAccess)),
+			p2pCol, p2pCell, RESET, strings.Repeat(" ", p2pPad),
 			escStr, stateStr))
 	}
 	out.WriteString(strings.Repeat("\n", maxRows-(end-p.peerScroll)))
@@ -2884,7 +2936,11 @@ func (p *tuiPeerState) renderPeersView(s *tuiState, out *strings.Builder, cfg *C
 		if len(tURIs) > 0 {
 			tSummary = strings.Join(tURIs, " & ")
 		}
-		info := fmt.Sprintf("Tools: %s │ Targets: %s", sel.Capabilities.Summary(), tSummary)
+		p2pTag := sel.CryptoPostureBadge()
+		if id := sel.P2PPublic.KeyID; id != "" {
+			p2pTag += ":" + id
+		}
+		info := fmt.Sprintf("P2P: %s │ Tools: %s │ Targets: %s", p2pTag, sel.Capabilities.Summary(), tSummary)
 		out.WriteString(fmt.Sprintf("%s[ PEER ]%s %s\n", BOLD, RESET, trimDisplayWidth(info, max(10, maxCols-9))))
 	} else {
 		out.WriteString("\n")
@@ -3062,12 +3118,15 @@ func (p *tuiPeerState) applyModalOverlay(s *tuiState, lines []string, maxCols in
 		return overlayCenteredBox(lines, box, boxW, maxCols, s.rows)
 
 	case peerModalOnboarding:
-		boxW, _, topFn, div, bot, _, rowFn := makeBoxHelpers(maxCols, 92)
+		boxW, _, topFn, div, bot, _, rowFn := makeBoxHelpers(maxCols, 94)
 		box := []string{
 			topFn(" PEER SSH KEY & _kerr ONBOARDING GUIDE "),
 			rowFn("Private Key (0400): "+p.onboardingKey, LIME+BOLD),
-			div,
 		}
+		if p.onboardingPubs != "" {
+			box = append(box, rowFn("Public Key File(s): "+p.onboardingPubs, CYAN))
+		}
+		box = append(box, div)
 		for _, l := range p.onboardingLines {
 			box = append(box, rowFn(l, RESET))
 		}
@@ -3081,16 +3140,30 @@ func (p *tuiPeerState) applyModalOverlay(s *tuiState, lines []string, maxCols in
 		if !ok {
 			rec = BuildSelfPeerRecord(cfg, p.reg)
 		}
-		boxW, _, topFn, div, bot, _, rowFn := makeBoxHelpers(maxCols, 84)
+		escDetail := fmt.Sprintf("present=%v  seq=%d  epoch=%s", rec.HasEscrow, rec.EscrowSeq, rec.PassphraseID)
+		if env, eErr := LoadEscrowEnvelope(cfg, rec.Client); eErr == nil && env != nil {
+			kemDisp := env.KEMMode
+			if kemDisp == "" {
+				kemDisp = "legacy-v1"
+			}
+			sigDisp := env.SigAlg
+			if sigDisp == "" {
+				sigDisp = "hmac-only"
+			}
+			escDetail = fmt.Sprintf("v%d  seq=%d  kem=%s  sig=%s  epoch=%s",
+				env.Version, env.EscrowSeq, kemDisp, sigDisp, env.PassphraseID)
+		}
+		boxW, _, topFn, div, bot, _, rowFn := makeBoxHelpers(maxCols, 90)
 		box := []string{
 			topFn(" PEER INSPECTION: " + strings.ToUpper(rec.Client) + " "),
 			rowFn(fmt.Sprintf("Endpoint    : %s (kerr_bin=%s)", rec.EndpointDisplay(), rec.EffectiveKerrBin()), CYAN),
 			rowFn(fmt.Sprintf("Platform    : %s/%s (%s)", rec.Capabilities.OS, rec.Capabilities.Arch, rec.Capabilities.DistroPretty), RESET),
-			rowFn(fmt.Sprintf("Crypto      : %s [%s]  KeyID: %s", rec.Capabilities.SSLProvider, rec.Capabilities.CipherFlag, rec.KeyFingerprint), LIME),
+			rowFn(fmt.Sprintf("Archive SSL : %s [%s]  KeyID: %s", rec.Capabilities.SSLProvider, rec.Capabilities.CipherFlag, rec.KeyFingerprint), LIME),
+			rowFn(fmt.Sprintf("P2P Crypto  : %s", rec.P2PPublic.PostureSummary()), LIME+BOLD),
 			rowFn(fmt.Sprintf("Extractors  : %s", rec.Capabilities.Summary()), RESET),
 			rowFn(fmt.Sprintf("Policy      : trust=%s  inbound=%s  escrow_creds=%v", rec.TrustMode, rec.PeerAccess, rec.EscrowTargetSecrets), RESET),
 			rowFn(fmt.Sprintf("Sandbox Root: %s", rec.PeerRestoreRoot), RESET),
-			rowFn(fmt.Sprintf("Escrow      : present=%v  seq=%d  epoch=%s", rec.HasEscrow, rec.EscrowSeq, rec.PassphraseID), RESET),
+			rowFn(fmt.Sprintf("Escrow      : %s", escDetail), RESET),
 		}
 		if len(rec.Targets) > 0 {
 			for idx, t := range rec.Targets {

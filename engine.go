@@ -135,22 +135,23 @@ type RestoreJob struct {
 
 // PeerRestoreJobSpec defines parameters for queuing a local, sandboxed, or cross-peer restore job.
 type PeerRestoreJobSpec struct {
-	DependsOnJobID  string         `json:"depends_on_job_id,omitempty"`
-	OriginClient    string         `json:"origin_client,omitempty"`
-	Controller      string         `json:"controller,omitempty"`
-	TargetSlot      int            `json:"target_slot,omitempty"`
-	Archive         ArchiveMeta    `json:"archive"`
-	MountPoint      string         `json:"mount_point,omitempty"`
-	Tier            string         `json:"tier,omitempty"`
-	Mode            string         `json:"mode,omitempty"`
-	TargetDest      string         `json:"target_dest,omitempty"`
-	TargetDestExact bool           `json:"target_dest_exact,omitempty"`
-	PreserveRelPath bool           `json:"preserve_rel_path,omitempty"`
-	MarkedPaths     []string       `json:"marked_paths,omitempty"`
-	FullSnapshot    bool           `json:"full_snapshot,omitempty"`
-	SandboxConfined bool           `json:"sandbox_confined,omitempty"`
-	ForeignKeyHex   string         `json:"foreign_key_hex,omitempty"`
-	ForeignTargets  []TargetConfig `json:"foreign_targets,omitempty"`
+	DependsOnJobID   string                 `json:"depends_on_job_id,omitempty"`
+	OriginClient     string                 `json:"origin_client,omitempty"`
+	Controller       string                 `json:"controller,omitempty"`
+	TargetSlot       int                    `json:"target_slot,omitempty"`
+	Archive          ArchiveMeta            `json:"archive"`
+	MountPoint       string                 `json:"mount_point,omitempty"`
+	Tier             string                 `json:"tier,omitempty"`
+	Mode             string                 `json:"mode,omitempty"`
+	TargetDest       string                 `json:"target_dest,omitempty"`
+	TargetDestExact  bool                   `json:"target_dest_exact,omitempty"`
+	PreserveRelPath  bool                   `json:"preserve_rel_path,omitempty"`
+	MarkedPaths      []string               `json:"marked_paths,omitempty"`
+	FullSnapshot     bool                   `json:"full_snapshot,omitempty"`
+	SandboxConfined  bool                   `json:"sandbox_confined,omitempty"`
+	ForeignCredsHPKE *EscrowRecipientStanza `json:"foreign_creds_hpke,omitempty"`
+	ForeignKeyHex    string                 `json:"foreign_key_hex,omitempty"`
+	ForeignTargets   []TargetConfig         `json:"foreign_targets,omitempty"`
 }
 
 func (j *RestoreJob) Clone() RestoreJob {
@@ -471,15 +472,12 @@ func (e *Engine) rawForeignTargets(cfg *Config, cleanOrigin string, leaseTargets
 	}
 	if len(rawTargets) == 0 {
 		if env, err := LoadEscrowEnvelope(cfg, cleanOrigin); err == nil && env != nil && NormalizePeerTrustMode(env.TrustMode) == PeerTrustUnlocked {
-			if poolKM, pErr := EnsurePoolKey(cfg, false); pErr == nil {
-				if payload, km, uErr := UnsealEscrowBundle(context.Background(), env, "", poolKM); uErr == nil {
-					for _, t := range payload.Targets {
-						rawTargets = append(rawTargets, t.Clone())
-					}
-					payload.Wipe()
-					km.Wipe()
+			if payload, km, uErr := UnsealLocalEscrowEnvelope(context.Background(), cfg, env, ""); uErr == nil {
+				for _, t := range payload.Targets {
+					rawTargets = append(rawTargets, t.Clone())
 				}
-				poolKM.Wipe()
+				payload.Wipe()
+				km.Wipe()
 			}
 		}
 	}
@@ -624,23 +622,15 @@ func (e *Engine) ClearUnsealedPeers(client string) {
 	}
 }
 
-// UnsealPeerIntoSession unseals `<db_dir>/peers/<client>.escrow` using `passphrase` (or `pool.key` when unlocked)
-// and caches the key + target credentials in controller RAM.
+// UnsealPeerIntoSession unseals `<db_dir>/peers/<client>.escrow` using `passphrase`
+// (or local 0400 P2P HPKE keyset / legacy `pool.key` when unlocked) and caches the key + target credentials in controller RAM.
 func (e *Engine) UnsealPeerIntoSession(ctx context.Context, client, passphrase string) (string, error) {
 	cfg := e.ConfigSnapshot()
 	env, err := LoadEscrowEnvelope(cfg, client)
 	if err != nil {
 		return "", err
 	}
-	var poolKM *KeyMaterial
-	if NormalizePeerTrustMode(env.TrustMode) == PeerTrustUnlocked {
-		poolKM, err = EnsurePoolKey(cfg, false)
-		if err != nil {
-			return "", err
-		}
-		defer poolKM.Wipe()
-	}
-	payload, km, err := UnsealEscrowBundle(ctx, env, passphrase, poolKM)
+	payload, km, err := UnsealLocalEscrowEnvelope(ctx, cfg, env, passphrase)
 	if err != nil {
 		return "", err
 	}
@@ -764,7 +754,8 @@ func (e *Engine) ResolveSSL() (*SSLRuntime, error) {
 	return ResolveSSLRuntime(e.ConfigSnapshot())
 }
 
-// EnsureKeyForClient resolves a client's KeyMaterial from RAM session cache, local 0400 keyfile, or unlocked pool.key escrow.
+// EnsureKeyForClient resolves a client's KeyMaterial from RAM session cache, local 0400 keyfile,
+// or unlocked P2P HPKE / legacy pool.key escrow.
 func (e *Engine) EnsureKeyForClient(client string, createIfMissing bool) (*KeyMaterial, error) {
 	cfg := e.ConfigSnapshot()
 	selfClient := cfg.EffectiveClient()
@@ -795,13 +786,9 @@ func (e *Engine) EnsureKeyForClient(client string, createIfMissing bool) (*KeyMa
 
 	if cleanClient != selfClient {
 		if env, eErr := LoadEscrowEnvelope(cfg, cleanClient); eErr == nil && env != nil && NormalizePeerTrustMode(env.TrustMode) == PeerTrustUnlocked {
-			if poolKM, pErr := EnsurePoolKey(cfg, false); pErr == nil {
-				payload, uKM, uErr := UnsealEscrowBundle(context.Background(), env, "", poolKM)
-				poolKM.Wipe()
-				if uErr == nil {
-					payload.Wipe()
-					return uKM, nil
-				}
+			if payload, uKM, uErr := UnsealLocalEscrowEnvelope(context.Background(), cfg, env, ""); uErr == nil {
+				payload.Wipe()
+				return uKM, nil
 			}
 		}
 	}
@@ -1199,6 +1186,8 @@ func (e *Engine) RunDump(ctx context.Context, mountPoint string, level int, onPr
 	}
 	defer km.Wipe()
 	if km.Created {
+		_, _ = RefreshSelfPeerState(ctx, cfg, "")
+	} else if _, pErr := os.Stat(cfg.EffectiveP2PKeyPath()); errors.Is(pErr, os.ErrNotExist) && hasLocalConfigAccess(cfg) {
 		_, _ = RefreshSelfPeerState(ctx, cfg, "")
 	}
 
@@ -1964,7 +1953,8 @@ func (e *Engine) EnqueueRestoreJob(
 	})
 }
 
-// EnqueuePeerRestoreJob validates cross-peer `NEW_PATH` and `sandbox` confinement rules, writes an optional
+// EnqueuePeerRestoreJob validates cross-peer `NEW_PATH` and `sandbox` confinement rules, decapsulates any
+// HPKE-wrapped foreign origin credentials (`MLKEM768-X25519` or `X25519` fallback), writes an optional
 // self-wiping `.lease` file when restoring a foreign origin, and persists the RestoreJob.
 func (e *Engine) EnqueuePeerRestoreJob(spec PeerRestoreJobSpec) (*RestoreJob, error) {
 	cfg := e.ConfigSnapshot()
@@ -2012,15 +2002,53 @@ func (e *Engine) EnqueuePeerRestoreJob(spec PeerRestoreJobSpec) (*RestoreJob, er
 		return nil, errors.New("NEW_PATH restore mode requires a non-empty target filename/path/suffix")
 	}
 
+	foreignKeyHex := strings.TrimSpace(spec.ForeignKeyHex)
+	foreignTargets := spec.ForeignTargets
+	if spec.ForeignCredsHPKE != nil {
+		ks, kErr := EnsurePeerP2PKeySet(cfg, true)
+		if kErr != nil {
+			return nil, fmt.Errorf("load local P2P keyset for foreign restore credentials: %w", kErr)
+		}
+		opened, oErr := OpenForeignCredsWithLocal(
+			ks,
+			selfClient,
+			originClient,
+			spec.Archive.BaseName,
+			*spec.ForeignCredsHPKE,
+			cfg.EffectivePeerPQAllowECFallback(),
+		)
+		ks.Wipe()
+		if oErr != nil {
+			return nil, fmt.Errorf("decapsulate HPKE foreign restore credentials: %w", oErr)
+		}
+		if oc := strings.TrimSpace(opened.OriginClient); oc != "" && oc != originClient {
+			opened.Wipe()
+			return nil, fmt.Errorf("HPKE foreign credentials origin mismatch (%q != %q)", oc, originClient)
+		}
+		foreignKeyHex = strings.TrimSpace(opened.MasterKeyHex)
+		foreignTargets = make([]TargetConfig, len(opened.Targets))
+		for i := range opened.Targets {
+			foreignTargets[i] = opened.Targets[i].Clone()
+		}
+		opened.Wipe()
+	} else if foreignKeyHex != "" && spec.Controller != "" && spec.Controller != selfClient && !cfg.EffectivePeerPQAllowECFallback() {
+		return nil, ErrP2PECFallbackDisabled
+	}
+
 	id := newJobID()
 	hasLease := false
-	if strings.TrimSpace(spec.ForeignKeyHex) != "" {
+	if foreignKeyHex != "" {
 		err := WriteJobLease(context.Background(), cfg, ForeignJobLease{
 			JobID:        id,
 			OriginClient: originClient,
-			MasterKeyHex: strings.TrimSpace(spec.ForeignKeyHex),
-			Targets:      spec.ForeignTargets,
+			MasterKeyHex: foreignKeyHex,
+			Targets:      foreignTargets,
 		})
+		foreignKeyHex = ""
+		for i := range foreignTargets {
+			foreignTargets[i].SecretAccessKey = ""
+			foreignTargets[i].Password = ""
+		}
 		if err != nil {
 			return nil, fmt.Errorf("create job credential lease: %w", err)
 		}

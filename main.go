@@ -461,8 +461,8 @@ func printUsage(w io.Writer, prog string) {
 	fmt.Fprintf(w, "  -P                 abort/remove stale incomplete uploads & temp files (>1h old; -c ALL for all clients)\n")
 	fmt.Fprintf(w, "  -q class           query objects (or MULTIPART incomplete uploads) across configured target(s)\n")
 	fmt.Fprintf(w, "  -D target          delete snapshot base name (all 4 objects) or single object from target(s)\n")
-	fmt.Fprintf(w, "  -S                 verify ChaCha20+PBKDF2+HMAC-SHA256, host dump tools, & target access\n")
-	fmt.Fprintf(w, "  --peer-list        list distributed SSH peer registry, capabilities, & escrow status\n")
+	fmt.Fprintf(w, "  -S                 verify ChaCha20+PBKDF2+HMAC-SHA256, PQ-hybrid P2P crypto, host tools, & target access\n")
+	fmt.Fprintf(w, "  --peer-list        list distributed SSH peer registry, P2P PQ posture, capabilities, & escrow status\n")
 	fmt.Fprintf(w, "  --peer-add spec    enroll peer over SSH ([user@]host[:port], default user _kerr)\n")
 	fmt.Fprintf(w, "  --peer-sync        synchronize peer registry & encrypted .escrow bundles across pool\n")
 	fmt.Fprintf(w, "  --peer-passwd      set or rotate the Pool Escrow Passphrase across sealed .escrow bundles\n")
@@ -777,19 +777,37 @@ func runSelfTest(ctx context.Context, eng *Engine, targetSlot int) error {
 	if err != nil {
 		return err
 	}
+	pqSummary, err := SelfTestPQCrypto()
+	if err != nil {
+		return fmt.Errorf("P2P PQ-hybrid self-test: %w", err)
+	}
+	p2pKS, err := EnsurePeerP2PKeySet(cfg, true)
+	if err != nil {
+		return fmt.Errorf("P2P keyfile: %w", err)
+	}
+	defer p2pKS.Wipe()
+	_ = SaveSelfP2PPublicBundle(cfg, p2pKS.Public)
+
 	_, _ = RefreshSelfPeerState(ctx, cfg, "")
 
 	keyAction := "verified"
 	if km.Created {
 		keyAction = "generated (0400)"
 	}
+	p2pAction := "verified"
+	if p2pKS.Created {
+		p2pAction = "generated (0400)"
+	}
 
 	fmt.Printf("%-11s: %s (%s)\n", "version", Version(), PlatformArch())
 	fmt.Printf("%-11s: %s (dumpdates=%s)\n", "platform", PlatformName, cfg.EffectiveDumpDatesPath())
 	fmt.Printf("%-11s: PASS — %s (%s, %s + PBKDF2-100k + HMAC-SHA256)\n", "crypto", rt.Version, rt.Binary, rt.CipherFlag)
+	fmt.Printf("%-11s: PASS — %s\n", "p2p crypto", pqSummary)
 	fmt.Printf("%-11s: %s [%s, id=%s]\n", "keyfile", km.Path, keyAction, km.Fingerprint())
-	fmt.Printf("%-11s: trust=%s access=%s escrow_creds=%v\n",
-		"peer policy", cfg.EffectivePeerTrustMode(), cfg.EffectivePeerAccess(), cfg.EffectiveEscrowTargetSecrets())
+	fmt.Printf("%-11s: %s [%s, %s]\n", "p2p key", p2pKS.Path, p2pAction, p2pKS.Public.PostureSummary())
+	fmt.Printf("%-11s: kex=%s pq_pubkey=%v\n", "ssh p2p", localSSHPreferredKexSummary(), localSSHSupportsPQHybridKey())
+	fmt.Printf("%-11s: trust=%s access=%s escrow_creds=%v ec_fallback=%v\n",
+		"peer policy", cfg.EffectivePeerTrustMode(), cfg.EffectivePeerAccess(), cfg.EffectiveEscrowTargetSecrets(), cfg.EffectivePeerPQAllowECFallback())
 	for _, line := range ProbeHostTools() {
 		fmt.Println(line)
 	}
@@ -863,8 +881,8 @@ func runPeerList(ctx context.Context, eng *Engine) error {
 		epochStr = fmt.Sprintf("%s (seq %d)", reg.PassphraseID, reg.PassphraseSeq)
 	}
 	fmt.Printf("Pool Passphrase Epoch: %s  |  Registry: %s\n\n", epochStr, cfg.PeersRegistryPath())
-	fmt.Printf("%-14s  %-22s  %-15s  %-10s  %-11s  %-12s  %s\n",
-		"CLIENT", "ENDPOINT", "OS/ARCH", "TRUST", "PEER_ACCESS", "ESCROW", "EXTRACTORS")
+	fmt.Printf("%-14s  %-22s  %-15s  %-8s  %-11s  %-11s  %-12s  %s\n",
+		"CLIENT", "ENDPOINT", "OS/ARCH", "TRUST", "PEER_ACCESS", "P2P_CRYPTO", "ESCROW", "EXTRACTORS")
 	for _, p := range list {
 		ep := p.EndpointDisplay()
 		if p.Client == selfClient {
@@ -878,8 +896,8 @@ func runPeerList(ctx context.Context, eng *Engine) error {
 				esc += ":" + p.PassphraseID[:min(6, len(p.PassphraseID))]
 			}
 		}
-		fmt.Printf("%-14s  %-22s  %-15s  %-10s  %-11s  %-12s  %s\n",
-			p.Client, ep, osArch, p.TrustMode, p.PeerAccess, esc, p.Capabilities.Summary())
+		fmt.Printf("%-14s  %-22s  %-15s  %-8s  %-11s  %-11s  %-12s  %s\n",
+			p.Client, ep, osArch, p.TrustMode, p.PeerAccess, p.CryptoPostureBadge(), esc, p.Capabilities.Summary())
 	}
 	return nil
 }
@@ -920,9 +938,9 @@ func runPeerAdd(ctx context.Context, eng *Engine, spec, sshKey string) error {
 	if err != nil {
 		return err
 	}
-	fmt.Printf("enrolled peer %s (%s, %s/%s, access=%s, priv=%v: %s)\n",
+	fmt.Printf("enrolled peer %s (%s, %s/%s, p2p=%s, access=%s, priv=%v: %s)\n",
 		rec.Client, rec.EndpointDisplay(), rec.Capabilities.OS, rec.Capabilities.Arch,
-		rec.PeerAccess, pingRes.PrivCheckOK, pingRes.PrivNote)
+		rec.CryptoPostureBadge(), rec.PeerAccess, pingRes.PrivCheckOK, pingRes.PrivNote)
 	return nil
 }
 
