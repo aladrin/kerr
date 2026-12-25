@@ -47,7 +47,6 @@
 * **macOS (`darwin`):** `apfs` (Data & user volumes)
 * **Windows:** WSL2 (`ext4` / `btrfs` + host `ntfs` / `refs` via VSS) and native Windows (`ntfs`, `refs` data volumes)
 
-See [ROADMAP.md](ROADMAP.md) for more details (including explicit non-goals such as QNX and z/OS).
 
 ---
 
